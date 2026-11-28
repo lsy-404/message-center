@@ -80,7 +80,7 @@ Generate two random tokens (for example `openssl rand -hex 32`), keep them in mo
 
 - `SELKIES_ENABLE_BASIC_AUTH=false`, `SELKIES_MASTER_TOKEN=<master-token>`, `SELKIES_TOKENS_FILE=/config/selkies-tokens.json`
 - `SELKIES_FRAME_ANCESTORS=<Message Center origin>` so only Message Center can frame the desktop
-- `SELKIES_MANUAL_RESOLUTION="true|locked"`, `SELKIES_MANUAL_WIDTH=1920`, `SELKIES_MANUAL_HEIGHT=1080`: the desktop stays 1920×1080 whether or not a viewer is connected and whatever the viewer's window size, so client windows and the coordinates the adapter reads never shift under a resize
+- `SELKIES_MANUAL_RESOLUTION="true|locked"`, `SELKIES_MANUAL_WIDTH=1280`, `SELKIES_MANUAL_HEIGHT=720`: the desktop stays 1280×720 whether or not a viewer is connected and whatever the viewer's window size, so client windows and the coordinates the adapter reads never shift under a resize
 - `SELKIES_AUDIO_ENABLED=false`, `SELKIES_PRINTING_ENABLED=false` and `SELKIES_ENABLE_DUAL_MODE=false`: the native view streams over WebSockets, so the TURN server, the print queue and audio capture are not started
 - the published port bound to `127.0.0.1` only; the Worker reaches it through a Cloudflare Tunnel (`cloudflared` on the same machine, QUIC transport) and a Workers VPC HTTP service pointing at `127.0.0.1:<port>`
 - `AUTO_START_WECHAT` / `AUTO_START_QQ` set to `true` for the one client this container runs, and a non-empty `PASSWORD` (the start script still requires one)
