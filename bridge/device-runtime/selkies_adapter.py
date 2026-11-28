@@ -31,6 +31,10 @@ REQUEST_TIMEOUT = 15
 MAX_REMEMBERED = 300
 AVATAR_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 MAX_PROFILES = 20
+# Each picture costs opening its chat, so a scan takes a few and leaves the rest to the next one or to 取回.
+MAX_SCAN_PICTURES = 3
+# Pictures start only this many seconds into a scan, inside the runtime's 60-second scan limit.
+SCAN_PICTURE_WINDOW_S = 25
 MAX_BODY = 20000
 MAX_STATE_CONVERSATIONS = 1000
 FOLDER_REFRESH_MS = 10 * 60 * 1000
@@ -44,8 +48,10 @@ CONFIG_PATH = os.path.splitext(os.path.abspath(__file__))[0] + ".json"
 STATE_BASE = os.path.splitext(os.path.abspath(__file__))[0]
 
 APPS = {
-    "wechat": {"app_id": "wechat", "sign_in": ("扫码登录", "当前登录用户", "需在手机上完成登录"), "folder": "折叠的聊天", "prefix": "wx"},
-    "qq": {"app_id": "QQ", "sign_in": ("手机QQ扫码登录", "输入QQ密码"), "folder": "群助手", "prefix": "qq"},
+    "wechat": {"app_id": "wechat", "sign_in": ("扫码登录", "当前登录用户", "需在手机上完成登录"), "folder": "折叠的聊天", "prefix": "wx",
+               "park": "文件传输"},
+    "qq": {"app_id": "QQ", "sign_in": ("手机QQ扫码登录", "输入QQ密码"), "folder": "群助手", "prefix": "qq",
+           "park": "我的手机"},
 }
 # Rows that gather other chats rather than being one conversation.
 AGGREGATES = {
@@ -71,6 +77,8 @@ ACCOUNT_MARKERS = {
 }
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 SAFE_FILE_NAME = re.compile(r"^[^/\\\x00-\x1f]{1,200}$")
+# QQ's small [表情] faces are under media_nodes' size floor, so only these previews are fetched on their own.
+PICTURE_PREVIEW = re.compile(r"^\[(图片|动画表情)\]$")
 
 
 class AdapterError(Exception):
@@ -121,6 +129,7 @@ def load_state(profile):
     state.setdefault("conversations", {})
     state.setdefault("recent", {})
     state.setdefault("avatars", {})
+    state.setdefault("carry", {})
     state["profile"] = profile
     return state
 
@@ -135,6 +144,7 @@ def save_state(state):
                        for key, entries in state["recent"].items()}
     state["recent"] = {key: entries for key, entries in state["recent"].items() if entries}
     state["avatars"] = {key: at for key, at in state.get("avatars", {}).items() if key in state["conversations"]}
+    state["carry"] = {key: n for key, n in state.get("carry", {}).items() if key in state["conversations"]}
     path = state_path(state["profile"])
     directory = os.path.dirname(path)
     descriptor, temporary = tempfile.mkstemp(prefix=".selkies-state-", dir=directory)
@@ -833,6 +843,7 @@ class RowPictures:
 
 
 def scan(request, config):
+    started = time.monotonic()
     driver = request.get("driver")
     if driver not in APPS:
         raise AdapterError("driver_unsupported")
@@ -883,6 +894,7 @@ def scan(request, config):
 
     prefix = APPS[driver]["prefix"]
     messages, profiles, more = [], [], False
+    pictures_wanted = []
     for row in rows:
         if row["name"] in AGGREGATES[driver] or not row["preview"]:
             continue
@@ -892,6 +904,12 @@ def scan(request, config):
         group = bool(sender) or bool(previous and previous.get("g"))
         fingerprint = digest(row["preview"])
         unread = row["unread"] if isinstance(row["unread"], int) else 0
+        # Opening a chat to fetch its picture zeroes the client's count; the count it had is carried until a new
+        # message arrives already read (read on another device).
+        carry = state["carry"].get(conversation, 0)
+        if carry and previous and previous.get("p") != fingerprint and unread == 0:
+            carry = 0
+            state["carry"].pop(conversation, None)
         state["conversations"][conversation] = {"name": row["name"], "folder": row["placement"] == "folded", "at": now}
         if row["pinned"] is None:
             row["pinned"] = bool(previous and len(previous.get("s") or "") > 1 and previous["s"][1] == "1")
@@ -919,6 +937,8 @@ def scan(request, config):
             if group and owner and sender == owner:
                 message["isSelf"] = True
             messages.append(message)
+            if PICTURE_PREVIEW.match(message["body"]) and len(pictures_wanted) < MAX_SCAN_PICTURES:
+                pictures_wanted.append((message, row))
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
                    "conversationType": "group" if group else "direct", "placement": row["placement"],
                    "pinned": bool(row["pinned"]), "muted": bool(row["muted"])}
@@ -926,7 +946,7 @@ def scan(request, config):
             profile["lastMessagePreview"] = row["preview"][:500]
             profile["lastMessageAt"] = iso(now)
         if isinstance(row["unread"], int):
-            profile["unreadCount"] = row["unread"]
+            profile["unreadCount"] = row["unread"] + carry
             profile["unreadObservedAt"] = iso(now)
         if picture is not None and sum(len(p.get("avatarBase64", "")) for p in profiles) < 120_000:
             profile["avatarBase64"] = base64.b64encode(picture).decode("ascii")
@@ -934,6 +954,8 @@ def scan(request, config):
         profiles.append(profile)
         seen[conversation] = {"p": fingerprint, "u": unread, "g": group, "s": traits,
                               "at": now if changed else previous.get("at", now)}
+    if pictures_wanted:
+        attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
@@ -1655,6 +1677,47 @@ def save_file_as(desktop, driver, window_id, node, entry, file_name):
     raise AdapterError("file_not_saved")
 
 
+def capture_picture(desktop, driver, window_id, tree, target, request):
+    """Opens the chat `target` and stages its last on-screen image or sticker, cut from a screenshot."""
+    tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
+    desktop.park_pointer(window_id)
+    time.sleep(0.5)
+    nodes = media_nodes(driver, desktop.tree(window_id), "image", "")
+    if not nodes:
+        raise AdapterError("media_not_visible")
+    return stage_media(request, crop_window(desktop, window_id, nodes[-1]["bounds"]), "image.png", "image/png")
+
+
+def attach_pictures(desktop, driver, window_id, request, state, wanted, started):
+    """Attaches the picture of each scanned [图片] / [动画表情] message, then opens the account's own chat so no
+    fetched chat stays open and reads its next messages."""
+    budget = int(request.get("maxMediaBytes") or 0)
+    desktop.activate(window_id)
+    for message, row in wanted:
+        if time.monotonic() - started > SCAN_PICTURE_WINDOW_S:
+            break
+        conversation = message["conversationExternalId"]
+        target = state["conversations"].get(conversation)
+        try:
+            attachment = capture_picture(desktop, driver, window_id, desktop.tree(window_id), target,
+                                         dict(request, maxMediaBytes=budget))
+        except (AdapterError, OSError) as error:
+            print("picture_failed {}".format(error), file=sys.stderr)
+            continue
+        budget -= attachment["sizeBytes"]
+        message["attachments"] = [attachment]
+        if isinstance(row["unread"], int):
+            state["carry"][conversation] = row["unread"] + state["carry"].get(conversation, 0)
+    try:
+        tree = desktop.tree(window_id)
+        if driver == "wechat" and in_folder(driver, tree):
+            leave_folder(desktop, driver, window_id, tree)
+            tree = desktop.tree(window_id)
+        open_conversation(desktop, driver, window_id, tree, APPS[driver]["park"], False)
+    except AdapterError as error:
+        print("park_failed {}".format(error), file=sys.stderr)
+
+
 def fetch(request, config):
     """Fetches the last on-screen image, sticker or named file of a chat (opening it, which marks it read) and stages
     it for upload. Images and stickers are cut from a screenshot; files are saved through the client's 另存为."""
@@ -1671,21 +1734,19 @@ def fetch(request, config):
         window_id, tree = open_client(desktop, driver)
         check_account(desktop, driver, request)
         desktop.activate(window_id)
+        if kind == "image":
+            return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request)}
         tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
         desktop.park_pointer(window_id)
         time.sleep(0.5)
         nodes = media_nodes(driver, desktop.tree(window_id), kind, file_name)
         if not nodes:
             return {"ok": False, "error": "media_not_visible"}
-        if kind == "image":
-            data, name, mime = crop_window(desktop, window_id, nodes[-1]["bounds"]), "image.png", "image/png"
-        else:
-            path = save_file_as(desktop, driver, window_id, nodes[-1], entry, file_name)
-            with open(path, "rb") as handle:
-                data = handle.read()
-            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-            name, mime = file_name, "application/octet-stream"
-        return {"ok": True, "attachment": stage_media(request, data, name, mime)}
+        path = save_file_as(desktop, driver, window_id, nodes[-1], entry, file_name)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        return {"ok": True, "attachment": stage_media(request, data, file_name, "application/octet-stream")}
     except AdapterError as error:
         return {"ok": False, "error": str(error)}
     except OSError:

@@ -135,7 +135,11 @@ To try a send on a real account, send an ordinary message of the kind the accoun
 
 ### Fetching media
 
-Chat-list previews only say that a message is an image (`[图片]`), a sticker (`[动画表情]`) or a file (`[文件] name`); the content is in the chat itself, and opening a chat marks it read. So media is fetched only when the owner asks for it: a `fetch_media` command (`{externalConversationId, kind: "image" | "file", fileName}`) makes the runtime call the adapter with `{"op":"fetch", ..., "mediaDirectory", "maxMediaBytes"}`. The adapter opens the chat and takes the last on-screen element of that kind:
+Chat-list previews only say that a message is an image (`[图片]`), a sticker (`[动画表情]`) or a file (`[文件] name`); the content is in the chat itself.
+
+A scan fetches pictures on its own: for up to 3 scanned messages whose text is exactly `[图片]` or `[动画表情]`, and only within the scan's first 25 seconds, it opens the chat, cuts the last on-screen image from a screenshot and attaches it to the message. Opening a chat marks it read in the client, so the client's unread count is carried in the adapter state and added to the reported `unreadCount` until a new message arrives already read (read on another device). Afterwards the adapter opens the account's own chat (WeChat 文件传输, QQ 我的手机) so the fetched chat does not stay open and read its next messages.
+
+Files, and pictures a scan skipped, are fetched when the owner asks for them: a `fetch_media` command (`{externalConversationId, kind: "image" | "file", fileName}`) makes the runtime call the adapter with `{"op":"fetch", ..., "mediaDirectory", "maxMediaBytes"}`. The adapter opens the chat and takes the last on-screen element of that kind:
 
 - an image or sticker is cut from a screenshot of the chat as a PNG (a still picture, at screen resolution);
 - a file named `fileName` is saved through its context menu's 另存为 into the outgoing folder (only that exact menu item is clicked; the same menu holds 撤回 and 删除), and read once its size stops changing.

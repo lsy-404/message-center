@@ -276,10 +276,9 @@ const nativeDesktops = computed(() => {
       ? `${desktop.channel} · ${desktop.account}` : desktop.channel,
   }))
 })
-const activeNativeDesktop = computed(() =>
-  nativeDesktops.value.find((item) => item.key === nativeDesktopKey.value) ?? nativeDesktops.value[0] ?? null,
-)
-const nativeViewActive = computed(() => viewMode.value === 'native' && !!activeNativeDesktop.value)
+const activeNativeDesktop = computed(() => viewMode.value === 'native'
+  ? nativeDesktops.value.find((item) => item.key === nativeDesktopKey.value) ?? null : null)
+const nativeViewActive = computed(() => !!activeNativeDesktop.value)
 const filters = computed(() => {
   const labels = new Map<string, string>()
   for (const conversation of snapshot.value.conversations) {
@@ -303,6 +302,20 @@ const filters = computed(() => {
       channel: label,
       ...summarize(snapshot.value.conversations.filter((item) => channelLabel(item) === label)),
     })),
+  ]
+})
+const navItems = computed(() => {
+  if (viewMode.value !== 'native') return filters.value.map((filter) => ({ ...filter, desktopKey: '' }))
+  const [all, ...rest] = filters.value
+  const withDesktop = (id: string) => nativeDesktops.value.some((desktop) =>
+    filterConnectors(id).some((connector) => (connector.nativeDesktop || connector.id) === desktop.key))
+  return [
+    { ...all, desktopKey: '' },
+    ...nativeDesktops.value.map((desktop) => ({
+      id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
+      count: 0, unread: desktop.unread, desktopKey: desktop.key,
+    })),
+    ...rest.filter((filter) => !withDesktop(filter.id)).map((filter) => ({ ...filter, desktopKey: '' })),
   ]
 })
 const onlineConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'online').length)
@@ -460,6 +473,15 @@ const canSend = computed(() => {
         selectedConversation.value?.capabilities ?? [], file.mimeType, file.fileName,
       ))))
 })
+
+function filterConnectors(filterId: string, connectorId = '') {
+  return snapshot.value.connectors.filter((connector) => {
+    if (connectorId) return connector.id === connectorId
+    if (filterId === 'protocol:qq') return connector.kind === 'qq'
+    if (filterId.startsWith('channel:')) return channelLabel(connector) === filterId.slice('channel:'.length)
+    return false
+  })
+}
 
 function channelLabel(item: Connector | Conversation | null | undefined) {
   if (!item) return '未知'
@@ -1075,7 +1097,7 @@ async function selectConversation(conversation: Conversation, openMobileThread =
   restoreComposer(conversation.id)
   mobileThread.value = openMobileThread
   showInstances.value = false
-  showInfoView()
+  showInfoStream()
   loadedAttachmentImages.value = new Set()
   detailLoading.value = true
   snapshot.value.messages = []
@@ -1122,7 +1144,7 @@ function selectListItem(item: Conversation, openMobileThread = true) {
 function selectConversationById(conversationId: string) {
   const item = listItems.value.find((entry) => entry.id === conversationId)
   if (!item) return
-  showInfoView()
+  showInfoStream()
   void selectListItem(item)
 }
 
@@ -1136,7 +1158,7 @@ function selectFilter(id: string, connectorId = '') {
   activeConnectorId.value = connectorId
   showInstances.value = false
   mobileThread.value = false
-  showInfoView()
+  showInfoStream()
   applyConversationSelection(conversationListModel.value.selectionConversations)
 }
 
@@ -1273,7 +1295,7 @@ async function loadFiltered() {
 }
 
 function showFilteredView() {
-  showInfoView()
+  showInfoStream()
   showInstances.value = false
   showFiltered.value = true
   mobileThread.value = false
@@ -1536,16 +1558,37 @@ function writeStored(key: string, value: string) {
 const viewMode = ref<'info' | 'native'>(readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
 const nativeDesktopKey = ref(readStored(NATIVE_DESKTOP_KEY))
 
-function showInfoView() {
-  viewMode.value = 'info'
+function storeDesktopKey(key: string) {
+  nativeDesktopKey.value = key
+  writeStored(NATIVE_DESKTOP_KEY, key)
+}
+
+function showInfoStream() {
   showFiltered.value = false
+  if (viewMode.value === 'native' && nativeDesktopKey.value) storeDesktopKey('')
+}
+
+function showInfoView() {
+  const connector = activeNativeDesktop.value?.connector
+  viewMode.value = 'info'
   writeStored(VIEW_MODE_KEY, 'info')
+  showFiltered.value = false
+  showInstances.value = false
+  if (!connector) return
+  if (connector.kind === 'qq') return selectFilter('protocol:qq', connector.id)
+  const label = channelLabel(connector)
+  const shared = snapshot.value.connectors.filter((item) => channelLabel(item) === label).length > 1
+  selectFilter(`channel:${label}`, shared ? connector.id : '')
 }
 
 function showNativeView(connector?: Connector | null) {
   if (connector) {
-    nativeDesktopKey.value = connector.nativeDesktop || connector.id
-    writeStored(NATIVE_DESKTOP_KEY, nativeDesktopKey.value)
+    storeDesktopKey(connector.nativeDesktop || connector.id)
+  } else {
+    const keys = new Set(filterConnectors(activeFilter.value, activeConnectorId.value)
+      .map((item) => item.nativeDesktop || item.id))
+    const inScope = nativeDesktops.value.filter((desktop) => keys.has(desktop.key))
+    storeDesktopKey(inScope.find((desktop) => desktop.key === nativeDesktopKey.value)?.key ?? inScope[0]?.key ?? '')
   }
   viewMode.value = 'native'
   writeStored(VIEW_MODE_KEY, 'native')
@@ -1554,9 +1597,16 @@ function showNativeView(connector?: Connector | null) {
   mobileThread.value = false
 }
 
+function isNavItemActive(item: { id: string, desktopKey: string }) {
+  if (item.desktopKey) return item.desktopKey === activeNativeDesktop.value?.key
+  return activeFilter.value === item.id && !overlayPane.value && !nativeViewActive.value
+}
+
 function selectNativeDesktop(key: string) {
-  nativeDesktopKey.value = key
-  writeStored(NATIVE_DESKTOP_KEY, key)
+  storeDesktopKey(key)
+  showInstances.value = false
+  showFiltered.value = false
+  mobileThread.value = false
 }
 
 async function uploadFiles(event: Event) {
@@ -2122,53 +2172,24 @@ onUnmounted(() => {
       </div>
 
       <div v-if="nativeDesktops.length" class="view-switch" role="group" aria-label="视图">
-        <button type="button" :class="{ active: !nativeViewActive }" :aria-pressed="!nativeViewActive" @click="showInfoView(); showInstances = false">信息</button>
-        <button type="button" :class="{ active: nativeViewActive }" :aria-pressed="nativeViewActive" @click="showNativeView()">原生</button>
+        <button type="button" :class="{ active: viewMode === 'info' }" :aria-pressed="viewMode === 'info'" @click="showInfoView()">信息</button>
+        <button type="button" :class="{ active: viewMode === 'native' }" :aria-pressed="viewMode === 'native'" @click="showNativeView()">原生</button>
       </div>
 
       <nav class="nav-scroll" aria-label="收件箱分类">
         <div class="nav-section">
-          <p class="nav-label">{{ nativeViewActive ? '原生桌面' : '收件箱' }}</p>
-          <template v-if="nativeViewActive">
-            <button class="nav-item is-disabled" type="button" aria-disabled="true" title="切换到信息视图后可查看全部会话">
-              <span class="nav-glyph is-all" aria-hidden="true"><AppIcon name="inbox" :size="16" /></span>
-              <span class="nav-copy">全部</span>
-            </button>
-            <button
-              v-for="desktop in nativeDesktops"
-              :key="desktop.key"
-              class="nav-item"
-              :class="{ active: desktop.key === activeNativeDesktop?.key }"
-              type="button"
-              :title="desktop.label"
-              :aria-current="desktop.key === activeNativeDesktop?.key ? 'page' : undefined"
-              @click="selectNativeDesktop(desktop.key)"
-            >
-              <span
-                class="nav-glyph channel-tone"
-                :class="`tone-${channelTone(desktop.channel)}`"
-                :data-unread="desktop.unread > 0 || undefined"
-                aria-hidden="true"
-              >
-                <AppIcon v-if="channelIcon(desktop.channel)" :name="channelIcon(desktop.channel)!" :size="16" />
-                <template v-else>{{ channelGlyph(desktop.channel) }}</template>
-              </span>
-              <span class="nav-copy">{{ desktop.label }}</span>
-              <span v-if="desktop.unread" class="nav-count is-unread" aria-hidden="true">{{ desktop.unread > 99 ? '99+' : desktop.unread }}</span>
-              <span v-if="desktop.unread" class="sr-only">，{{ desktop.unread }} 条未读</span>
-            </button>
-          </template>
+          <p class="nav-label">收件箱</p>
           <button
-            v-for="filter in nativeViewActive ? [] : filters"
+            v-for="filter in navItems"
             :key="filter.id"
             class="nav-item"
-            :class="{ active: activeFilter === filter.id && !overlayPane && !nativeViewActive }"
+            :class="{ active: isNavItemActive(filter) }"
             type="button"
             :title="filter.label"
-            :aria-current="activeFilter === filter.id && !overlayPane && !nativeViewActive ? 'page' : undefined"
+            :aria-current="isNavItemActive(filter) ? 'page' : undefined"
             :data-channel="filter.channel || undefined"
             :data-unread-count="filter.unread"
-            @click="selectFilter(filter.id)"
+            @click="filter.desktopKey ? selectNativeDesktop(filter.desktopKey) : selectFilter(filter.id)"
           >
             <span
               class="nav-glyph"
@@ -2182,8 +2203,9 @@ onUnmounted(() => {
             </span>
             <span class="nav-copy">{{ filter.label }}</span>
             <span v-if="filter.unread" class="nav-count is-unread" aria-hidden="true">{{ filter.unread > 99 ? '99+' : filter.unread }}</span>
-            <span v-else class="nav-count" aria-hidden="true">{{ filter.count }}</span>
-            <span class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
+            <span v-else-if="!filter.desktopKey" class="nav-count" aria-hidden="true">{{ filter.count }}</span>
+            <span v-if="filter.desktopKey && filter.unread" class="sr-only">，{{ filter.unread }} 条未读</span>
+            <span v-else-if="!filter.desktopKey" class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
           </button>
           <button
             class="nav-item"
