@@ -618,38 +618,61 @@ def open_client(desktop, driver):
         return [w for w in desktop.call("/desktop").get("windows") or []
                 if w.get("app_id") == app["app_id"] and w.get("type") == "normal" and w.get("mapped")]
 
-    windows = client_windows()
-    if not windows and restore_from_tray(desktop, driver):
+    def main_window():
         windows = client_windows()
-    if not windows:
+        windows.sort(key=lambda w: -(w["rect"][2] * w["rect"][3]))
+        for window in windows:
+            window_id = int(window["id"])
+            tree = desktop.tree(window_id)
+            if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
+                raise AdapterError("client_signed_out")
+            if main_rows(driver, tree) is None and not in_folder(driver, tree):
+                tab = desktop.control(window_id, r'toggle button "消息"' if driver == "qq" else r'button "(WeChat|微信)"')
+                if not tab:
+                    continue
+                desktop.press(tab)
+                time.sleep(1)
+                tree = desktop.tree(window_id)
+                if main_rows(driver, tree) is None:
+                    continue
+            # Only rows on screen are in the tree, so a maximized window exposes the most chats.
+            if window.get("minimized"):
+                desktop.call("/window/{}/restore".format(window_id), "POST")
+            if window.get("minimized") or not window.get("maximized"):
+                desktop.call("/window/{}/maximize".format(window_id), "POST")
+                tree = desktop.tree(window_id)
+            if in_folder(driver, tree):
+                leave_folder(desktop, driver, window_id, tree)
+                tree = desktop.tree(window_id)
+            if main_rows(driver, tree) is not None:
+                return window_id, tree
+        return None
+
+    if not client_windows() and not restore_from_tray(desktop, driver):
         raise AdapterError("client_not_running")
-    windows.sort(key=lambda w: -(w["rect"][2] * w["rect"][3]))
+    found = main_window()
+    # A chat opened in a window of its own can leave the main window hidden in the tray.
+    if found is None and restore_from_tray(desktop, driver):
+        found = main_window()
+    if found is None:
+        raise AdapterError("chat_list_hidden")
+    if driver == "qq":
+        close_chat_windows(desktop, client_windows(), found[0])
+    return found
+
+
+def close_chat_windows(desktop, windows, main_id):
+    """Closes QQ chats opened in windows of their own, which float over the main window and take its clicks."""
     for window in windows:
-        window_id = int(window["id"])
-        tree = desktop.tree(window_id)
-        if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
-            raise AdapterError("client_signed_out")
-        if main_rows(driver, tree) is None and not in_folder(driver, tree):
-            tab = desktop.control(window_id, r'toggle button "消息"' if driver == "qq" else r'button "(WeChat|微信)"')
-            if not tab:
-                continue
-            desktop.press(tab)
-            time.sleep(1)
-            tree = desktop.tree(window_id)
-            if main_rows(driver, tree) is None:
-                continue
-        # Only rows on screen are in the tree, so a maximized window exposes the most chats.
-        if window.get("minimized"):
-            desktop.call("/window/{}/restore".format(window_id), "POST")
-        if window.get("minimized") or not window.get("maximized"):
-            desktop.call("/window/{}/maximize".format(window_id), "POST")
-            tree = desktop.tree(window_id)
-        if in_folder(driver, tree):
-            leave_folder(desktop, driver, window_id, tree)
-            tree = desktop.tree(window_id)
-        if main_rows(driver, tree) is not None:
-            return window_id, tree
-    raise AdapterError("chat_list_hidden")
+        if int(window["id"]) == main_id:
+            continue
+        tree = desktop.tree(int(window["id"]))
+        close = control_in(tree, r'button "关闭"')
+        if close and find(tree, lambda n: n.get("name") == "消息列表"):
+            # Pelorus `look` raises the window, which may sit under the maximized main window.
+            desktop.tool("look", window=int(window["id"]))
+            desktop.press(close)
+            time.sleep(0.3)
 
 
 def wechat_list_center(tree, list_name):
@@ -997,7 +1020,9 @@ def last_message(driver, tree):
 
 def qq_result_match(item, name):
     """How a QQ search result names `name`: "exact", "truncated" (a long name cut off with an ellipsis) or None.
-    Results list the name in pieces followed by descriptions such as member counts or the matched message."""
+    Results list the name in pieces followed by descriptions such as member counts or the matched message; the pieces
+    lose the spaces between them, so names are compared without whitespace."""
+    name = re.sub(r"\s+", "", name)
     joined = ""
     for child in walk(item):
         piece = text_of(child) if child is not item and child.get("role") == "static" else ""
@@ -1005,7 +1030,7 @@ def qq_result_match(item, name):
             continue
         if piece in ("...", "…"):
             return "truncated" if len(joined) >= 4 and name.startswith(joined) else None
-        joined += piece
+        joined += re.sub(r"\s+", "", piece)
         if joined == name:
             return "exact"
         if not name.startswith(joined):
@@ -1013,13 +1038,21 @@ def qq_result_match(item, name):
     return None
 
 
+def qq_search_queries(name):
+    """The whole name, then its first run of letters, digits or Chinese characters for names whose punctuation or
+    symbols QQ search does not match. An early run keeps the hit near the start of the name, which results otherwise
+    show behind an ellipsis."""
+    run = next((r for r in re.findall(r"[0-9A-Za-z\u4e00-\u9fff]+", name) if len(r) >= 2), "")
+    return [name] + ([run] if run and run != name else [])
+
+
 def restore_from_tray(desktop, driver):
-    """Shows a client whose window was hidden to the panel tray (WeChat's tray button is named, QQ's sits beside it)."""
+    """Shows a client whose main window was hidden to the panel tray (WeChat's tray button is named, QQ's sits beside it).
+    A task button carries its window's title, so one for a chat window is not taken for the tray icon."""
     panel = next((s for s in desktop.call("/desktop").get("surfaces") or [] if s.get("title") == "面板"), None)
     if panel is None:
         return False
     tree = desktop.tree(panel["id"])
-    # Only called with no client window mapped, so the panel has no task button for the client to confuse with.
     tray = [n for n in walk(tree) if n.get("role") == "button" and n.get("bounds")
             and n.get("name") not in ("开始菜单", "通知", "时钟", "显示桌面")]
     if driver == "wechat":
@@ -1057,16 +1090,19 @@ def open_conversation(desktop, driver, window_id, tree, name, folded):
         search = control_in(tree, r'entry\b')
         if not search:
             raise AdapterError("conversation_not_found")
-        type_into(desktop, name, search, replace=True)
-        results = []
+        results, match = [], None
 
         def exact_listed():
             results[:] = [n for n in walk(desktop.tree(window_id)) if n.get("role") == "list item" and n.get("bounds")]
             return any(qq_result_match(n, name) == "exact" for n in results)
-        wait_for(exact_listed, 3, every=0.1)
-        exact = [n for n in results if qq_result_match(n, name) == "exact"]
-        truncated = [n for n in results if qq_result_match(n, name) == "truncated"]
-        match = exact[0] if exact else (truncated[0] if len(truncated) == 1 else None)
+        for query in qq_search_queries(name):
+            type_into(desktop, query, search, replace=True)
+            wait_for(exact_listed, 3, every=0.1)
+            exact = [n for n in results if qq_result_match(n, name) == "exact"]
+            truncated = [n for n in results if qq_result_match(n, name) == "truncated"]
+            match = exact[0] if exact else (truncated[0] if len(truncated) == 1 else None)
+            if match is not None:
+                break
         if match is None:
             # Escape would hide the client to the tray, so the search text is cleared by hand.
             clear_input(desktop)
