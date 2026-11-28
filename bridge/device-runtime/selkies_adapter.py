@@ -34,7 +34,7 @@ MAX_PROFILES = 20
 # Each picture costs opening its chat, so a scan takes a few and leaves the rest to the next one or to 取回.
 MAX_SCAN_PICTURES = 3
 # Pictures start only this many seconds into a scan, inside the runtime's 60-second scan limit.
-SCAN_PICTURE_WINDOW_S = 25
+SCAN_PICTURE_WINDOW_S = 20
 MAX_BODY = 20000
 MAX_STATE_CONVERSATIONS = 1000
 FOLDER_REFRESH_MS = 10 * 60 * 1000
@@ -78,7 +78,9 @@ ACCOUNT_MARKERS = {
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 SAFE_FILE_NAME = re.compile(r"^[^/\\\x00-\x1f]{1,200}$")
 # QQ's small [表情] faces are under media_nodes' size floor, so only these previews are fetched on their own.
-PICTURE_PREVIEW = re.compile(r"^\[(图片|动画表情)\]$")
+PICTURE_PREVIEW = re.compile(r"\[(图片|动画表情)\]")
+# A picture still loading is a flat placeholder, which compresses to almost nothing.
+BLANK_PICTURE_BYTES = 1024
 
 
 class AdapterError(Exception):
@@ -937,7 +939,7 @@ def scan(request, config):
             if group and owner and sender == owner:
                 message["isSelf"] = True
             messages.append(message)
-            if PICTURE_PREVIEW.match(message["body"]) and len(pictures_wanted) < MAX_SCAN_PICTURES:
+            if PICTURE_PREVIEW.search(message["body"]) and len(pictures_wanted) < MAX_SCAN_PICTURES:
                 pictures_wanted.append((message, row))
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
                    "conversationType": "group" if group else "direct", "placement": row["placement"],
@@ -1681,11 +1683,13 @@ def capture_picture(desktop, driver, window_id, tree, target, request):
     """Opens the chat `target` and stages its last on-screen image or sticker, cut from a screenshot."""
     tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
     desktop.park_pointer(window_id)
-    time.sleep(0.5)
-    nodes = media_nodes(driver, desktop.tree(window_id), "image", "")
-    if not nodes:
-        raise AdapterError("media_not_visible")
-    return stage_media(request, crop_window(desktop, window_id, nodes[-1]["bounds"]), "image.png", "image/png")
+    for _ in range(4):
+        time.sleep(1)
+        nodes = media_nodes(driver, desktop.tree(window_id), "image", "")
+        data = crop_window(desktop, window_id, nodes[-1]["bounds"]) if nodes else b""
+        if len(data) > BLANK_PICTURE_BYTES:
+            return stage_media(request, data, "image.png", "image/png")
+    raise AdapterError("media_not_visible" if not nodes else "media_not_loaded")
 
 
 def attach_pictures(desktop, driver, window_id, request, state, wanted, started):
