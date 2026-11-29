@@ -5,7 +5,7 @@
 # DESKTOP_ROOT (default ~/.local/share/wechat-selkies) holds the shared password and frame-ancestors files and one folder
 # per instance with its config volume, master-token and browser-token, and the machine identity the clients tie sign-ins
 # to: hostname, machine-id, product-uuid and mac-address, generated once on first run so every recreation is the same
-# machine.
+# machine. SYS_PTRACE lets qq_store.py read the QQ client's memory for its database key.
 set -eu
 SRC="$(cd "$(dirname "$0")" && pwd)"
 D="${DESKTOP_ROOT:-$HOME/.local/share/wechat-selkies}"
@@ -34,7 +34,7 @@ docker rm -f "selkies-$NAME" >/dev/null 2>&1 || true
 docker run -d --name "selkies-$NAME" --hostname "$HOST" --mac-address "$(cat "$I/mac-address")" --restart unless-stopped \
   -v "$I/machine-id:/etc/machine-id:ro" -v "$I/machine-id:/var/lib/dbus/machine-id:ro" \
   -v "$I/product-uuid:/sys/devices/virtual/dmi/id/product_uuid:ro" \
-  -p "127.0.0.1:$PORT:3000" --shm-size 1gb --memory 3g \
+  -p "127.0.0.1:$PORT:3000" --shm-size 1gb --memory 3g --cap-add SYS_PTRACE \
   -e CUSTOM_USER=iris -e PASSWORD="$(cat "$D/password")" \
   -e SELKIES_ENABLE_BASIC_AUTH=false -e SELKIES_MASTER_TOKEN="$(cat "$I/master-token")" \
   -e SELKIES_TOKENS_FILE=/config/selkies-tokens.json -e SELKIES_FRAME_ANCESTORS="$(cat "$D/frame-ancestors")" \

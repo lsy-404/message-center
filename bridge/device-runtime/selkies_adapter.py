@@ -5,8 +5,9 @@ The runtime runs this executable once per request with one JSON object on stdin.
 ``selkies_adapter.json`` beside this file and a file holding the container's Selkies master token. A scan reads the
 client's chat list, and the chats folded into 群助手 / 折叠的聊天, through the container's Pelorus accessibility API and
 reports every chat whose last message changed. Input goes in with xdotool through ``docker exec``, since Pelorus pauses
-about a second after every action it performs. Scans never open a chat, so nothing is marked read. A send opens the
-chat, sends each file through the client's file picker and then the text, and checks the message list after each one
+about a second after every action it performs. Reading the list never opens a chat; a scanned picture or sticker comes
+from QQ's own message database and picture cache (``qq_store.py``, run inside the container), and a chat is opened only
+for a picture the client has not downloaded yet, or on WeChat. A send opens the chat, sends each file through the client's file picker and then the text, and checks the message list after each one
 before it reports a receipt.
 """
 
@@ -31,8 +32,10 @@ REQUEST_TIMEOUT = 15
 MAX_REMEMBERED = 300
 AVATAR_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 MAX_PROFILES = 20
-# Each picture costs opening its chat, so a scan takes a few and leaves the rest to the next one or to 取回.
+# A picture missing from the client's cache costs opening its chat, so a scan opens a few and leaves the rest to the
+# next one or to 取回.
 MAX_SCAN_PICTURES = 3
+QQ_LOAD_WAIT_S = 6
 # Pictures start only this many seconds into a scan, inside the runtime's 60-second scan limit.
 SCAN_PICTURE_WINDOW_S = 20
 MAX_BODY = 20000
@@ -45,6 +48,7 @@ MAX_ATTACHMENTS = 20
 OUTGOING_KEEP_S = 24 * 3600
 FILE_SEND_WAIT_S = 90
 CONFIG_PATH = os.path.splitext(os.path.abspath(__file__))[0] + ".json"
+QQ_STORE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qq_store.py")
 STATE_BASE = os.path.splitext(os.path.abspath(__file__))[0]
 
 APPS = {
@@ -299,6 +303,24 @@ class Desktop:
         png = base64.b64decode(image)
         width = int.from_bytes(png[16:20], "big")
         return png, (int(match.group(1)), int(match.group(2)), width / max(1, int(match.group(3))))
+
+    def store(self, payload):
+        """Runs qq_store.py inside the container on `payload` and returns its JSON result."""
+        try:
+            with open(QQ_STORE, encoding="utf-8") as handle:
+                source = handle.read() + "\nmain(__import__('json').loads({!r}))\n".format(json.dumps(payload))
+            result = subprocess.run([self.docker, "exec", "-i", self.name, "python3", "-"], input=source.encode("utf-8"),
+                                    capture_output=True, timeout=60, check=True)
+            return json.loads(result.stdout.decode("utf-8"))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise AdapterError("store_unreachable")
+
+    def read_file(self, path):
+        try:
+            return subprocess.run([self.docker, "exec", self.name, "cat", path], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=INPUT_TIMEOUT, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            raise AdapterError("media_read_failed")
 
     def park_pointer(self, window_id):
         """Moves the pointer onto the window's title bar so no list row is drawn hovered."""
@@ -962,7 +984,7 @@ def scan(request, config):
             if group and owner and sender == owner:
                 message["isSelf"] = True
             messages.append(message)
-            if PICTURE_PREVIEW.search(message["body"]) and len(pictures_wanted) < MAX_SCAN_PICTURES:
+            if PICTURE_PREVIEW.search(message["body"]):
                 pictures_wanted.append((message, row))
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
                    "conversationType": "group" if group else "direct", "placement": row["placement"],
@@ -1629,13 +1651,15 @@ def stage_media(request, data, file_name, mime_type):
     if len(data) > int(request.get("maxMediaBytes") or 0):
         raise AdapterError("media_too_large")
     sha256 = hashlib.sha256(data).hexdigest()
-    key = "fetch-{}-{}".format(sha256[:24], secrets.token_hex(4))
+    nonce = secrets.token_hex(4)
+    key = "fetch-{}-{}".format(sha256[:24], nonce)
     descriptor, temporary = tempfile.mkstemp(prefix=".fetch-", dir=directory)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
     os.replace(temporary, os.path.join(directory, key))
-    # The id goes into a URL path segment, where the runtime percent-encodes ":".
-    return {"externalId": "fetch-{}-{}".format(request.get("profile"), sha256), "fileName": file_name,
+    # The id goes into a URL path segment, where the runtime percent-encodes ":". The same sticker arrives in many
+    # messages and the Worker binds an attachment id to one message, so the id is unique per staging.
+    return {"externalId": "fetch-{}-{}-{}".format(request.get("profile"), sha256, nonce), "fileName": file_name,
             "mimeType": mime_type, "sizeBytes": len(data), "sha256": sha256, "stagingKey": key}
 
 
@@ -1715,10 +1739,59 @@ def save_file_as(desktop, driver, window_id, node, entry, file_name):
     raise AdapterError("file_not_saved")
 
 
-def capture_picture(desktop, driver, window_id, tree, target, request):
-    """Opens the chat `target` and stages its last on-screen image or sticker, cut from a screenshot."""
+PICTURE_TYPES = ((b"\xff\xd8\xff", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
+
+
+def qq_store_pictures(desktop, state, names):
+    """Per chat name, the MD5 and cache file of the picture in that chat's latest message with one, read from the
+    client's own database. The database key, found once in the client's memory, is kept in the state."""
+    try:
+        for _ in range(2):
+            if not state.get("qqKey"):
+                found = desktop.store({"op": "key"})
+                if not found.get("key"):
+                    raise AdapterError(found.get("error") or "key_not_found")
+                state["qqKey"] = found["key"]
+            result = desktop.store({"op": "pictures", "key": state["qqKey"], "names": names})
+            if result.get("error") != "key_rejected":
+                if result.get("error"):
+                    raise AdapterError(result["error"])
+                return result.get("pictures") or {}
+            state.pop("qqKey", None)
+        raise AdapterError("key_rejected")
+    except AdapterError as error:
+        print("qq_store_failed {}".format(error), file=sys.stderr)
+        return {}
+
+
+def stage_cached_picture(desktop, request, picture):
+    """Stages a picture file from the client's cache as it is (original format, animation kept)."""
+    if picture["size"] > int(request.get("maxMediaBytes") or 0):
+        raise AdapterError("media_too_large")
+    data = desktop.read_file(picture["path"])
+    for magic, mime_type, extension in PICTURE_TYPES:
+        if data.startswith(magic):
+            return stage_media(request, data, "{}.{}".format(picture["md5"], extension), mime_type)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return stage_media(request, data, picture["md5"] + ".webp", "image/webp")
+    raise AdapterError("media_type_unknown")
+
+
+def capture_picture(desktop, driver, window_id, tree, target, request, md5=None):
+    """Opens the chat `target` and stages its last picture: on QQ the file the client downloads for the picture with
+    `md5` once the chat shows it, otherwise the last on-screen image or sticker cut from a screenshot."""
     tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
     desktop.park_pointer(window_id)
+    if md5:
+        def located():
+            found = desktop.store({"op": "locate", "md5": md5})
+            return found if found.get("path") else None
+        try:
+            picture = wait_for(located, QQ_LOAD_WAIT_S, every=0.5)
+            if picture:
+                return stage_cached_picture(desktop, request, dict(picture, md5=md5))
+        except AdapterError as error:
+            print("qq_store_failed {}".format(error), file=sys.stderr)
     for _ in range(4):
         time.sleep(1)
         nodes = media_nodes(driver, desktop.tree(window_id), "image", "")
@@ -1729,25 +1802,37 @@ def capture_picture(desktop, driver, window_id, tree, target, request):
 
 
 def attach_pictures(desktop, driver, window_id, request, state, wanted, started):
-    """Attaches the picture of each scanned [图片] / [动画表情] message, then opens the account's own chat so no
-    fetched chat stays open and reads its next messages."""
+    """Attaches the picture of each scanned [图片] / [动画表情] message. On QQ a picture already in the client's cache is
+    taken from there without opening anything; a chat is opened only for a picture the client has not downloaded yet,
+    after which the adapter opens the account's own chat so no fetched chat stays open and reads its next messages."""
     budget = int(request.get("maxMediaBytes") or 0)
-    desktop.activate(window_id)
+    names = sorted({state["conversations"][m["conversationExternalId"]]["name"] for m, _ in wanted})
+    known = qq_store_pictures(desktop, state, names) if driver == "qq" else {}
+    opened = 0
     for message, row in wanted:
-        if time.monotonic() - started > SCAN_PICTURE_WINDOW_S:
-            break
         conversation = message["conversationExternalId"]
         target = state["conversations"].get(conversation)
+        picture = known.get(target["name"]) or {}
         try:
-            attachment = capture_picture(desktop, driver, window_id, desktop.tree(window_id), target,
-                                         dict(request, maxMediaBytes=budget))
+            if picture.get("path"):
+                attachment = stage_cached_picture(desktop, dict(request, maxMediaBytes=budget), picture)
+            else:
+                if opened >= MAX_SCAN_PICTURES or time.monotonic() - started > SCAN_PICTURE_WINDOW_S:
+                    continue
+                if not opened:
+                    desktop.activate(window_id)
+                opened += 1
+                if isinstance(row["unread"], int):
+                    state["carry"][conversation] = row["unread"] + state["carry"].get(conversation, 0)
+                attachment = capture_picture(desktop, driver, window_id, desktop.tree(window_id), target,
+                                             dict(request, maxMediaBytes=budget), picture.get("md5"))
         except (AdapterError, OSError) as error:
             print("picture_failed {}".format(error), file=sys.stderr)
             continue
         budget -= attachment["sizeBytes"]
         message["attachments"] = [attachment]
-        if isinstance(row["unread"], int):
-            state["carry"][conversation] = row["unread"] + state["carry"].get(conversation, 0)
+    if not opened:
+        return
     try:
         tree = desktop.tree(window_id)
         if driver == "wechat" and in_folder(driver, tree):
@@ -1759,8 +1844,9 @@ def attach_pictures(desktop, driver, window_id, request, state, wanted, started)
 
 
 def fetch(request, config):
-    """Fetches the last on-screen image, sticker or named file of a chat (opening it, which marks it read) and stages
-    it for upload. Images and stickers are cut from a screenshot; files are saved through the client's 另存为."""
+    """Fetches the last image, sticker or named file of a chat and stages it for upload. A QQ picture already in the
+    client's cache is taken from there; otherwise the chat is opened (which marks it read), images and stickers come
+    from the client's download (QQ) or a screenshot, and files are saved through the client's 另存为."""
     driver, kind = request.get("driver"), request.get("kind")
     file_name = request.get("fileName") if isinstance(request.get("fileName"), str) else ""
     if driver not in APPS or kind not in ("image", "file") or (kind == "file" and not SAFE_FILE_NAME.match(file_name)):
@@ -1775,7 +1861,14 @@ def fetch(request, config):
         check_account(desktop, driver, request)
         desktop.activate(window_id)
         if kind == "image":
-            return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request)}
+            picture = {}
+            if driver == "qq":
+                picture = qq_store_pictures(desktop, state, [target["name"]]).get(target["name"]) or {}
+                save_state(state)
+            if picture.get("path"):
+                return {"ok": True, "attachment": stage_cached_picture(desktop, request, picture)}
+            return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request,
+                                                              picture.get("md5"))}
         tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
         desktop.park_pointer(window_id)
         time.sleep(0.5)
