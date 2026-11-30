@@ -20,6 +20,7 @@ import urllib.request
 
 from command_signal import CommandSignal, SignalClosed
 from conversation_profiles import sync_profiles, sync_sender_avatars
+import network
 
 if os.name == "posix":
     import fcntl
@@ -1189,6 +1190,7 @@ class Relay:
 def main(argv):
     if len(argv) != 2:
         raise SystemExit("usage: device_runtime.py CONFIG.json")
+    network.install()
     config_path = os.path.abspath(argv[1])
     if os.name == "posix" and os.stat(config_path).st_mode & 0o077:
         raise SystemExit("config_permissions_must_be_private")
