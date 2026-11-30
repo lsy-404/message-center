@@ -2069,6 +2069,8 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
           : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
         agentRead: row.agent_state ? row.agent_state !== "pending" : null,
         attachments: displayedAttachments,
+        ...(row.connector_kind === "qq" && row.direction === "inbound" && !attachments.length &&
+          exactMessageId(row.external_id) && LOCAL_PICTURE.test(String(row.body || "")) ? { localMedia: true } : {}),
         ...(reply ? { reply } : {}),
         ...(row.connector_kind === "email" && row.direction === "inbound" && metadata.email ? { email: {
           subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
@@ -2979,6 +2981,21 @@ function fetchableMedia(body) {
   return null;
 }
 
+const LOCAL_PICTURE = /\[(图片|动画表情)\]/u;
+
+// A QQ message read from the client's database (`…:m<id>`) is fetched by its own id, so it need not be the newest,
+// and a picture anywhere in its text qualifies.
+function exactMessageId(externalId) {
+  return /:m\d+$/.test(String(externalId || ""));
+}
+
+function messageMedia(body, externalId) {
+  const media = fetchableMedia(body);
+  if (media || !exactMessageId(externalId)) return media;
+  const picture = LOCAL_PICTURE.exec(String(body || ""));
+  return picture ? { kind: "image", sticker: picture[1] !== "图片" } : null;
+}
+
 async function requestMediaFetch(env, identity, messageId) {
   const row = await env.DB.prepare(`
     SELECT m.id, m.external_id AS message_external_id, m.body, m.conversation_id, m.occurred_at, m.direction,
@@ -2988,7 +3005,7 @@ async function requestMediaFetch(env, identity, messageId) {
     JOIN connector_instances k ON k.id = c.connector_id WHERE m.id = ?
   `).bind(messageId).first();
   if (!row || row.direction !== "inbound") return fail("message_not_found", 404);
-  const media = fetchableMedia(row.body);
+  const media = messageMedia(row.body, row.message_external_id);
   const capabilities = new Set(safeJson(row.capabilities_json, []));
   if (!media || row.mode !== "device_relay" ||
       !capabilities.has(media.kind === "file" ? "receive_files" : "receive_images")) {
@@ -2999,9 +3016,7 @@ async function requestMediaFetch(env, identity, messageId) {
       AND (body LIKE '%[图片]%' OR body LIKE '%[动画表情]%' OR body LIKE '%[表情]%' OR body LIKE '%[文件]%')
     ORDER BY occurred_at DESC LIMIT 20
   `).bind(row.conversation_id, row.occurred_at).all();
-  // A message read from the client's database is fetched by its own id, so it need not be the newest.
-  const exact = /:m\d+$/.test(String(row.message_external_id || ""));
-  if (!exact && (newer.results || []).some((item) => {
+  if (!exactMessageId(row.message_external_id) && (newer.results || []).some((item) => {
     const later = fetchableMedia(item.body);
     return later?.kind === media.kind && (media.kind !== "file" || later.fileName === media.fileName);
   })) {
@@ -3039,7 +3054,7 @@ async function completeMediaFetch(env, commandId, connectorId, leaseToken, comma
     commandId, connectorId, leaseToken).run();
   if (!count(finished.meta?.changes)) throw new Error("invalid_command_lease");
   if (!attachment) return json({ ok: true, state: "failed" });
-  const message = await env.DB.prepare("SELECT id, body, metadata_json FROM messages WHERE id = ?")
+  const message = await env.DB.prepare("SELECT id, body, external_id, metadata_json FROM messages WHERE id = ?")
     .bind(command.message_id).first();
   const payload = safeJson(command.payload_json, {});
   const externalId = String(attachment.externalId || "").slice(0, 200);
@@ -3051,7 +3066,7 @@ async function completeMediaFetch(env, commandId, connectorId, leaseToken, comma
   `).bind(command.message_id, connectorId, externalId, String(payload.externalConversationId || "")).first();
   if (!linked || !message) return json({ ok: true, state: "completed", linked: false });
   const metadata = safeJson(message.metadata_json, {});
-  const sticker = fetchableMedia(message.body)?.sticker === true && String(linked.mime_type).startsWith("image/");
+  const sticker = messageMedia(message.body, message.external_id)?.sticker === true && String(linked.mime_type).startsWith("image/");
   const attachments = [...(Array.isArray(metadata.attachments) ? metadata.attachments : []), {
     externalId, fileName: linked.file_name, mimeType: linked.mime_type, sizeBytes: Number(linked.size_bytes),
     sha256: linked.sha256, ...(sticker ? { presentation: "sticker" } : {}),

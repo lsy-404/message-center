@@ -165,6 +165,7 @@ type Message = {
   agentRead?: boolean | null
   email?: { subject: string, from: string, to: string, attachmentNames: string[], hasRaw: boolean }
   attachments: Attachment[]
+  localMedia?: boolean
 }
 
 type StatusInfo = { label: string, tone: 'muted' | 'success' | 'warning' | 'danger', icon: IconName }
@@ -1536,11 +1537,11 @@ function canFetchMedia(message: Message, kind: string) {
   return conversation.capabilities.includes(kind === 'file' ? 'receive_files' : 'receive_images')
 }
 
-async function fetchMedia(message: Message) {
+async function fetchMedia(message: Message, quiet = false) {
   fetchingMessageIds.value = new Set([...fetchingMessageIds.value, message.id])
   try {
     await api(`/api/messages/${encodeURIComponent(message.id)}/fetch-media`, { method: 'POST' })
-    notify('已请求取回，完成后会出现在这条消息下')
+    if (!quiet) notify('已请求取回，完成后会出现在这条消息下')
     // A failed fetch leaves no trace in the thread, so the button comes back after the adapter's time limit.
     window.setTimeout(() => {
       const next = new Set(fetchingMessageIds.value)
@@ -1549,11 +1550,42 @@ async function fetchMedia(message: Message) {
     }, 200_000)
   } catch (error) {
     const code = error instanceof Error ? error.message : String(error)
-    notify(code === 'media_not_latest' ? '只能取回这个会话里最新的一张图片或最新的同名文件' : `取回失败：${code}`)
+    if (!quiet) notify(code === 'media_not_latest' ? '只能取回这个会话里最新的一张图片或最新的同名文件' : `取回失败：${code}`)
     const next = new Set(fetchingMessageIds.value)
     next.delete(message.id)
     fetchingMessageIds.value = next
   }
+}
+
+// Pictures of QQ messages stay on the node and are fetched by message id, without opening the chat, once the message
+// scrolls into view; each is tried once per page load, after which the 取回 button retries it.
+const localMediaTried = new Set<string>()
+const localMediaMessages = new WeakMap<Element, Message>()
+const localMediaObserver = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
+  for (const item of entries) {
+    const message = item.isIntersecting ? localMediaMessages.get(item.target) : undefined
+    if (!message) continue
+    localMediaObserver?.unobserve(item.target)
+    if (!message.localMedia || localMediaTried.has(message.id) || !canFetchMedia(message, 'image')) continue
+    localMediaTried.add(message.id)
+    void fetchMedia(message, true)
+  }
+}, { rootMargin: '200px 0px' })
+
+function watchLocalMedia(el: Element, message: Message | null) {
+  if (!localMediaObserver) return
+  localMediaObserver.unobserve(el)
+  if (!message?.localMedia || localMediaTried.has(message.id)) return
+  localMediaMessages.set(el, message)
+  localMediaObserver.observe(el)
+}
+
+const vLocalMedia = {
+  mounted: (el: Element, binding: { value: Message | null }) => watchLocalMedia(el, binding.value),
+  updated: (el: Element, binding: { value: Message | null, oldValue: Message | null }) => {
+    if (binding.value !== binding.oldValue) watchLocalMedia(el, binding.value)
+  },
+  unmounted: (el: Element) => localMediaObserver?.unobserve(el),
 }
 
 async function restoreFiltered(message: FilteredMessage, allowlist: boolean) {
@@ -2316,6 +2348,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  localMediaObserver?.disconnect()
   document.removeEventListener('pointerdown', onStickerPointer)
   document.removeEventListener('keydown', onStickerKeydown)
   document.removeEventListener('keydown', onPackDialogKeydown)
@@ -2782,6 +2815,7 @@ onUnmounted(() => {
             </article>
             <article
               v-else
+              v-local-media="entry.message.localMedia ? entry.message : null"
               :data-message-id="entry.message.id"
               class="message-row"
               :class="[entry.message.direction, { continuation: entry.continuation, 'by-agent': entry.byAgent, 'email-message': entry.message.email }]"
@@ -2887,9 +2921,9 @@ onUnmounted(() => {
                         type="button"
                         class="media-fetch"
                         :disabled="fetchingMessageIds.has(entry.message.id)"
-                        title="打开原会话取回内容，会把该会话标为已读"
+                        :title="entry.message.localMedia ? '从接入节点取回，不打开会话' : '打开原会话取回内容，会把该会话标为已读'"
                         @click="fetchMedia(entry.message)"
-                      >{{ fetchingMessageIds.has(entry.message.id) ? '取回中' : '取回' }}</button>
+                      >{{ fetchingMessageIds.has(entry.message.id) ? (entry.message.localMedia ? '加载中' : '取回中') : '取回' }}</button>
                     </span>
                   </template>
                   <div v-for="file in entry.message.attachments" :key="file.id" class="attachment">

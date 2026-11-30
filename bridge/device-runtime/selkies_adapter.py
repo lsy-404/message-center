@@ -49,7 +49,6 @@ FULL_SCAN_MS = 5 * 60 * 1000
 RECENT_SEND_MS = 15 * 60 * 1000
 SCROLL_PAGES = 8
 MASK_REFRESH_MS = 10 * 60 * 1000
-BACKLOG_PICTURE_MS = 60 * 60 * 1000
 MUTE_SWEEP_MS = 6 * 60 * 60 * 1000
 SWEEP_PAGES = 40
 SWEEP_START_S = 15
@@ -1097,15 +1096,10 @@ def scan(request, config):
     if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, cursor.get("a")) \
             and not unread_moved:
         # The list is as last read, so only the database's new messages go out, without re-reading the list.
-        messages, pictures_wanted = [], []
+        messages = []
         if feed and feed["messages"]:
-            for message, picture, row in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
-                messages.append(message)
-                if picture:
-                    pictures_wanted.append((message, row, picture))
+            messages = qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now)
             qq_cursor = feed_cursor(qq_cursor, feed["messages"])
-            if pictures_wanted:
-                attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
         sender_avatars = qq_sender_avatars(state, messages, now, started) if messages else []
         if isinstance((feed or {}).get("muted"), dict):
             state["quiet"] = feed["muted"]
@@ -1145,10 +1139,8 @@ def scan(request, config):
     pictures_wanted = []
     latest_at, avatar_fetches = {}, 0
     if feed:
-        for message, picture, row in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
+        for message in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
             messages.append(message)
-            if picture:
-                pictures_wanted.append((message, row, picture))
             stamp = int(datetime.datetime.fromisoformat(message["occurredAt"].replace("Z", "+00:00")).timestamp() * 1000)
             latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
         qq_cursor = feed_cursor(qq_cursor, feed["messages"])
@@ -1203,7 +1195,7 @@ def scan(request, config):
                 message.update({"presentation": "system", "isSelf": False, "senderName": row["name"][:200]})
             messages.append(message)
             if PICTURE_PREVIEW.search(message["body"]):
-                pictures_wanted.append((message, row, None))
+                pictures_wanted.append((message, row))
         quiet = ((feed or {}).get("muted") or {}).get(row["name"])
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
                    "conversationType": "group" if group else "direct", "placement": row["placement"],
@@ -2105,8 +2097,9 @@ def qq_store_feed(desktop, state, account, after, limit, names):
 
 
 def qq_feed_events(feed, account, owner, state, rows_by_name, now):
-    """(event, picture md5, list row or None) for each message of the feed in a chat the client names, oldest first.
-    A message this adapter sent itself is left out."""
+    """The event for each message of the feed in a chat the client names, oldest first. A message this adapter sent
+    itself is left out. Pictures stay in the client's cache and on QQ's media server, fetched by message id on
+    request, so scans upload none."""
     prefix = APPS["qq"]["prefix"]
     events = []
     for item in feed["messages"]:
@@ -2144,9 +2137,7 @@ def qq_feed_events(feed, account, owner, state, rows_by_name, now):
         elif item["notice"]:
             message.update({"presentation": "system", "isSelf": False})
             message.pop("senderId", None)
-        # Pictures of backlog older than an hour stay fetchable on request instead of slowing the catch-up.
-        fresh = now - item["time"] * 1000 < BACKLOG_PICTURE_MS
-        events.append((message, item["pictures"][-1] if item["pictures"] and not item["notice"] and fresh else None, row))
+        events.append(message)
     return events
 
 
@@ -2274,22 +2265,20 @@ def attach_pictures(desktop, driver, window_id, request, state, wanted, started)
     taken from there without opening anything; a chat is opened only for a picture the client has not downloaded yet,
     after which the adapter opens the account's own chat so no fetched chat stays open and reads its next messages."""
     budget = int(request.get("maxMediaBytes") or 0)
-    names = sorted({state["conversations"][m["conversationExternalId"]]["name"] for m, _, p in wanted if not p})
+    names = sorted({state["conversations"][m["conversationExternalId"]]["name"] for m, _ in wanted})
     known = qq_store_pictures(desktop, state, names) if driver == "qq" and names else {}
     opened = 0
-    for message, row, listed in wanted:
+    for message, row in wanted:
         # Past this point the scan would run out of the runtime's time; the rest can be fetched on request.
         if time.monotonic() - started > SCAN_PICTURE_WINDOW_S + 10:
             break
         conversation = message["conversationExternalId"]
         target = state["conversations"].get(conversation)
-        picture = listed or known.get(target["name"]) or {}
+        picture = known.get(target["name"]) or {}
         try:
             attachment = None
             if picture.get("path"):
                 attachment = stage_cached_picture(desktop, dict(request, maxMediaBytes=budget), picture)
-            elif listed:
-                attachment = qq_picture_without_opening(desktop, state, dict(request, maxMediaBytes=budget), listed)
             if attachment is None:
                 if opened >= MAX_SCAN_PICTURES or time.monotonic() - started > SCAN_PICTURE_WINDOW_S:
                     continue
