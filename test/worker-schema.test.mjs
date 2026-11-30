@@ -343,7 +343,7 @@ async function heartbeat(state) {
     body: JSON.stringify({ connectorId, state }),
   }), workerEnv, {});
 }
-assert.equal((await heartbeat('degraded')).status, 200);
+assert.equal((await heartbeat('busy')).status, 200);
 const invalidConnectorState = await heartbeat('maintenance');
 assert.equal(invalidConnectorState.status, 400);
 assert.equal((await invalidConnectorState.json()).error, 'invalid_connector_state');
@@ -1219,23 +1219,23 @@ const staleOnlineInbox = await worker.fetch(new Request('https://message.example
 }), workerEnv, {});
 assert.equal((await staleOnlineInbox.json()).connectors.find((item) => item.id === connectorId).state, 'offline');
 database.prepare('UPDATE connector_instances SET state = ?, last_seen_at = ? WHERE id = ?')
-  .run('degraded', new Date(Date.now() - 91_000).toISOString(), connectorId);
-const staleDegradedInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {
+  .run('fault', new Date(Date.now() - 91_000).toISOString(), connectorId);
+const staleFaultInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {
   headers: { ...auth.headers },
 }), workerEnv, {});
-assert.equal((await staleDegradedInbox.json()).connectors.find((item) => item.id === connectorId).state, 'offline');
+assert.equal((await staleFaultInbox.json()).connectors.find((item) => item.id === connectorId).state, 'offline');
 database.prepare('UPDATE connector_instances SET state = ?, last_seen_at = ? WHERE id = ?')
-  .run('degraded', new Date().toISOString(), connectorId);
-const freshDegradedInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {
+  .run('fault', new Date().toISOString(), connectorId);
+const freshFaultInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {
   headers: { ...auth.headers },
 }), workerEnv, {});
-assert.equal((await freshDegradedInbox.json()).connectors.find((item) => item.id === connectorId).state, 'degraded');
+assert.equal((await freshFaultInbox.json()).connectors.find((item) => item.id === connectorId).state, 'fault');
 database.prepare('UPDATE connector_instances SET state = ?, last_seen_at = ? WHERE id = ?')
-  .run('degraded', null, connectorId);
-const missingSeenDegradedInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {
+  .run('fault', null, connectorId);
+const missingSeenFaultInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {
   headers: { ...auth.headers },
 }), workerEnv, {});
-assert.equal((await missingSeenDegradedInbox.json()).connectors.find((item) => item.id === connectorId).state, 'offline');
+assert.equal((await missingSeenFaultInbox.json()).connectors.find((item) => item.id === connectorId).state, 'offline');
 database.prepare('UPDATE connector_instances SET state = ?, last_seen_at = ? WHERE id = ?')
   .run('invalid-state', new Date().toISOString(), connectorId);
 const invalidStoredStateInbox = await worker.fetch(new Request('https://message.example.com/api/inbox', {

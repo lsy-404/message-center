@@ -44,7 +44,7 @@ import {
 import { splitQqFaces, type QqFaceTable } from './qq-faces.mjs'
 import { parseMessageBody, previewText, type CardKind, type MediaKind, type MoneyKind } from './rich-body.mjs'
 
-type ConnectorState = 'online' | 'offline' | 'degraded'
+type ConnectorState = 'online' | 'busy' | 'fault' | 'offline'
 
 type AgentAccess = 'none' | 'read' | 'send'
 
@@ -266,6 +266,7 @@ const nativeDesktops = computed(() => {
     const ids = new Set(group.connectors.map((connector) => connector.id))
     return {
       key: group.key,
+      state: worstState(group.connectors),
       channel: [...new Set(group.connectors.map((connector) => channelLabel(connector)))].join(' · '),
       account: group.connectors.map((connector) => connector.accountLabel).join(' · '),
       unread: unreadTotal(snapshot.value.conversations.filter((item) => ids.has(item.connectorId))),
@@ -295,12 +296,13 @@ const filters = computed(() => {
     sources.set(label, [...(sources.get(label) ?? []), connector])
   }
   return [
-    { id: 'all', label: '全部', channel: '', connectorId: '', ...summarize(listItems.value) },
+    { id: 'all', label: '全部', channel: '', connectorId: '', state: null, ...summarize(listItems.value) },
     ...[...sources.entries()].flatMap(([label, connectors]) => connectors.map((connector) => ({
       id: connector.kind === 'qq' ? 'protocol:qq' : `channel:${label}`,
       label: connectors.length > 1 ? `${label} · ${connector.accountLabel}` : label,
       channel: label,
       connectorId: connector.id,
+      state: connector.state as ConnectorState | null,
       ...summarize(snapshot.value.conversations.filter((item) => item.connectorId === connector.id)),
     }))),
   ]
@@ -314,14 +316,20 @@ const navItems = computed(() => {
     { ...all, desktopKey: '' },
     ...nativeDesktops.value.map((desktop) => ({
       id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
-      count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '',
+      count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '', state: desktop.state as ConnectorState | null,
     })),
     ...rest.filter((filter) => !withDesktop(filter.id, filter.connectorId))
       .map((filter) => ({ ...filter, desktopKey: '' })),
   ]
 })
-const onlineConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'online').length)
-const degradedConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'degraded').length)
+const connectorCounts = computed(() => {
+  const counts: Record<ConnectorState, number> = { online: 0, busy: 0, fault: 0, offline: 0 }
+  for (const connector of snapshot.value.connectors) counts[connector.state in counts ? connector.state : 'offline'] += 1
+  return counts
+})
+const reachableConnectorCount = computed(() => connectorCounts.value.online + connectorCounts.value.busy)
+const brandState = computed<ConnectorState>(() => connectorCounts.value.fault ? 'fault'
+  : connectorCounts.value.offline ? 'offline' : connectorCounts.value.busy ? 'busy' : 'online')
 const activeFilterLabel = computed(() => {
   const entry = filters.value.find((item) => item.id === activeFilter.value && item.connectorId === activeConnectorId.value)
   if (entry && entry.id !== 'all') return entry.label
@@ -440,7 +448,7 @@ const hasKnownConversationActivity = computed(() => Boolean(
 ))
 
 const connectorReachable = computed(() => selectedConversationConnector.value?.state === 'online'
-  || selectedConversationConnector.value?.state === 'degraded')
+  || selectedConversationConnector.value?.state === 'busy')
 const canSendText = computed(() => Boolean(connectorReachable.value && selectedConversation.value?.capabilities.includes('send_text')))
 const deviceConversation = computed(() => selectedConversationConnector.value?.mode === 'device_relay')
 const maxTextLength = computed(() => deviceConversation.value ? 500 : 20_000)
@@ -540,14 +548,20 @@ function initials(value?: string | null) {
   return [...text].slice(0, 2).join('') || '?'
 }
 
+const STATE_LABELS: Record<ConnectorState, string> = { online: '在线', busy: '忙', fault: '故障', offline: '离线' }
+const STATE_SEVERITY: ConnectorState[] = ['online', 'busy', 'offline', 'fault']
+
 function statusLabel(state?: string | null) {
-  if (state === 'online') return '在线'
-  if (state === 'degraded') return '部分同步'
-  return '离线'
+  return STATE_LABELS[state as ConnectorState] ?? STATE_LABELS.offline
+}
+
+function worstState(connectors: Connector[]): ConnectorState {
+  return connectors.reduce<ConnectorState>((worst, connector) =>
+    STATE_SEVERITY.indexOf(connector.state) > STATE_SEVERITY.indexOf(worst) ? connector.state : worst, 'online')
 }
 
 function statusIcon(state: ConnectorState) {
-  return state === 'online' ? 'plugConnected' : state === 'degraded' ? 'warning' : 'plugDisconnected'
+  return state === 'online' ? 'plugConnected' : state === 'busy' ? 'clock' : state === 'fault' ? 'warning' : 'plugDisconnected'
 }
 
 function deliveryStateInfo(message: Message): StatusInfo | null {
@@ -2174,7 +2188,7 @@ onUnmounted(() => {
         <span class="brand-mark" aria-hidden="true"><AppIcon name="brand" :size="18" /></span>
         <span class="brand-copy">
           <strong>Message Center</strong>
-          <small><span class="presence-dot" :class="onlineConnectorCount ? 'online' : degradedConnectorCount ? 'degraded' : 'offline'" />{{ onlineConnectorCount }} 在线<span v-if="degradedConnectorCount"> · {{ degradedConnectorCount }} 部分同步</span><span v-if="snapshot.connectors.length"> / {{ snapshot.connectors.length }} 接入</span></small>
+          <small><span class="presence-dot" :class="brandState" />{{ connectorCounts.online }} 在线<span v-if="connectorCounts.busy"> · {{ connectorCounts.busy }} 忙</span><span v-if="connectorCounts.fault"> · {{ connectorCounts.fault }} 故障</span><span v-if="snapshot.connectors.length"> / {{ snapshot.connectors.length }} 接入</span></small>
         </span>
       </div>
 
@@ -2207,8 +2221,10 @@ onUnmounted(() => {
               <AppIcon v-if="!filter.channel" name="inbox" :size="16" />
               <AppIcon v-else-if="channelIcon(filter.channel)" :name="channelIcon(filter.channel)!" :size="16" />
               <template v-else>{{ channelGlyph(filter.channel) }}</template>
+              <span v-if="filter.state" class="presence-dot nav-presence" :class="filter.state" />
             </span>
             <span class="nav-copy">{{ filter.label }}</span>
+            <span v-if="filter.state" class="sr-only">，{{ statusLabel(filter.state) }}</span>
             <span v-if="filter.unread" class="nav-count is-unread" aria-hidden="true">{{ filter.unread > 99 ? '99+' : filter.unread }}</span>
             <span v-else-if="!filter.desktopKey" class="nav-count" aria-hidden="true">{{ filter.count }}</span>
             <span v-if="filter.desktopKey && filter.unread" class="sr-only">，{{ filter.unread }} 条未读</span>
@@ -2240,15 +2256,15 @@ onUnmounted(() => {
             :aria-current="showInstances ? 'page' : undefined"
             @click="showConnectorManagement"
           >
-            <span class="nav-glyph is-system" :data-alert="onlineConnectorCount < snapshot.connectors.length || undefined" aria-hidden="true">
+            <span class="nav-glyph is-system" :data-alert="reachableConnectorCount < snapshot.connectors.length || undefined" aria-hidden="true">
               <AppIcon name="settings" :size="16" />
             </span>
             <span class="nav-copy">接入管理</span>
             <span
               class="nav-count"
-              :class="{ 'is-alert': onlineConnectorCount < snapshot.connectors.length }"
+              :class="{ 'is-alert': reachableConnectorCount < snapshot.connectors.length }"
               aria-hidden="true"
-            >{{ onlineConnectorCount + degradedConnectorCount }}/{{ snapshot.connectors.length }}</span>
+            >{{ reachableConnectorCount }}/{{ snapshot.connectors.length }}</span>
           </button>
         </div>
       </nav>
@@ -2979,7 +2995,7 @@ onUnmounted(() => {
         </button>
         <div>
           <h1>接入管理</h1>
-          <p>{{ snapshot.connectors.length }} 个账号 · {{ onlineConnectorCount }} 个在线<span v-if="degradedConnectorCount"> · {{ degradedConnectorCount }} 个部分同步</span></p>
+          <p>{{ snapshot.connectors.length }} 个账号 · {{ connectorCounts.online }} 个在线<span v-if="connectorCounts.busy"> · {{ connectorCounts.busy }} 个忙</span><span v-if="connectorCounts.fault"> · {{ connectorCounts.fault }} 个故障</span><span v-if="connectorCounts.offline"> · {{ connectorCounts.offline }} 个离线</span></p>
         </div>
       </header>
       <section class="push-panel" aria-label="手机通知">

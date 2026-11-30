@@ -1424,7 +1424,7 @@ class DeviceRuntimeTests(unittest.TestCase):
         self.assertEqual(len(scans), 2)
         self.assertEqual(len([call for call in calls if call[1].endswith("/heartbeat")]), 2)
 
-    def test_scan_failure_still_sends_offline_heartbeat_during_connector_backoff(self):
+    def test_scan_failure_still_sends_fault_heartbeat_during_connector_backoff(self):
         heartbeat_payloads = []
         now = [1000.0]
 
@@ -1444,7 +1444,7 @@ class DeviceRuntimeTests(unittest.TestCase):
             relay.pass_once()
 
         self.assertEqual(len(heartbeat_payloads), 1)
-        self.assertTrue(all(item["state"] == "offline" for item in heartbeat_payloads))
+        self.assertTrue(all(item["state"] == "fault" for item in heartbeat_payloads))
 
     def test_outbox_ack_does_not_mark_stale_source_online_or_open_command_gate(self):
         for index in range(runtime.MAX_DELIVERIES_PER_PASS * runtime.MAX_OUTBOX_BATCH_MESSAGES + 1):
@@ -1467,7 +1467,7 @@ class DeviceRuntimeTests(unittest.TestCase):
             relay.pass_once()
 
         heartbeat = next(payload for _method, path, payload in calls if path.endswith("/heartbeat"))
-        self.assertEqual(heartbeat["state"], "offline")
+        self.assertEqual(heartbeat["state"], "fault")
         self.assertFalse(relay.health["connector-a"])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 1)
         self.assertFalse(any(method == "GET" and path.startswith("/api/connectors/commands")
@@ -1499,12 +1499,12 @@ class DeviceRuntimeTests(unittest.TestCase):
         heartbeat_rows = [row for row in calls if row[2].endswith("/heartbeat")]
         event_rows = [row for row in calls if row[2].endswith("/events")]
         self.assertEqual(len(event_rows), 3)
-        self.assertEqual([row[3]["state"] for row in heartbeat_rows], ["offline"] * 3)
+        self.assertEqual([row[3]["state"] for row in heartbeat_rows], ["fault"] * 3)
         for index, event_row in enumerate(event_rows):
             following = [row for row in calls if row[0] >= event_row[0] + 60]
             self.assertTrue(following)
             self.assertTrue(following[0][2].endswith("/heartbeat"))
-            self.assertEqual(following[0][3]["state"], "offline")
+            self.assertEqual(following[0][3]["state"], "fault")
         self.assertFalse(any(row[1] == "GET" and "/commands?" in row[2] for row in calls))
 
     def test_same_state_heartbeat_is_throttled_but_state_change_is_immediate(self):
@@ -1529,7 +1529,7 @@ class DeviceRuntimeTests(unittest.TestCase):
         self.assertEqual(calls, [(100.0, "online"), (110.0, "offline"),
                                  (150.0, "offline")])
 
-    def test_failed_outbox_delivery_does_not_extend_offline_heartbeat(self):
+    def test_failed_outbox_delivery_does_not_extend_fault_heartbeat(self):
         message = self.event("queued")
         self.db.execute(
             "INSERT INTO outbox(connector_id,profile,external_id,body,size) VALUES(?,?,?,?,1)",
@@ -1549,7 +1549,7 @@ class DeviceRuntimeTests(unittest.TestCase):
             relay.pass_once()
 
         heartbeat = next(payload for _method, path, payload in calls if path.endswith("/heartbeat"))
-        self.assertEqual(heartbeat["state"], "offline")
+        self.assertEqual(heartbeat["state"], "fault")
         self.assertFalse(relay.health["connector-a"])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 1)
         self.assertFalse(any(method == "GET" and path.startswith("/api/connectors/commands")
@@ -1585,7 +1585,7 @@ class DeviceRuntimeTests(unittest.TestCase):
         with patch.object(runtime.time, "monotonic", return_value=1000.0):
             relay.pass_once()
 
-        self.assertEqual(heartbeats, {"connector-a": "offline", "connector-b": "offline"})
+        self.assertEqual(heartbeats, {"connector-a": "fault", "connector-b": "fault"})
         self.assertFalse(relay.health["connector-a"])
         self.assertFalse(relay.health["connector-b"])
 

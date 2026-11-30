@@ -405,9 +405,16 @@ class Relay:
         return True
 
     def connector_heartbeat_state(self, connector_id):
-        if time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30:
-            return "offline"
-        return "online" if self.health[connector_id] else "offline"
+        """`fault` when the last scan failed or scans stalled, `busy` while catching up (the source reported more, or
+        the outbox holds more than one pass of deliveries), else `online`. `offline` is the Worker's call when the
+        device stops reporting."""
+        if (not self.health[connector_id]
+                or time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30):
+            return "fault"
+        backlog = self.db.execute("SELECT COUNT(*) FROM outbox WHERE connector_id=?", (connector_id,)).fetchone()[0]
+        if self.scan_interval[connector_id] == 2 or backlog > MAX_DELIVERIES_PER_PASS:
+            return "busy"
+        return "online"
 
     def select_connector(self, connector):
         self.connector = connector["id"]

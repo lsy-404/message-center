@@ -301,7 +301,7 @@ async function connectorRow(env, connectorId) {
   return env.DB.prepare("SELECT * FROM connector_instances WHERE id = ?").bind(connectorId).first();
 }
 
-const CONNECTOR_STATES = new Set(["online", "offline", "degraded"]);
+const CONNECTOR_STATES = new Set(["online", "busy", "fault", "offline"]);
 
 // A device with a live signal socket heartbeats every 10 minutes instead of every 30 seconds.
 function liveState(row, live = new Set()) {

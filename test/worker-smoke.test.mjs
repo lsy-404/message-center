@@ -231,11 +231,11 @@ assert.doesNotMatch(vueSource, /{{\s*message\.deliveryState\s*}}/);
 assert.match(uiStyles, /--accent-base/);
 assert.match(fluentNotice, /Microsoft Corporation/);
 assert.match(fluentLicense, /Apache License/);
-assert.match(vueSource, /type ConnectorState = 'online' \| 'offline' \| 'degraded'/);
-assert.match(vueSource, /部分同步/);
+assert.match(vueSource, /type ConnectorState = 'online' \| 'busy' \| 'fault' \| 'offline'/);
+assert.match(vueSource, /busy: '忙', fault: '故障'/);
 assert.match(vueSource, /connectorReachable/);
-assert.match(uiStyles, /\.presence-dot\.degraded/);
-assert.match(uiStyles, /\.status-pill\.degraded/);
+assert.match(uiStyles, /\.presence-dot\.fault/);
+assert.match(uiStyles, /\.status-pill\.fault/);
 
 const staticAsset = await worker.fetch(new Request('https://message.example.com/assets/app.js', {
   headers: auth.headers,

@@ -65,6 +65,10 @@ button { color: inherit; }
   --danger-text: #b42318;
   --presence-online: #0f9f6e;
   --presence-online-ring: rgba(15, 159, 110, .18);
+  --presence-busy: #d97706;
+  --presence-busy-ring: rgba(217, 119, 6, .18);
+  --presence-fault: #d92d20;
+  --presence-fault-ring: rgba(217, 45, 32, .18);
   --shadow-soft: 0 1px 2px rgba(0, 0, 0, .06);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, .07), 0 0 0 1px rgba(0, 0, 0, .02);
   --thread-bg: #f6f7f9;
@@ -95,6 +99,10 @@ button { color: inherit; }
   --danger-text: #ffa3ad;
   --presence-online: #3fcf8e;
   --presence-online-ring: rgba(63, 207, 142, .2);
+  --presence-busy: #f5b83d;
+  --presence-busy-ring: rgba(245, 184, 61, .2);
+  --presence-fault: #ff6b6b;
+  --presence-fault-ring: rgba(255, 107, 107, .2);
   --shadow-soft: 0 1px 2px rgba(0, 0, 0, .3);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, .35), 0 0 0 1px rgba(255, 255, 255, .03);
   --thread-bg: #1c1c1c;
@@ -290,8 +298,14 @@ button { color: inherit; }
   background: var(--text-disabled);
 }
 .presence-dot.online { background: var(--presence-online); box-shadow: 0 0 0 2px var(--presence-online-ring); }
-.presence-dot.degraded { background: var(--warning-text); box-shadow: 0 0 0 2px var(--warning-bg); }
+.presence-dot.busy { background: var(--presence-busy); box-shadow: 0 0 0 2px var(--presence-busy-ring); }
+.presence-dot.fault { background: var(--presence-fault); box-shadow: 0 0 0 2px var(--presence-fault-ring); }
 .presence-dot.offline { background: var(--text-disabled); opacity: .7; }
+.nav-presence { position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border: 2px solid var(--app-bg); box-sizing: content-box; }
+.nav-presence.online, .nav-presence.busy, .nav-presence.fault { box-shadow: none; }
+.nav-presence.offline { opacity: 1; }
+.nav-item:hover .nav-presence { border-color: var(--row-hover); }
+.nav-item.active .nav-presence { border-color: var(--subtle-secondary); }
 
 .nav-footer { display: flex; flex: 0 0 auto; margin-top: 9px; align-items: center; justify-content: space-between; padding: 9px 3px 0; border-top: 1px solid var(--stroke-divider); }
 .license-link { padding: 5px; color: var(--text-tertiary); font-size: 11px; text-decoration: none; }
@@ -569,7 +583,8 @@ button { color: inherit; }
 .channel-tag { padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; line-height: 16px; }
 .presence { display: inline-flex; align-items: center; gap: 5px; }
 .presence.online { color: var(--success-text); }
-.presence.degraded { color: var(--warning-text); }
+.presence.busy { color: var(--presence-busy); }
+.presence.fault { color: var(--danger-text); }
 .mobile-back { display: none; }
 
 /* Contacts */
@@ -1089,7 +1104,8 @@ button { color: inherit; }
 .instance-card > header { display: flex; align-items: center; gap: 12px; padding: 16px 16px 10px; }
 .instance-glyph { display: grid; width: 38px; height: 38px; flex: 0 0 auto; place-items: center; border-radius: 9px; font-size: 14px; font-weight: 700; }
 .instance-card.offline .instance-glyph { opacity: .55; }
-.instance-card.degraded .instance-glyph { color: var(--warning-text); }
+.instance-card.busy .instance-glyph { color: var(--presence-busy); }
+.instance-card.fault .instance-glyph { color: var(--danger-text); }
 .instance-heading { min-width: 0; flex: 1; }
 .instance-heading p { margin: 0 0 1px; color: var(--text-tertiary); font-size: 12px; }
 .instance-heading h2 { margin: 0; overflow: hidden; font-size: 16px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
@@ -1106,7 +1122,8 @@ button { color: inherit; }
   white-space: nowrap;
 }
 .status-pill.online { color: var(--success-text); background: var(--success-bg); }
-.status-pill.degraded { color: var(--warning-text); background: var(--warning-bg); }
+.status-pill.busy { color: var(--warning-text); background: var(--warning-bg); }
+.status-pill.fault { color: var(--danger-text); background: var(--danger-bg); }
 .instance-seen { display: flex; align-items: center; gap: 6px; margin: 0; padding: 0 16px 12px; color: var(--text-tertiary); font-size: 12px; }
 .instance-seen time { color: var(--text-secondary); }
 .instance-card dl {
