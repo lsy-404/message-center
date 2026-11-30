@@ -158,6 +158,10 @@ def resolve_local_paths(config, config_path):
     return config
 
 
+class StagedFileMissing(RuntimeError):
+    pass
+
+
 def run_adapter(path, request, timeout=30):
     deadline = time.monotonic() + timeout
     try:
@@ -287,7 +291,7 @@ class Relay:
                 raise ValueError("invalid_native_desktop")
         self.connector_by_id = {item["id"]: item for item in self.connectors}
         self.connector = self.connectors[0]["id"]
-        self.health = {item["id"]: False for item in self.connectors}
+        self.health = {item["id"]: None for item in self.connectors}
         self.last_scan = {item["id"]: float("-inf") for item in self.connectors}
         self.scan_interval = {item["id"]: 300 for item in self.connectors}
         self.registered = set()
@@ -404,16 +408,22 @@ class Relay:
         self.heartbeat_last_sent[connector_id] = time.monotonic()
         return True
 
+    def outbox_ceiling(self):
+        return max(1, int(self.config.get("outboxMaxBytes", DEFAULT_OUTBOX_BYTES)) // len(self.connectors))
+
     def connector_heartbeat_state(self, connector_id):
         """`fault` when the last scan failed or scans stalled, `busy` while catching up (the source reported more, or
-        the outbox holds more than one pass of deliveries), else `online`. `offline` is the Worker's call when the
-        device stops reporting."""
-        if (not self.health[connector_id]
-                or time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30):
+        the outbox holds more than one pass of deliveries or is full so scans wait), else `online`. `offline` is the
+        Worker's call when the device stops reporting."""
+        if self.health[connector_id] is False:
             return "fault"
         backlog = self.db.execute("SELECT COUNT(*) FROM outbox WHERE connector_id=?", (connector_id,)).fetchone()[0]
-        if self.scan_interval[connector_id] == 2 or backlog > MAX_DELIVERIES_PER_PASS:
+        if (self.scan_interval[connector_id] == 2 or backlog > MAX_DELIVERIES_PER_PASS
+                or self.count_bytes(connector_id) >= self.outbox_ceiling()):
             return "busy"
+        if (self.health[connector_id] is None
+                or time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30):
+            return "fault"
         return "online"
 
     def select_connector(self, connector):
@@ -582,7 +592,7 @@ class Relay:
             raise
 
     def scan_profile(self, profile, history=False):
-        ceiling = max(1, int(self.config.get("outboxMaxBytes", DEFAULT_OUTBOX_BYTES)) // len(self.connectors))
+        ceiling = self.outbox_ceiling()
         if self.count_bytes(self.connector) >= ceiling:
             return None
         row = self.db.execute("SELECT value FROM cursors WHERE connector_id=? AND profile=?",
@@ -805,6 +815,8 @@ class Relay:
             raise RuntimeError("https_required")
         file_id = attachment["externalId"]
         path = os.path.join(self.media_directory_for(self.connector), attachment["stagingKey"])
+        if not os.path.isfile(path):
+            raise StagedFileMissing(path)
         target = "/api/connectors/files/" + urllib.parse.quote(file_id, safe="")
         connection = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=30)
         deadline = time.monotonic() + MEDIA_UPLOAD_TIMEOUT
@@ -867,12 +879,19 @@ class Relay:
                 self.select_connector(connector)
                 rows, messages = self._outbox_prefix(connector_id, row)
                 message = messages[0]
-                attachments = message.get("attachments", [])
-                for attachment in attachments:
-                    self.upload_attachment(message, attachment)
+                attachments = []
+                for attachment in message.get("attachments", []):
+                    try:
+                        self.upload_attachment(message, attachment)
+                    except StagedFileMissing:
+                        # It can never upload; the message goes without it and stays fetchable.
+                        continue
+                    attachments.append(attachment)
                 if attachments:
                     message["attachments"] = [{key: value for key, value in attachment.items()
                                                if key != "stagingKey"} for attachment in attachments]
+                else:
+                    message.pop("attachments", None)
                 path = _event_route(message)
                 response = self.http_call("POST", path,
                                           {"connectorId": connector_id, "messages": messages})

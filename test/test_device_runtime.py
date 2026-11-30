@@ -1467,7 +1467,7 @@ class DeviceRuntimeTests(unittest.TestCase):
             relay.pass_once()
 
         heartbeat = next(payload for _method, path, payload in calls if path.endswith("/heartbeat"))
-        self.assertEqual(heartbeat["state"], "fault")
+        self.assertEqual(heartbeat["state"], "busy")
         self.assertFalse(relay.health["connector-a"])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 1)
         self.assertFalse(any(method == "GET" and path.startswith("/api/connectors/commands")
