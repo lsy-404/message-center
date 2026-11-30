@@ -1769,6 +1769,28 @@ def media_nodes(driver, tree, kind, file_name):
             and n["bounds"]["w"] >= 24 and n["bounds"]["h"] >= 24]
 
 
+# WeChat downloads received files into msg/file/<month>/ under their own names, a repeated name as "name(1).ext".
+WECHAT_RECEIVED_FILE = r"""
+import glob, os, re, sys
+name = sys.argv[1]
+stem, ext = os.path.splitext(name)
+same = re.compile(re.escape(stem) + r"(\(\d+\))?" + re.escape(ext) + "$")
+found = [p for p in glob.glob("/config/xwechat_files/*/msg/file/*/*") if same.match(os.path.basename(p)) and os.path.isfile(p)]
+if found:
+    sys.stdout.write(max(found, key=os.path.getmtime))
+"""
+
+
+def wechat_received_file(desktop, file_name):
+    """The newest copy WeChat downloaded of a received file named `file_name`, or None."""
+    try:
+        result = subprocess.run([desktop.docker, "exec", desktop.name, "python3", "-c", WECHAT_RECEIVED_FILE, file_name],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=INPUT_TIMEOUT, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.decode("utf-8", "replace") or None
+
+
 def save_file_as(desktop, driver, window_id, node, entry, file_name):
     """Saves a file message through its context menu's 另存为 into the outgoing folder; returns the host path."""
     host = os.path.expanduser(str(entry.get("outgoingDirectory") or ""))
@@ -1927,8 +1949,9 @@ def attach_pictures(desktop, driver, window_id, request, state, wanted, started)
 
 def fetch(request, config):
     """Fetches the last image, sticker or named file of a chat and stages it for upload. A QQ picture already in the
-    client's cache is taken from there; otherwise the chat is opened (which marks it read), images and stickers come
-    from the client's download (QQ) or a screenshot, and files are saved through the client's 另存为."""
+    client's cache, and a file WeChat already downloaded, are taken from there; otherwise the chat is opened (which
+    marks it read), images and stickers come from the client's download (QQ) or a screenshot, and files are saved
+    through the client's 另存为."""
     driver, kind = request.get("driver"), request.get("kind")
     file_name = request.get("fileName") if isinstance(request.get("fileName"), str) else ""
     if driver not in APPS or kind not in ("image", "file") or (kind == "file" and not SAFE_FILE_NAME.match(file_name)):
@@ -1951,6 +1974,10 @@ def fetch(request, config):
                 return {"ok": True, "attachment": stage_cached_picture(desktop, request, picture)}
             return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request,
                                                               picture.get("md5"))}
+        downloaded = wechat_received_file(desktop, file_name) if driver == "wechat" else None
+        if downloaded:
+            return {"ok": True, "attachment": stage_media(request, desktop.read_file(downloaded), file_name,
+                                                          "application/octet-stream")}
         tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
         desktop.park_pointer(window_id)
         time.sleep(0.5)

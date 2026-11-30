@@ -2963,7 +2963,7 @@ async function renewCommandLease(request, env, commandId) {
 
 const FETCHABLE_MEDIA = /^\[(图片|动画表情|表情|文件)\][ \t]*(.*)$/u;
 
-// The adapter takes the last element of the kind in the chat, so only a conversation's newest such message qualifies.
+// The adapter takes the last image of a chat, or the last file with the name, so only the newest such message qualifies.
 function fetchableMedia(body) {
   const lines = String(body || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   for (const line of lines) {
@@ -2998,7 +2998,10 @@ async function requestMediaFetch(env, identity, messageId) {
       AND (body LIKE '%[图片]%' OR body LIKE '%[动画表情]%' OR body LIKE '%[表情]%' OR body LIKE '%[文件]%')
     ORDER BY occurred_at DESC LIMIT 20
   `).bind(row.conversation_id, row.occurred_at).all();
-  if ((newer.results || []).some((item) => fetchableMedia(item.body)?.kind === media.kind)) {
+  if ((newer.results || []).some((item) => {
+    const later = fetchableMedia(item.body);
+    return later?.kind === media.kind && (media.kind !== "file" || later.fileName === media.fileName);
+  })) {
     return fail("media_not_latest", 409);
   }
   const existing = await env.DB.prepare(`

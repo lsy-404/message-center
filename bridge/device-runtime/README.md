@@ -150,11 +150,12 @@ On QQ the adapter first reads the client's own records through [`qq_store.py`](q
 
 For a picture the client has not downloaded, and on WeChat, the adapter opens the chat, at most 3 per scan and only within the scan's first 20 seconds. On QQ, with the MD5 known, it waits up to 6 seconds for the client to download that picture into its cache and attaches the file. Otherwise it waits for the last on-screen image to finish loading, cuts it from a screenshot and attaches that. Opening a chat marks it read in the client, so the client's unread count is carried in the adapter state and added to the reported `unreadCount` until a new message arrives already read (read on another device). After opening any chat the adapter opens the account's own chat (WeChat 文件传输, QQ 我的手机), so the fetched chat does not stay open and read its next messages.
 
-Files, and pictures a scan skipped, are fetched when the owner asks for them: a `fetch_media` command (`{externalConversationId, kind: "image" | "file", fileName}`) makes the runtime call the adapter with `{"op":"fetch", ..., "mediaDirectory", "maxMediaBytes"}`. The adapter takes the last element of that kind:
+Files, and pictures a scan skipped, are fetched when the owner asks for them: a `fetch_media` command (`{externalConversationId, kind: "image" | "file", fileName}`) makes the runtime call the adapter with `{"op":"fetch", ..., "mediaDirectory", "maxMediaBytes"}`. The adapter takes the last element of that kind (for a file, the last one with that name; the Worker accepts a fetch only for a chat's newest image or newest file of that name):
 
 - an image or sticker on QQ is taken from the client's cache as above, or the chat is opened and the client's download is taken;
 - any other image or sticker comes from opening the chat, cut from a screenshot as a PNG (a still picture, at screen resolution);
-- a file named `fileName` is saved through its context menu's 另存为 into the outgoing folder (only that exact menu item is clicked; the same menu holds 撤回 and 删除), and read once its size stops changing.
+- a file named `fileName` that WeChat already downloaded is read from `msg/file/<month>/` (the newest copy, counting the `name(1).ext` copies WeChat makes of a repeated name) without opening the chat;
+- any other file named `fileName` is saved through its context menu's 另存为 into the outgoing folder (only that exact menu item is clicked; the same menu holds 撤回 and 删除), and read once its size stops changing.
 
 It answers `{"ok":true,"attachment":{externalId,fileName,mimeType,sizeBytes,sha256,stagingKey}}`; the runtime uploads the file through `PUT /api/connectors/files/<externalId>` and completes the command with the attachment metadata, which the Worker attaches to the requested message. Nothing is sent, so a failed fetch is simply reported as failed.
 

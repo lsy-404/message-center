@@ -1512,7 +1512,7 @@ async function fetchMedia(message: Message) {
     }, 200_000)
   } catch (error) {
     const code = error instanceof Error ? error.message : String(error)
-    notify(code === 'media_not_latest' ? '只能取回这个会话里最新的一条同类消息' : `取回失败：${code}`)
+    notify(code === 'media_not_latest' ? '只能取回这个会话里最新的一张图片或最新的同名文件' : `取回失败：${code}`)
     const next = new Set(fetchingMessageIds.value)
     next.delete(message.id)
     fetchingMessageIds.value = next
