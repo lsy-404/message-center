@@ -290,16 +290,23 @@ const filters = computed(() => {
     count: items.length,
     unread: unreadTotal(items),
   })
-  const qqConversations = snapshot.value.conversations.filter((item) => item.connectorKind === 'qq')
+  // Each QQ account is its own source, as its desktop is in the native view.
+  const qqAccounts = snapshot.value.connectors.filter((connector) => connector.kind === 'qq'
+    && snapshot.value.conversations.some((item) => item.connectorId === connector.id))
   return [
-    { id: 'all', label: '全部', channel: '', ...summarize(listItems.value) },
-    ...(qqConversations.length ? [{
-      id: 'protocol:qq', label: 'QQ', channel: 'QQ', ...summarize(qqConversations),
-    }] : []),
+    { id: 'all', label: '全部', channel: '', connectorId: '', ...summarize(listItems.value) },
+    ...qqAccounts.map((connector) => ({
+      id: 'protocol:qq',
+      label: qqAccounts.length > 1 ? `QQ · ${connector.accountLabel}` : 'QQ',
+      channel: 'QQ',
+      connectorId: connector.id,
+      ...summarize(snapshot.value.conversations.filter((item) => item.connectorId === connector.id)),
+    })),
     ...[...labels.values()].map((label) => ({
       id: `channel:${label}`,
       label,
       channel: label,
+      connectorId: '',
       ...summarize(snapshot.value.conversations.filter((item) => channelLabel(item) === label)),
     })),
   ]
@@ -307,21 +314,25 @@ const filters = computed(() => {
 const navItems = computed(() => {
   if (viewMode.value !== 'native') return filters.value.map((filter) => ({ ...filter, desktopKey: '' }))
   const [all, ...rest] = filters.value
-  const withDesktop = (id: string) => nativeDesktops.value.some((desktop) =>
-    filterConnectors(id).some((connector) => (connector.nativeDesktop || connector.id) === desktop.key))
+  const withDesktop = (id: string, connectorId: string) => nativeDesktops.value.some((desktop) =>
+    filterConnectors(id, connectorId).some((connector) => (connector.nativeDesktop || connector.id) === desktop.key))
   return [
     { ...all, desktopKey: '' },
     ...nativeDesktops.value.map((desktop) => ({
       id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
-      count: 0, unread: desktop.unread, desktopKey: desktop.key,
+      count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '',
     })),
-    ...rest.filter((filter) => !withDesktop(filter.id)).map((filter) => ({ ...filter, desktopKey: '' })),
+    ...rest.filter((filter) => !withDesktop(filter.id, filter.connectorId))
+      .map((filter) => ({ ...filter, desktopKey: '' })),
   ]
 })
 const onlineConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'online').length)
 const degradedConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'degraded').length)
 const activeFilterLabel = computed(() => {
-  if (activeFilter.value === 'protocol:qq') return 'QQ'
+  if (activeFilter.value === 'protocol:qq') {
+    return filters.value.find((item) => item.id === 'protocol:qq' && item.connectorId === activeConnectorId.value)?.label
+      ?? 'QQ'
+  }
   if (activeConnectorId.value) {
     const connector = snapshot.value.connectors.find((item) => item.id === activeConnectorId.value)
     if (connector) return connector.accountLabel
@@ -1597,9 +1608,10 @@ function showNativeView(connector?: Connector | null) {
   mobileThread.value = false
 }
 
-function isNavItemActive(item: { id: string, desktopKey: string }) {
+function isNavItemActive(item: { id: string, desktopKey: string, connectorId: string }) {
   if (item.desktopKey) return item.desktopKey === activeNativeDesktop.value?.key
-  return activeFilter.value === item.id && !overlayPane.value && !nativeViewActive.value
+  return activeFilter.value === item.id && (!item.connectorId || activeConnectorId.value === item.connectorId)
+    && !overlayPane.value && !nativeViewActive.value
 }
 
 function selectNativeDesktop(key: string) {
@@ -2181,7 +2193,7 @@ onUnmounted(() => {
           <p class="nav-label">收件箱</p>
           <button
             v-for="filter in navItems"
-            :key="filter.id"
+            :key="`${filter.id}:${filter.connectorId}`"
             class="nav-item"
             :class="{ active: isNavItemActive(filter) }"
             type="button"
@@ -2189,7 +2201,7 @@ onUnmounted(() => {
             :aria-current="isNavItemActive(filter) ? 'page' : undefined"
             :data-channel="filter.channel || undefined"
             :data-unread-count="filter.unread"
-            @click="filter.desktopKey ? selectNativeDesktop(filter.desktopKey) : selectFilter(filter.id)"
+            @click="filter.desktopKey ? selectNativeDesktop(filter.desktopKey) : selectFilter(filter.id, filter.connectorId)"
           >
             <span
               class="nav-glyph"
