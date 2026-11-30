@@ -41,6 +41,7 @@ import {
   formatListTime,
   formatRelativeAge,
 } from './presentation.mjs'
+import { splitQqFaces, type QqFaceTable } from './qq-faces.mjs'
 import { parseMessageBody, previewText, type CardKind, type MediaKind, type MoneyKind } from './rich-body.mjs'
 
 type ConnectorState = 'online' | 'offline' | 'degraded'
@@ -2102,7 +2103,15 @@ function onOnline() {
   if (refreshAllowed()) refreshLoop?.start(true)
 }
 
+const qqFaceTable = ref<QqFaceTable | null>(null)
+function textParts(text: string) {
+  return selectedConversationConnector.value?.kind === 'qq' ? splitQqFaces(text, qqFaceTable.value) : [{ type: 'text' as const, text }]
+}
+
 onMounted(() => {
+  fetch('/qq-faces/index.json').then((response) => (response.ok ? response.json() : null)).then((table) => {
+    if (table && typeof table === 'object') qqFaceTable.value = table
+  }, () => {})
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(refreshPush, () => {})
   }
@@ -2657,7 +2666,7 @@ onUnmounted(() => {
                     :email="entry.message.email"
                   />
                   <template v-for="(block, blockIndex) in entry.message.email ? [] : entry.blocks" :key="blockIndex">
-                    <p v-if="block.type === 'text'" class="block-text">{{ block.text }}</p>
+                    <p v-if="block.type === 'text'" class="block-text"><template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex"><img v-if="part.type === 'face'" class="qq-face" :src="`/qq-faces/s${part.id}.png`" :alt="`[${part.name}]`" :title="part.name" draggable="false"><template v-else>{{ part.text }}</template></template></p>
                     <blockquote v-else-if="block.type === 'quote'" class="block-quote" data-block="quote">
                       <AppIcon class="quote-icon" name="quote" :size="14" />
                       <span class="quote-copy">

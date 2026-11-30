@@ -4008,7 +4008,7 @@ export default {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html")) {
         return await appAssetResponse(request, env, "/index.html");
       }
-      if (request.method === "GET" && (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/vendor/fluent/"))) {
+      if (request.method === "GET" && (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/vendor/fluent/") || url.pathname.startsWith("/qq-faces/"))) {
         return await appAssetResponse(request, env, url.pathname);
       }
       const nativeDesktop = url.pathname.match(/^\/native\/([a-zA-Z0-9._:-]+)(\/.*)?$/);

@@ -732,6 +732,7 @@ button { color: inherit; }
 }
 
 .block-text { margin: 0; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }
+.qq-face { display: inline-block; height: 1.3em; width: auto; vertical-align: -0.3em; margin: 0 1px; }
 
 /* Quoted replies, app cards, transfers and media placeholders parsed from QQ/WeChat text. */
 .block-quote {
