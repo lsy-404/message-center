@@ -2070,6 +2070,11 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
         agentRead: row.agent_state ? row.agent_state !== "pending" : null,
         attachments: displayedAttachments,
         ...(reply ? { reply } : {}),
+        ...(row.connector_kind === "email" && row.direction === "inbound" && metadata.email ? { email: {
+          subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
+          attachmentNames: Array.isArray(metadata.email.attachmentNames) ? metadata.email.attachmentNames.map(String) : [],
+          hasRaw: Boolean(metadata.email.rawObjectKey) && !metadata.email.parseFailed,
+        } } : {}),
         ...(verifiedSystemPresentation ? { presentation: "system" } : {}),
       };
     });
@@ -2821,6 +2826,9 @@ async function queueOutbound(env, input, retryDepth = 0) {
   } catch (error) {
     console.error(JSON.stringify({ event: "audit_write_failed", action: "outbound_queued",
       message: error instanceof Error ? error.message : String(error) }));
+  }
+  if (conversation.connector_kind === "email") {
+    return deliverEmail(env, conversation, { messageId, commandId, body });
   }
   await signalCommand(env, conversation.connector_id);
   return { messageId, commandId, state: "pending" };
@@ -3725,8 +3733,8 @@ async function ensureEmailConnector(env, stamp) {
     INSERT INTO connector_instances (
       id, kind, channel_label, account_label, display_name, note, mode, state, capabilities_json,
       configuration_json, last_seen_at, created_at, updated_at, native_desktop
-    ) VALUES (?, 'email', '邮件', 'Cloudflare Email Routing', '邮件', '只收不发的 catch-all 收件箱', 'webhook',
-      'online', '["receive_text","receive_files"]', '{}', ?, ?, ?, NULL)
+    ) VALUES (?, 'email', '邮件', 'Cloudflare Email Routing', '邮件', '收发邮件的 catch-all 收件箱', 'webhook',
+      'online', '["receive_text","receive_files","send_text"]', '{}', ?, ?, ?, NULL)
     ON CONFLICT(id) DO UPDATE SET state = 'online', last_seen_at = excluded.last_seen_at
   `).bind(EMAIL_CONNECTOR_ID, stamp, stamp, stamp).run();
 }
@@ -3796,7 +3804,8 @@ async function receiveEmail(message, env, ctx) {
     conversationType: "direct", trigger: "direct", mentioned: false, placement: "normal",
     context: [], attachments: [], observedAt: null, isSelf: false,
     email: { subject, from: fromAddress, to: recipient, envelopeFrom, parseFailed,
-      attachmentNames, rawObjectKey: raw ? objectKey : null },
+      attachmentNames, rawObjectKey: raw ? objectKey : null,
+      messageId: rawMessageId.slice(0, 500), references: String(parsed?.references || "").slice(0, 1500) },
     ...(filterVerdict ? { filter: filterVerdict } : {}),
   });
   const inserted = await env.DB.prepare(`
@@ -3829,6 +3838,85 @@ async function receiveEmail(message, env, ctx) {
     isSelf: false, filtered: Boolean(filterVerdict), enqueueForAgents: false,
   });
   if (!filterVerdict) runInBackground(ctx, notifyInbound(env, [messageId]));
+}
+
+function trimReferences(references, messageId) {
+  const ids = [...String(references || "").split(/\s+/).filter(Boolean), messageId].filter(Boolean);
+  let value = ids.join(" ");
+  while (value.length > 1900 && ids.length > 1) { ids.shift(); value = ids.join(" "); }
+  return value;
+}
+
+async function deliverEmail(env, conversation, { messageId, commandId, body }) {
+  let state = "completed";
+  let result;
+  let subject = "";
+  try {
+    const inbound = await env.DB.prepare(`
+      SELECT metadata_json FROM messages
+      WHERE conversation_id = ? AND direction = 'inbound' ORDER BY occurred_at DESC, created_at DESC LIMIT 1
+    `).bind(conversation.id).first();
+    const email = safeJson(inbound?.metadata_json, {}).email;
+    if (!email?.from) throw new Error("email_reply_target_not_found");
+    if (!env.EMAIL) throw new Error("email_sending_not_configured");
+    const original = String(email.subject || "").trim();
+    subject = /^re:/i.test(original) ? original : `Re: ${original || "(无主题)"}`;
+    const headers = email.messageId
+      ? { "In-Reply-To": email.messageId, References: trimReferences(email.references, email.messageId) } : {};
+    const sent = await env.EMAIL.send({
+      from: String(conversation.external_id).replace(/^to:/, ""), to: email.from, subject, text: body, headers,
+    });
+    result = { ok: true, messageId: sent?.messageId || null };
+  } catch (error) {
+    state = "failed";
+    result = { ok: false, error: String(error?.code || (error instanceof Error ? error.message : error)).slice(0, 200) };
+    console.error(JSON.stringify({ event: "email_send_failed", error: result.error }));
+  }
+  const stamp = now();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE commands SET state = ?, result_json = ?, completed_at = ? WHERE id = ?")
+      .bind(state, JSON.stringify(result), stamp, commandId),
+    env.DB.prepare("UPDATE messages SET delivery_state = ?, metadata_json = ? WHERE id = ?")
+      .bind(state === "completed" ? "delivered" : "failed", JSON.stringify({ email: { subject } }), messageId),
+  ]);
+  await signalOwner(env);
+  return { messageId, commandId, state };
+}
+
+async function readEmailContent(env, messageId) {
+  if (!validId(messageId)) throw new Error("invalid_message_id");
+  const row = await env.DB.prepare(
+    "SELECT metadata_json FROM messages WHERE id = ? AND connector_id = ? AND direction = 'inbound'",
+  ).bind(messageId, EMAIL_CONNECTOR_ID).first();
+  const key = safeJson(row?.metadata_json, {}).email?.rawObjectKey;
+  const object = key ? await env.FILES.get(key) : null;
+  if (!object) throw new Error("email_not_found");
+  if (object.size > MAX_EMAIL_PARSE_BYTES) throw new Error("email_too_large");
+  const parsed = await PostalMime.parse(await object.arrayBuffer());
+  let html = String(parsed.html || "");
+  let inlineBudget = 2 * 1024 * 1024;
+  const inline = new Map();
+  for (const item of parsed.attachments || []) {
+    const id = String(item.contentId || "").replace(/^<|>$/g, "");
+    const size = item.content?.byteLength || 0;
+    if (!id || !/^image\/(png|jpe?g|gif|webp)$/i.test(item.mimeType || "") || !size || size > inlineBudget) continue;
+    inlineBudget -= size;
+    let binary = "";
+    const bytes = new Uint8Array(item.content);
+    for (let index = 0; index < bytes.length; index += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+    }
+    inline.set(id, `data:${item.mimeType};base64,${btoa(binary)}`);
+  }
+  if (inline.size) html = html.replace(/cid:([^"'\s)>]+)/gi, (match, id) => inline.get(id) ?? match);
+  if (html.length > 1_500_000) html = "";
+  return {
+    ok: true,
+    html,
+    text: String(parsed.text || "").trim() || emailHtmlToText(parsed.html).slice(0, MAX_EMAIL_BODY_CHARS),
+    cc: (parsed.cc || []).map((item) => item.address || "").filter(Boolean).slice(0, 20),
+    hasRemoteImages: /<img\b[^>]*\bsrc\s*=\s*["']?https?:|url\(\s*["']?https?:/i.test(html),
+  };
 }
 
 export { CommandSignal } from "./command-signal.js";
@@ -3982,6 +4070,8 @@ export default {
       if (url.pathname === "/api/messages/send" && request.method === "POST") return await sendHumanMessage(request, env, identity);
       const patRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/pat$/);
       if (patRoute && request.method === "POST") return await requestPat(request, env, identity, patRoute[1]);
+      const emailContent = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/email$/);
+      if (emailContent && request.method === "GET") return json(await readEmailContent(env, emailContent[1]));
       const mediaFetch = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/fetch-media$/);
       if (mediaFetch && request.method === "POST") return await requestMediaFetch(env, identity, mediaFetch[1]);
       const readMark = url.pathname.match(/^\/api\/conversations\/([a-zA-Z0-9._:-]+)\/read$/);

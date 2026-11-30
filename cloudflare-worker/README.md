@@ -41,7 +41,7 @@
 
 ## Agent 消息触发
 
-- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；只收不发，不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
+- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；在邮件会话里回复时由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以该会话的收件地址为发件人、最近一封来信的发件人为收件人发出，主题加 `Re:`，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；会话中的邮件以标题、发件人/收件人/时间头加沙箱 iframe 正文展示（脚本与远程图片默认拦截，内嵌图片转为 data URI），纯文本折叠引用；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
 - 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新实例默认 `read`；迁移时已有已登记（trusted 且策略启用）会话的实例升为 `send`。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
 - 私聊默认进入 Agent 队列。

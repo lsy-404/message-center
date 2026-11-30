@@ -50,6 +50,7 @@
 			"new_sqlite_classes": ["CommandSignal"]
 		}
 	],
+	"send_email": [{ "name": "EMAIL" }],
 	"r2_buckets": [
 		{
 			"bucket_name": "message-center-files",

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue'
 import AppIcon from './AppIcon.vue'
+import EmailCard from './EmailCard.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
 import { createLiveSignal } from './live-signal.mjs'
@@ -161,6 +162,7 @@ type Message = {
   queueClass?: string | null
   authorRole?: 'contact' | 'owner' | 'agent' | string | null
   agentRead?: boolean | null
+  email?: { subject: string, from: string, to: string, attachmentNames: string[], hasRaw: boolean }
   attachments: Attachment[]
 }
 
@@ -2598,7 +2600,7 @@ onUnmounted(() => {
               v-else
               :data-message-id="entry.message.id"
               class="message-row"
-              :class="[entry.message.direction, { continuation: entry.continuation, 'by-agent': entry.byAgent }]"
+              :class="[entry.message.direction, { continuation: entry.continuation, 'by-agent': entry.byAgent, 'email-message': entry.message.email }]"
               :data-direction="entry.message.direction"
               :data-author-role="entry.message.authorRole || undefined"
               :data-delivery-state="entry.message.direction === 'outbound' ? entry.message.deliveryState || undefined : undefined"
@@ -2645,7 +2647,7 @@ onUnmounted(() => {
                 </p>
                 <div
                   class="message-bubble"
-                  :class="{ bare: entry.bare }"
+                  :class="{ bare: entry.bare && !entry.message.email, 'email-bubble': entry.message.email }"
                   :title="entry.continuation ? formatFullStamp(entry.message.occurredAt) : undefined"
                 >
                   <blockquote v-if="entry.message.reply" class="block-quote" data-block="reply-quote">
@@ -2660,7 +2662,15 @@ onUnmounted(() => {
                       </span>
                     </span>
                   </blockquote>
-                  <template v-for="(block, blockIndex) in entry.blocks" :key="blockIndex">
+                  <EmailCard
+                    v-if="entry.message.email"
+                    :message-id="entry.message.id"
+                    :sender-name="entry.message.senderName"
+                    :body="entry.message.body"
+                    :occurred-at="entry.message.occurredAt"
+                    :email="entry.message.email"
+                  />
+                  <template v-for="(block, blockIndex) in entry.message.email ? [] : entry.blocks" :key="blockIndex">
                     <p v-if="block.type === 'text'" class="block-text">{{ block.text }}</p>
                     <blockquote v-else-if="block.type === 'quote'" class="block-quote" data-block="quote">
                       <AppIcon class="quote-icon" name="quote" :size="14" />
