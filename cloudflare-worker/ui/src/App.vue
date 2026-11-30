@@ -282,35 +282,26 @@ const activeNativeDesktop = computed(() => viewMode.value === 'native'
   ? nativeDesktops.value.find((item) => item.key === nativeDesktopKey.value) ?? null : null)
 const nativeViewActive = computed(() => !!activeNativeDesktop.value)
 const filters = computed(() => {
-  const labels = new Map<string, string>()
-  for (const conversation of snapshot.value.conversations) {
-    if (conversation.connectorKind === 'qq') continue
-    const label = channelLabel(conversation)
-    labels.set(label, label)
-  }
   const summarize = (items: Conversation[]) => ({
     count: items.length,
     unread: unreadTotal(items),
   })
-  // Each QQ account is its own source, as its desktop is in the native view.
-  const qqAccounts = snapshot.value.connectors.filter((connector) => connector.kind === 'qq'
-    && snapshot.value.conversations.some((item) => item.connectorId === connector.id))
+  // One entry per source and account, as each desktop is its own entry in the native view.
+  const sources = new Map<string, Connector[]>()
+  for (const connector of snapshot.value.connectors) {
+    if (!snapshot.value.conversations.some((item) => item.connectorId === connector.id)) continue
+    const label = channelLabel(connector)
+    sources.set(label, [...(sources.get(label) ?? []), connector])
+  }
   return [
     { id: 'all', label: '全部', channel: '', connectorId: '', ...summarize(listItems.value) },
-    ...qqAccounts.map((connector) => ({
-      id: 'protocol:qq',
-      label: qqAccounts.length > 1 ? `QQ · ${connector.accountLabel}` : 'QQ',
-      channel: 'QQ',
+    ...[...sources.entries()].flatMap(([label, connectors]) => connectors.map((connector) => ({
+      id: connector.kind === 'qq' ? 'protocol:qq' : `channel:${label}`,
+      label: connectors.length > 1 ? `${label} · ${connector.accountLabel}` : label,
+      channel: label,
       connectorId: connector.id,
       ...summarize(snapshot.value.conversations.filter((item) => item.connectorId === connector.id)),
-    })),
-    ...[...labels.values()].map((label) => ({
-      id: `channel:${label}`,
-      label,
-      channel: label,
-      connectorId: '',
-      ...summarize(snapshot.value.conversations.filter((item) => channelLabel(item) === label)),
-    })),
+    }))),
   ]
 })
 const navItems = computed(() => {
@@ -331,10 +322,8 @@ const navItems = computed(() => {
 const onlineConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'online').length)
 const degradedConnectorCount = computed(() => snapshot.value.connectors.filter((item) => item.state === 'degraded').length)
 const activeFilterLabel = computed(() => {
-  if (activeFilter.value === 'protocol:qq') {
-    return filters.value.find((item) => item.id === 'protocol:qq' && item.connectorId === activeConnectorId.value)?.label
-      ?? 'QQ'
-  }
+  const entry = filters.value.find((item) => item.id === activeFilter.value && item.connectorId === activeConnectorId.value)
+  if (entry && entry.id !== 'all') return entry.label
   if (activeConnectorId.value) {
     const connector = snapshot.value.connectors.find((item) => item.id === activeConnectorId.value)
     if (connector) return connector.accountLabel
@@ -1586,10 +1575,7 @@ function showInfoView() {
   showFiltered.value = false
   showInstances.value = false
   if (!connector) return
-  if (connector.kind === 'qq') return selectFilter('protocol:qq', connector.id)
-  const label = channelLabel(connector)
-  const shared = snapshot.value.connectors.filter((item) => channelLabel(item) === label).length > 1
-  selectFilter(`channel:${label}`, shared ? connector.id : '')
+  selectFilter(connector.kind === 'qq' ? 'protocol:qq' : `channel:${channelLabel(connector)}`, connector.id)
 }
 
 function showNativeView(connector?: Connector | null) {
@@ -3087,7 +3073,7 @@ onUnmounted(() => {
               tone="subtle"
               type="button"
               :disabled="!snapshot.conversations.some((conversation) => conversation.connectorId === connector.id)"
-              @click="selectFilter(`channel:${channelLabel(connector)}`, connector.id)"
+              @click="selectFilter(connector.kind === 'qq' ? 'protocol:qq' : `channel:${channelLabel(connector)}`, connector.id)"
             ><span>查看此账号会话</span><AppIcon name="arrowRight" :size="14" /></FluentButton>
             <FluentButton
               v-if="connector.native"
