@@ -1008,7 +1008,7 @@ def scan(request, config):
     cursor = request.get("cursor") if isinstance(request.get("cursor"), dict) else {}
     seen = dict(cursor.get("chats") or {})
     folder_state = dict(cursor.get("folder") or {})
-    limit = max(1, min(int(request.get("limit") or 20), 20))
+    limit = max(1, min(int(request.get("limit") or 100), 100))
     now = int(time.time() * 1000)
     full_at = cursor.get("full") if isinstance(cursor.get("full"), int) else 0
 
@@ -1028,9 +1028,22 @@ def scan(request, config):
         for key, count in (("{}-{}".format(APPS[driver]["prefix"], digest(name)), n)
                            for name, n in ((feed or {}).get("unread") or {}).items()) if key in state["conversations"])
     if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, cursor.get("a")) \
-            and not (feed and feed["messages"]) and not unread_moved:
+            and not unread_moved:
+        # The list is as last read, so only the database's new messages go out, without re-reading the list.
+        messages, pictures_wanted = [], []
+        if feed and feed["messages"]:
+            for message, picture, row in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
+                messages.append(message)
+                if picture:
+                    pictures_wanted.append((message, row, picture))
+            qq_cursor = feed_cursor(qq_cursor, feed["messages"])
+            if pictures_wanted:
+                attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
+        sender_avatars = qq_sender_avatars(state, messages, now) if messages else []
+        save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": dict(cursor, qq=qq_cursor),
-                "messages": [], "conversationProfiles": [], "active": True, "more": False}
+                "messages": messages, "conversationProfiles": [], "senderAvatars": sender_avatars, "active": True,
+                "more": bool(feed and feed["more"])}
     if driver == "qq":
         desktop.activate(window_id)
         tree = qq_scroll_top(desktop, window_id, tree)
@@ -1062,10 +1075,10 @@ def scan(request, config):
     pictures_wanted = []
     latest_at, avatar_fetches = {}, 0
     if feed:
-        for message, md5, row in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
+        for message, picture, row in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
             messages.append(message)
-            if md5:
-                pictures_wanted.append((message, row, md5))
+            if picture:
+                pictures_wanted.append((message, row, picture))
             stamp = int(datetime.datetime.fromisoformat(message["occurredAt"].replace("Z", "+00:00")).timestamp() * 1000)
             latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
         qq_cursor = feed_cursor(qq_cursor, feed["messages"])

@@ -38,7 +38,7 @@ MEDIA_UPLOAD_TIMEOUT = 600
 STAGING_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$")
 IMAGE_MIME = re.compile(r"^image/[a-z0-9.+-]{1,100}$", re.IGNORECASE)
 DEFAULT_OUTBOX_BYTES = 128 * 1024 * 1024
-MAX_DELIVERIES_PER_PASS = 5
+MAX_DELIVERIES_PER_PASS = 30
 HEARTBEAT_MIN_INTERVAL = 30
 HEARTBEAT_SIGNAL_INTERVAL = 600
 COMMAND_POLL_FALLBACK = 600
@@ -581,7 +581,7 @@ class Relay:
         row = self.db.execute("SELECT value FROM cursors WHERE connector_id=? AND profile=?",
                               (self.connector, profile)).fetchone()
         cursor = json.loads(row[0]) if row else None
-        limit = max(1, min(int(self.config.get("pageLimit", 20)), 20))
+        limit = max(1, min(int(self.config.get("pageLimit", 100)), 100))
         remaining = max(0, ceiling - self.count_bytes(self.connector))
         connector = self.connector_by_id[self.connector]
         driver = connector.get("kind")
