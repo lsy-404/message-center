@@ -413,17 +413,16 @@ class Relay:
         return max(1, int(self.config.get("outboxMaxBytes", DEFAULT_OUTBOX_BYTES)) // len(self.connectors))
 
     def connector_heartbeat_state(self, connector_id):
-        """`fault` when the last scan failed or scans stalled, `busy` while catching up (the source reported more, or
-        the outbox holds more than one pass of deliveries or is full so scans wait), else `online`. `offline` is the
-        Worker's call when the device stops reporting."""
+        """`fault` when the last scan failed or scans stalled, `busy` while catching up (no scan yet since start, the
+        source reported more, or the outbox holds more than one pass of deliveries or is full so scans wait), else
+        `online`. `offline` is the Worker's call when the device stops reporting."""
         if self.health[connector_id] is False:
             return "fault"
         backlog = self.db.execute("SELECT COUNT(*) FROM outbox WHERE connector_id=?", (connector_id,)).fetchone()[0]
-        if (self.scan_interval[connector_id] == 2 or backlog > MAX_DELIVERIES_PER_PASS
-                or self.count_bytes(connector_id) >= self.outbox_ceiling()):
+        if (self.health[connector_id] is None or self.scan_interval[connector_id] == 2
+                or backlog > MAX_DELIVERIES_PER_PASS or self.count_bytes(connector_id) >= self.outbox_ceiling()):
             return "busy"
-        if (self.health[connector_id] is None
-                or time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30):
+        if time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30:
             return "fault"
         return "online"
 

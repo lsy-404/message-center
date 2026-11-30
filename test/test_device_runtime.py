@@ -1499,12 +1499,12 @@ class DeviceRuntimeTests(unittest.TestCase):
         heartbeat_rows = [row for row in calls if row[2].endswith("/heartbeat")]
         event_rows = [row for row in calls if row[2].endswith("/events")]
         self.assertEqual(len(event_rows), 3)
-        self.assertEqual([row[3]["state"] for row in heartbeat_rows], ["fault"] * 3)
+        self.assertEqual([row[3]["state"] for row in heartbeat_rows], ["busy"] * 3 + ["fault"])
         for index, event_row in enumerate(event_rows):
             following = [row for row in calls if row[0] >= event_row[0] + 60]
             self.assertTrue(following)
             self.assertTrue(following[0][2].endswith("/heartbeat"))
-            self.assertEqual(following[0][3]["state"], "fault")
+            self.assertEqual(following[0][3]["state"], "busy")
         self.assertFalse(any(row[1] == "GET" and "/commands?" in row[2] for row in calls))
 
     def test_same_state_heartbeat_is_throttled_but_state_change_is_immediate(self):
