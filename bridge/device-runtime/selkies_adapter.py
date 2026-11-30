@@ -14,6 +14,7 @@ before it reports a receipt.
 import base64
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -1039,7 +1041,7 @@ def scan(request, config):
             qq_cursor = feed_cursor(qq_cursor, feed["messages"])
             if pictures_wanted:
                 attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
-        sender_avatars = qq_sender_avatars(state, messages, now) if messages else []
+        sender_avatars = qq_sender_avatars(state, messages, now, started) if messages else []
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": dict(cursor, qq=qq_cursor),
                 "messages": messages, "conversationProfiles": [], "senderAvatars": sender_avatars, "active": True,
@@ -1166,7 +1168,7 @@ def scan(request, config):
         reported[conversation] = count
     if pictures_wanted:
         attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
-    sender_avatars = qq_sender_avatars(state, messages, now) if driver == "qq" else []
+    sender_avatars = qq_sender_avatars(state, messages, now, started) if driver == "qq" else []
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
@@ -1952,6 +1954,39 @@ def qq_store_pictures(desktop, state, names):
         return {}
 
 
+_connections = {}
+
+
+def https_get(url, limit, timeout=10):
+    """GET over a kept-alive HTTPS connection per host (pictures and avatars come in runs from a few hosts); returns
+    the body when the status is 200 and it fits `limit`, else None."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return None
+    for attempt in range(2):
+        connection = _connections.get(parts.netloc)
+        if connection is None:
+            connection = _connections[parts.netloc] = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+        try:
+            connection.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""))
+            response = connection.getresponse()
+            data = response.read(limit + 1)
+            if response.status == 301 or response.status == 302:
+                location = response.getheader("Location") or ""
+                response.read()
+                return https_get(location, limit, timeout) if location.startswith("https://") else None
+            if response.status != 200 or len(data) > limit:
+                response.read()
+                return None
+            if response.length:
+                response.read()
+            return data
+        except (http.client.HTTPException, OSError):
+            connection.close()
+            _connections.pop(parts.netloc, None)
+    return None
+
+
 QQ_AVATAR_URLS = {"group": "https://p.qlogo.cn/gh/{0}/{0}/100", "direct": "https://q.qlogo.cn/headimg_dl?dst_uin={0}&spec=100"}
 MAX_SENDER_AVATAR_BATCH = 100_000
 
@@ -1960,12 +1995,8 @@ def qq_avatar(kind, number):
     """A QQ account's or group's public profile picture from QQ's own avatar service, or None."""
     if not re.match(r"^[1-9][0-9]{4,11}$", str(number or "")):
         return None
-    try:
-        with urllib.request.urlopen(QQ_AVATAR_URLS[kind].format(number), timeout=5) as response:
-            data = response.read(64 * 1024 + 1)
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-    return data if len(data) <= 64 * 1024 and data[:3] in (b"\xff\xd8\xff", b"\x89PN") else None
+    data = https_get(QQ_AVATAR_URLS[kind].format(number), 64 * 1024, timeout=5)
+    return data if data and data[:3] in (b"\xff\xd8\xff", b"\x89PN") else None
 
 
 def qq_store_feed(desktop, state, account, after, limit, names):
@@ -2045,12 +2076,15 @@ def feed_cursor(previous, items):
     return [last, sorted(set(earlier) | {item["id"] for item in items if item["time"] == last})[-50:]]
 
 
-def qq_sender_avatars(state, messages, now):
-    """Profile pictures for the senders of `messages` not refreshed within a week, from QQ's avatar service."""
+def qq_sender_avatars(state, messages, now, started):
+    """Profile pictures for the senders of `messages` not refreshed within a week, from QQ's avatar service, a few per
+    scan and only while the scan has time left."""
     refreshed = state.setdefault("senders", {})
     out, size = [], 0
     for sender in dict.fromkeys(m["senderId"] for m in messages if m.get("senderId")):
-        if len(out) >= MAX_PROFILES or now - refreshed.get(sender, 0) < AVATAR_REFRESH_MS:
+        if len(out) >= 10 or time.monotonic() - started > 45:
+            break
+        if now - refreshed.get(sender, 0) < AVATAR_REFRESH_MS:
             continue
         data = qq_avatar("direct", sender[len("qq-"):])
         if data is None or size + len(data) > MAX_SENDER_AVATAR_BATCH:
@@ -2091,13 +2125,14 @@ def qq_download(desktop, state, picture, budget):
             except AdapterError:
                 return None
             state["qqRkeys"] = cached
-        for key in cached.get("keys", []):
-            try:
-                with urllib.request.urlopen(picture["url"] + "&rkey=" + key, timeout=15) as response:
-                    data = response.read(budget + 1)
-            except (urllib.error.URLError, OSError, ValueError):
-                continue
-            if len(data) <= budget and hashlib.md5(data).hexdigest() == picture["md5"]:
+        # The key that worked last for this kind of chat (group and direct pictures take different keys) goes first.
+        app = (re.search(r"appid=(\d+)", picture["url"]) or [None, ""])[1]
+        good = (cached.get("good") or {}).get(app)
+        for key in ([good] if good in cached.get("keys", []) else []) + [k for k in cached.get("keys", []) if k != good]:
+            data = https_get(picture["url"] + "&rkey=" + key, budget, timeout=15)
+            if data and hashlib.md5(data).hexdigest() == picture["md5"]:
+                cached.setdefault("good", {})[app] = key
+                state["qqRkeys"] = cached
                 return data
     return None
 
@@ -2160,7 +2195,7 @@ def attach_pictures(desktop, driver, window_id, request, state, wanted, started)
     opened = 0
     for message, row, listed in wanted:
         # Past this point the scan would run out of the runtime's time; the rest can be fetched on request.
-        if time.monotonic() - started > 2 * SCAN_PICTURE_WINDOW_S:
+        if time.monotonic() - started > SCAN_PICTURE_WINDOW_S + 10:
             break
         conversation = message["conversationExternalId"]
         target = state["conversations"].get(conversation)
