@@ -420,8 +420,6 @@ watch([activeFilter, activeConnectorId, conversationSearch, unreadOnly, conversa
 })
 
 const threadEntries = computed(() => buildThreadEntries(snapshot.value.messages, nowTick.value))
-const aiUnreadCount = computed(() => snapshot.value.messages
-  .filter((message) => message.direction !== 'outbound' && message.agentRead === false).length)
 
 const threadRows = computed(() => threadEntries.value.map((entry) => {
   if (entry.kind === 'day') return entry
@@ -2527,9 +2525,6 @@ onUnmounted(() => {
             <button type="button" class="active" aria-pressed="true">信息模式</button>
             <button type="button" aria-pressed="false" @click="showNativeView(selectedConversationConnector)">原生模式</button>
           </div>
-          <span v-if="aiUnreadCount" class="status-chip ai-unread-chip" :title="`AI 未读 ${aiUnreadCount} 条`">
-            <span class="unread-dot" /><span class="chip-label">AI 未读</span> {{ aiUnreadCount }}
-          </span>
         </header>
 
         <section v-if="contactPanel" class="contact-panel" aria-label="联系人">
@@ -2726,9 +2721,9 @@ onUnmounted(() => {
                     </span>
                   </div>
                 </div>
-                <p v-if="entry.delivery || entry.aiRead !== null" class="message-status">
+                <p v-if="entry.delivery || entry.aiRead" class="message-status">
                   <span v-if="entry.delivery" class="message-delivery-state" :class="`tone-${entry.delivery.tone}`"><AppIcon :name="entry.delivery.icon" :size="12" />{{ entry.delivery.label }}</span>
-                  <span v-if="entry.aiRead !== null" class="message-ai-read" :class="entry.aiRead ? 'is-read' : 'is-unread'"><AppIcon v-if="entry.aiRead" name="eye" :size="12" /><span v-else class="unread-dot" />{{ entry.aiRead ? 'AI 已读' : 'AI 未读' }}</span>
+                  <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
                 </p>
               </div>
             </article>

@@ -640,7 +640,6 @@ button { color: inherit; }
   font-weight: 600;
   white-space: nowrap;
 }
-.ai-unread-chip { flex: 0 0 auto; border-color: var(--bubble-owner-border); color: var(--accent-soft-text); background: var(--accent-soft); }
 .unread-dot { display: inline-block; width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: var(--accent-base); }
 
 .message-scroll {
@@ -823,8 +822,7 @@ button { color: inherit; }
 
 .message-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 2px 0; font-size: 12px; line-height: 1.3; }
 .message-delivery-state, .message-ai-read { display: inline-flex; align-items: center; gap: 4px; }
-.message-ai-read.is-read { color: var(--text-tertiary); }
-.message-ai-read.is-unread { color: var(--accent-base); font-weight: 600; }
+.message-ai-read { color: var(--text-tertiary); }
 .message-status .tone-muted { color: var(--text-tertiary); }
 .message-status .tone-success { color: var(--success-text); }
 .message-status .tone-warning { color: var(--warning-text); font-weight: 600; }
@@ -1178,15 +1176,6 @@ button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px sol
 @media (max-width: 1100px) {
   .mc-shell { grid-template-columns: minmax(176px, 208px) minmax(270px, 310px) minmax(0, 1fr); }
   .message-row { max-width: 88%; }
-  .ai-unread-chip { padding-inline: 7px; }
-  .ai-unread-chip .chip-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-  }
 }
 
 @media (max-width: 820px) {
