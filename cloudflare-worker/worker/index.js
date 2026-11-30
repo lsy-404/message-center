@@ -249,7 +249,7 @@ function normalizeInboundEvent(item, connectorKind) {
     throw new Error("invalid_message_presentation");
   }
   if (item?.presentation === "system" &&
-      (connectorKind !== "qq" || item.isSelf !== false)) {
+      ((connectorKind !== "qq" && connectorKind !== "wechat") || item.isSelf !== false)) {
     throw new Error("invalid_message_presentation");
   }
   const presentation = item?.presentation === "system" ? "system" : null;
@@ -2981,7 +2981,8 @@ function fetchableMedia(body) {
 
 async function requestMediaFetch(env, identity, messageId) {
   const row = await env.DB.prepare(`
-    SELECT m.id, m.body, m.conversation_id, m.occurred_at, m.direction, c.external_id, c.connector_id,
+    SELECT m.id, m.external_id AS message_external_id, m.body, m.conversation_id, m.occurred_at, m.direction,
+      c.external_id, c.connector_id,
       k.mode, k.state AS connector_state, k.capabilities_json
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
     JOIN connector_instances k ON k.id = c.connector_id WHERE m.id = ?
@@ -2998,7 +2999,9 @@ async function requestMediaFetch(env, identity, messageId) {
       AND (body LIKE '%[图片]%' OR body LIKE '%[动画表情]%' OR body LIKE '%[表情]%' OR body LIKE '%[文件]%')
     ORDER BY occurred_at DESC LIMIT 20
   `).bind(row.conversation_id, row.occurred_at).all();
-  if ((newer.results || []).some((item) => {
+  // A message read from the client's database is fetched by its own id, so it need not be the newest.
+  const exact = /:m\d+$/.test(String(row.message_external_id || ""));
+  if (!exact && (newer.results || []).some((item) => {
     const later = fetchableMedia(item.body);
     return later?.kind === media.kind && (media.kind !== "file" || later.fileName === media.fileName);
   })) {
@@ -3016,7 +3019,8 @@ async function requestMediaFetch(env, identity, messageId) {
         idempotency_key, attempts, created_by, created_at)
       VALUES (?, ?, ?, ?, 'fetch_media', ?, 'pending', ?, 0, ?, ?)
     `).bind(commandId, row.connector_id, row.conversation_id, messageId,
-      JSON.stringify({ externalConversationId: row.external_id, kind: media.kind, fileName: media.fileName || "" }),
+      JSON.stringify({ externalConversationId: row.external_id, kind: media.kind, fileName: media.fileName || "",
+        messageExternalId: row.message_external_id || "" }),
       crypto.randomUUID(), identity.id, stamp),
   ]);
   await signalCommand(env, row.connector_id);

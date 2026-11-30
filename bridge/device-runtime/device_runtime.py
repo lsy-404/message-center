@@ -905,6 +905,7 @@ class Relay:
                 "account": connector_account(connector),
                 "conversationExternalId": payload.get("externalConversationId"),
                 "kind": payload.get("kind"), "fileName": payload.get("fileName"),
+                "messageExternalId": payload.get("messageExternalId"),
                 "mediaDirectory": self.media_directory_for(self.connector),
                 "maxMediaBytes": MAX_ATTACHMENT_BYTES})
             if result.get("ok") is True:

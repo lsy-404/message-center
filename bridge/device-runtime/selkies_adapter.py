@@ -121,6 +121,8 @@ TIME_LABEL = re.compile(r"^(\d{1,4}[:/]\d{1,2}(/\d{1,2})?|昨天|前天|星期.)
 # Row-level markers the client prints in front of a preview; they describe the row, not the message.
 ROW_MARKERS = re.compile(r"^(\[(有人@我|有新文件|有人@你|草稿)\])+")
 SENDER = re.compile(r"^([^:：\[\]\n]{1,64})(?:: |：)(.*)$", re.S)
+# WeChat's grey notices as its chat list previews them, with no sender (a pat reads 我拍了拍 "name" 说).
+WECHAT_NOTICE_PREVIEW = re.compile(r"拍了拍|撤回了一条消息|加入了群聊|移出了?群聊|修改群名为|成为新群主|领取了.{0,30}红包")
 # QQ's grey group notices; the chat list shows them as the last message with no sender.
 QQ_NOTICE = re.compile(r"(加入了?群聊|加入了本群|退出了群聊|移出了?群聊|被移出|撤回了一条(成员)?消息|拍了拍|修改了?群名称?|"
                        r"成为了?(新的)?管理员|取消了.{0,20}管理员|全员禁言|被禁言|解除了.{0,20}禁言|转让给|设为群主|"
@@ -204,6 +206,8 @@ def save_state(state):
     state["recent"] = {key: entries for key, entries in state["recent"].items() if entries}
     state["avatars"] = {key: at for key, at in state.get("avatars", {}).items() if key in state["conversations"]}
     state["carry"] = {key: n for key, n in state.get("carry", {}).items() if key in state["conversations"]}
+    state["unread"] = {key: n for key, n in state.get("unread", {}).items() if key in state["conversations"]}
+    state["senders"] = dict(sorted(state.get("senders", {}).items(), key=lambda item: -item[1])[:3000])
     path = state_path(state["profile"])
     directory = os.path.dirname(path)
     descriptor, temporary = tempfile.mkstemp(prefix=".selkies-state-", dir=directory)
@@ -938,22 +942,30 @@ def rows_known(driver, rows, seen, folder_seen):
 
 
 class RowPictures:
-    """Chat-list row avatars cut from one screenshot taken while the main chat list is on screen."""
+    """Chat-list row avatars cut from one screenshot taken while the main chat list is on screen. Every row draws its
+    avatar at the same place, so the place is learned from the rows whose avatar stands out from the row background
+    and used for all of them, including avatars with a light background."""
 
     def __init__(self, desktop, window_id, rows):
         right = max((r["bounds"]["x"] + 90 for r in rows if r.get("bounds")), default=0)
-        self.shot = None
+        self.shot, self.box = None, None
         if right:
             png, (self.left, self.top, self.scale) = desktop.screenshot(window_id)
             self.rows, self.bpp = png_left_columns(png, int((right - self.left) * self.scale))
             self.shot = True
+            boxes = [box for box in (self.ink_box(r.get("bounds")) for r in rows) if box]
+            if boxes:
+                self.box = max(set(boxes), key=boxes.count)
 
-    def avatar(self, bounds):
-        """The square picture at the row's left end, found as the ink that differs from the row's own background."""
+    def origin(self, bounds):
+        return int((bounds["x"] - self.left) * self.scale), int((bounds["y"] - self.top) * self.scale)
+
+    def ink_box(self, bounds):
+        """(dx, dy, size) of a square of ink at the row's left end, relative to the row, or None."""
         if not self.shot or not bounds:
             return None
         bpp, scale = self.bpp, self.scale
-        x0, y0 = int((bounds["x"] - self.left) * scale), int((bounds["y"] - self.top) * scale)
+        x0, y0 = self.origin(bounds)
         x1, y1 = x0 + int(80 * scale), min(len(self.rows), y0 + int(bounds["h"] * scale))
         if y0 < 0 or y1 - y0 < 16:
             return None
@@ -962,9 +974,23 @@ class RowPictures:
                  if max(abs(a - b) for a, b in zip(self.rows[y][x * bpp:x * bpp + 3], background)) > 24]
         if len(inked) < 200:
             return None
-        left, top = min(x for x, _ in inked), min(y for _, y in inked)
-        size = min(max(x for x, _ in inked) - left, max(y for _, y in inked) - top) + 1
-        if size < 20 or size > 72:
+        # The avatar is the first run of inked columns; the name's text starts after a gap.
+        columns = sorted({x for x, _ in inked})
+        right = next((a for a, b in zip(columns, columns[1:]) if b - a > 3), columns[-1])
+        avatar = [(x, y) for x, y in inked if x <= right]
+        left, top = columns[0], min(y for _, y in avatar)
+        width, height = right - left + 1, max(y for _, y in avatar) - top + 1
+        if abs(width - height) > 2 or not 20 <= width <= 72:
+            return None
+        return left - x0, top - y0, min(width, height)
+
+    def avatar(self, bounds):
+        if not self.shot or not self.box or not bounds:
+            return None
+        dx, dy, size = self.box
+        x0, y0 = self.origin(bounds)
+        left, top, bpp = x0 + dx, y0 + dy, self.bpp
+        if top < 0 or top + size > len(self.rows):
             return None
         return png_encode([row[left * bpp:(left + size) * bpp] for row in self.rows[top:top + size]], size, bpp)
 
@@ -987,11 +1013,23 @@ def scan(request, config):
     full_at = cursor.get("full") if isinstance(cursor.get("full"), int) else 0
 
     rows = main_rows(driver, tree) or []
+    account = str(request.get("account") or "")
+    # QQ's own database gives every chat's messages in full, with sender and time, folded chats included.
+    feed = qq_store_feed(desktop, state, account, cursor.get("qq"), limit, [
+        r["name"] for r in rows if r["name"] not in AGGREGATES[driver]
+        and now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0) > AVATAR_REFRESH_MS
+    ]) if driver == "qq" else None
+    qq_cursor = (feed.get("start") or cursor.get("qq")) if feed else cursor.get("qq")
     pictures_due = any(r.get("bounds") and not r["unread"] and r["name"] not in AGGREGATES[driver] and
                        now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0)
                        > AVATAR_REFRESH_MS for r in rows)
-    if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, cursor.get("a")):
-        return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": cursor,
+    unread_moved = any(
+        state.get("unread", {}).get(key, count) != count + state["carry"].get(key, 0)
+        for key, count in (("{}-{}".format(APPS[driver]["prefix"], digest(name)), n)
+                           for name, n in ((feed or {}).get("unread") or {}).items()) if key in state["conversations"])
+    if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, cursor.get("a")) \
+            and not (feed and feed["messages"]) and not unread_moved:
+        return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": dict(cursor, qq=qq_cursor),
                 "messages": [], "conversationProfiles": [], "active": True, "more": False}
     if driver == "qq":
         desktop.activate(window_id)
@@ -1006,7 +1044,7 @@ def scan(request, config):
         return (id(row) in on_screen and not row["unread"] and row["name"] not in AGGREGATES[driver]
                 and now - state["avatars"].get(key, 0) > AVATAR_REFRESH_MS)
     pictures = RowPictures(desktop, window_id, [r for r in rows if wants_avatar(r)]) \
-        if any(wants_avatar(r) for r in rows) else None
+        if driver != "qq" and any(wants_avatar(r) for r in rows) else None
 
     aggregate = next((r for r in rows if r["name"] == APPS[driver]["folder"]), None)
     aggregate_print = folder_print(aggregate) if aggregate else None
@@ -1022,13 +1060,25 @@ def scan(request, config):
     prefix = APPS[driver]["prefix"]
     messages, profiles, more = [], [], False
     pictures_wanted = []
+    latest_at, avatar_fetches = {}, 0
+    if feed:
+        for message, md5, row in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
+            messages.append(message)
+            if md5:
+                pictures_wanted.append((message, row, md5))
+            stamp = int(datetime.datetime.fromisoformat(message["occurredAt"].replace("Z", "+00:00")).timestamp() * 1000)
+            latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
+        qq_cursor = feed_cursor(qq_cursor, feed["messages"])
+        more = bool(feed["more"])
+    contacts = (feed or {}).get("chats") or {}
     for row in rows:
         if row["name"] in AGGREGATES[driver] or not row["preview"]:
             continue
         conversation = "{}-{}".format(prefix, digest(row["name"]))
         markers, sender, body = split_preview(row["preview"])
         previous = seen.get(conversation)
-        group = bool(sender) or bool(previous and previous.get("g"))
+        contact = contacts.get(row["name"])
+        group = contact["kind"] == "group" if contact else bool(sender) or bool(previous and previous.get("g"))
         fingerprint = digest(row["preview"])
         unread = row["unread"] if isinstance(row["unread"], int) else 0
         # Opening a chat to fetch its picture zeroes the client's count; the count it had is carried until a new
@@ -1043,12 +1093,15 @@ def scan(request, config):
         traits = row_traits(row)
         changed = previous is None or previous.get("p") != fingerprint or unread > previous.get("u", 0)
         picture = pictures.avatar(row["bounds"]) if pictures and wants_avatar(row) else None
+        if contact and avatar_fetches < 8 and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
+            avatar_fetches += 1
+            picture = qq_avatar(contact["kind"], contact["peer"] if group else contact["uin"])
         if not changed and previous.get("s") == traits and picture is None:
             continue
-        if (changed and len(messages) >= limit) or len(profiles) >= MAX_PROFILES:
+        if (changed and feed is None and len(messages) >= limit) or len(profiles) >= MAX_PROFILES:
             more = True
             continue
-        if changed and not own_echo(state, conversation, [row["preview"], body], now):
+        if changed and feed is None and not own_echo(state, conversation, [row["preview"], body], now):
             message = {
                 "externalId": "{}:{}:{}".format(conversation, fingerprint, now),
                 "conversationExternalId": conversation,
@@ -1063,17 +1116,17 @@ def scan(request, config):
             }
             if group and owner and sender == owner:
                 message["isSelf"] = True
-            elif driver == "qq" and group and not sender and QQ_NOTICE.search(body or ""):
+            elif not sender and (QQ_NOTICE if driver == "qq" else WECHAT_NOTICE_PREVIEW).search(body or ""):
                 message.update({"presentation": "system", "isSelf": False, "senderName": row["name"][:200]})
             messages.append(message)
             if PICTURE_PREVIEW.search(message["body"]):
-                pictures_wanted.append((message, row))
+                pictures_wanted.append((message, row, None))
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
                    "conversationType": "group" if group else "direct", "placement": row["placement"],
                    "pinned": bool(row["pinned"]), "muted": bool(row["muted"])}
         if changed:
             profile["lastMessagePreview"] = row["preview"][:500]
-            profile["lastMessageAt"] = iso(now)
+            profile["lastMessageAt"] = iso(latest_at.get(conversation, now))
         if isinstance(row["unread"], int):
             profile["unreadCount"] = row["unread"] + carry
             profile["unreadObservedAt"] = iso(now)
@@ -1083,13 +1136,31 @@ def scan(request, config):
         profiles.append(profile)
         seen[conversation] = {"p": fingerprint, "u": unread, "g": group, "s": traits,
                               "at": now if changed else previous.get("at", now)}
+    # Read state follows the client: every known QQ chat's unread count, including chats off the visible list.
+    reported = state.setdefault("unread", {})
+    for profile in profiles:
+        if "unreadCount" in profile:
+            reported[profile["conversationExternalId"]] = profile["unreadCount"]
+    for name, count in ((feed or {}).get("unread") or {}).items():
+        conversation = "{}-{}".format(prefix, digest(name))
+        if conversation not in state["conversations"] or len(profiles) >= MAX_PROFILES:
+            continue
+        count += state["carry"].get(conversation, 0)
+        if reported.get(conversation) == count:
+            continue
+        profiles.append({"conversationExternalId": conversation, "displayName": name[:200], "unreadCount": count,
+                         "unreadObservedAt": iso(now)})
+        reported[conversation] = count
     if pictures_wanted:
         attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
+    sender_avatars = qq_sender_avatars(state, messages, now) if driver == "qq" else []
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
-            "cursor": {"chats": dict(kept), "folder": folder_state, "full": now, "a": aggregate_print if readable else None},
-            "messages": messages, "conversationProfiles": profiles, "active": True, "more": more}
+            "cursor": {"chats": dict(kept), "folder": folder_state, "full": now, "a": aggregate_print if readable else None,
+                       "qq": qq_cursor},
+            "messages": messages, "conversationProfiles": profiles, "senderAvatars": sender_avatars, "active": True,
+            "more": more}
 
 
 def chat_input(driver, tree, name, loose=False):
@@ -1868,6 +1939,115 @@ def qq_store_pictures(desktop, state, names):
         return {}
 
 
+QQ_AVATAR_URLS = {"group": "https://p.qlogo.cn/gh/{0}/{0}/100", "direct": "https://q.qlogo.cn/headimg_dl?dst_uin={0}&spec=100"}
+MAX_SENDER_AVATAR_BATCH = 100_000
+
+
+def qq_avatar(kind, number):
+    """A QQ account's or group's public profile picture from QQ's own avatar service, or None."""
+    if not re.match(r"^[1-9][0-9]{4,11}$", str(number or "")):
+        return None
+    try:
+        with urllib.request.urlopen(QQ_AVATAR_URLS[kind].format(number), timeout=5) as response:
+            data = response.read(64 * 1024 + 1)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return data if len(data) <= 64 * 1024 and data[:3] in (b"\xff\xd8\xff", b"\x89PN") else None
+
+
+def qq_store_feed(desktop, state, account, after, limit, names):
+    """QQ's own database read through qq_store.py's "recent" op: every chat's messages after the cursor, and the chat
+    for each of `names`. None when the database cannot be read; the scan then reads previews only."""
+    try:
+        for _ in range(2):
+            if not state.get("qqKey"):
+                found = desktop.store({"op": "key"})
+                if not found.get("key"):
+                    raise AdapterError(found.get("error") or "key_not_found")
+                state["qqKey"] = found["key"]
+            result = desktop.store({"op": "recent", "key": state["qqKey"], "self": account, "after": after,
+                                    "limit": limit, "names": names})
+            if result.get("error") != "key_rejected":
+                if result.get("error"):
+                    raise AdapterError(result["error"])
+                return result
+            state.pop("qqKey", None)
+        raise AdapterError("key_rejected")
+    except AdapterError as error:
+        print("qq_store_failed {}".format(error), file=sys.stderr)
+        return None
+
+
+def qq_feed_events(feed, account, owner, state, rows_by_name, now):
+    """(event, picture md5, list row or None) for each message of the feed in a chat the client names, oldest first.
+    A message this adapter sent itself is left out."""
+    prefix = APPS["qq"]["prefix"]
+    events = []
+    for item in feed["messages"]:
+        chat = item["chat"]
+        if not chat or not chat["name"] or not (item["text"] or item["pictures"]):
+            continue
+        conversation = "{}-{}".format(prefix, digest(chat["name"]))
+        own = item["uin"] == account
+        if own and own_echo(state, conversation, [item["text"]], now):
+            continue
+        row = rows_by_name.get(chat["name"])
+        known = state["conversations"].get(conversation) or {}
+        folded = row["placement"] == "folded" if row else bool(known.get("folder"))
+        state["conversations"][conversation] = {"name": chat["name"], "folder": folded, "at": now}
+        group = chat["kind"] == "group"
+        message = {
+            "externalId": "{}:m{}".format(conversation, item["id"]),
+            "conversationExternalId": conversation,
+            "conversationTitle": chat["name"][:200],
+            "senderName": (item["name"] or (owner if own else None) or ("" if group else chat["name"]) or "群成员")[:200],
+            "occurredAt": iso(item["time"] * 1000),
+            "observedAt": iso(now),
+            "body": (item["text"] or "[图片]")[:MAX_BODY],
+            "conversationType": "group" if group else "direct",
+            "trigger": ("mention" if item["mentioned"] and not own else "background") if group else "direct",
+            "placement": row["placement"] if row else ("folded" if folded else "unknown"),
+        }
+        if item["uin"] and item["uin"] != "0":
+            message["senderId"] = "qq-" + item["uin"]
+        if item["reply"]:
+            message["reply"] = {"sourceText": item["reply"][:4000], "sourceTextTruncated": len(item["reply"]) > 4000,
+                                "sourceExpired": False}
+        if own:
+            message["isSelf"] = True
+        elif item["notice"]:
+            message.update({"presentation": "system", "isSelf": False})
+            message.pop("senderId", None)
+        events.append((message, item["pictures"][-1] if item["pictures"] and not item["notice"] else None, row))
+    return events
+
+
+def feed_cursor(previous, items):
+    """The (time, ids at that time) cursor past `items`, carried over from `previous` when nothing is newer."""
+    if not items:
+        return previous
+    last = max(item["time"] for item in items)
+    earlier = previous[1] if previous and previous[0] == last else []
+    # The cursor lives in the runtime's bounded source cursor, so it keeps a bounded number of ids of the last second.
+    return [last, sorted(set(earlier) | {item["id"] for item in items if item["time"] == last})[-50:]]
+
+
+def qq_sender_avatars(state, messages, now):
+    """Profile pictures for the senders of `messages` not refreshed within a week, from QQ's avatar service."""
+    refreshed = state.setdefault("senders", {})
+    out, size = [], 0
+    for sender in dict.fromkeys(m["senderId"] for m in messages if m.get("senderId")):
+        if len(out) >= MAX_PROFILES or now - refreshed.get(sender, 0) < AVATAR_REFRESH_MS:
+            continue
+        data = qq_avatar("direct", sender[len("qq-"):])
+        if data is None or size + len(data) > MAX_SENDER_AVATAR_BATCH:
+            continue
+        size += len(data)
+        refreshed[sender] = now
+        out.append({"senderId": sender, "avatarBase64": base64.b64encode(data).decode("ascii")})
+    return out
+
+
 def stage_cached_picture(desktop, request, picture):
     """Stages a picture file from the client's cache as it is (original format, animation kept)."""
     if picture["size"] > int(request.get("maxMediaBytes") or 0):
@@ -1879,6 +2059,58 @@ def stage_cached_picture(desktop, request, picture):
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return stage_media(request, data, picture["md5"] + ".webp", "image/webp")
     raise AdapterError("media_type_unknown")
+
+
+RKEY_REFRESH_MS = 20 * 60 * 1000
+
+
+def qq_download(desktop, state, picture, budget):
+    """A QQ picture's bytes downloaded from QQ's media server with a download key the client holds, checked against its
+    MD5, or None. The keys expire, so they are read again from the client when none works."""
+    if not picture.get("url", "").startswith("https://") or budget <= 0:
+        return None
+    now = int(time.time() * 1000)
+    for attempt in range(2):
+        cached = state.get("qqRkeys") or {}
+        if attempt or now - cached.get("at", 0) > RKEY_REFRESH_MS:
+            try:
+                cached = {"keys": desktop.store({"op": "rkeys"}).get("rkeys") or [], "at": now}
+            except AdapterError:
+                return None
+            state["qqRkeys"] = cached
+        for key in cached.get("keys", []):
+            try:
+                with urllib.request.urlopen(picture["url"] + "&rkey=" + key, timeout=15) as response:
+                    data = response.read(budget + 1)
+            except (urllib.error.URLError, OSError, ValueError):
+                continue
+            if len(data) <= budget and hashlib.md5(data).hexdigest() == picture["md5"]:
+                return data
+    return None
+
+
+def stage_qq_bytes(request, data, md5):
+    for magic, mime_type, extension in PICTURE_TYPES:
+        if data.startswith(magic):
+            return stage_media(request, data, "{}.{}".format(md5, extension), mime_type)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return stage_media(request, data, md5 + ".webp", "image/webp")
+    raise AdapterError("media_type_unknown")
+
+
+def qq_picture_without_opening(desktop, state, request, picture):
+    """A QQ picture staged from the client's cache or downloaded with the client's key, or None."""
+    md5 = picture.get("md5") or ""
+    if not re.match(r"^[0-9a-f]{32}$", md5):
+        return None
+    try:
+        cached = desktop.store({"op": "locate", "md5": md5})
+    except AdapterError:
+        cached = {}
+    if cached.get("path"):
+        return stage_cached_picture(desktop, request, dict(cached, md5=md5))
+    data = qq_download(desktop, state, picture, int(request.get("maxMediaBytes") or 0))
+    return stage_qq_bytes(request, data, md5) if data else None
 
 
 def capture_picture(desktop, driver, window_id, tree, target, request, md5=None):
@@ -1910,23 +2142,29 @@ def attach_pictures(desktop, driver, window_id, request, state, wanted, started)
     taken from there without opening anything; a chat is opened only for a picture the client has not downloaded yet,
     after which the adapter opens the account's own chat so no fetched chat stays open and reads its next messages."""
     budget = int(request.get("maxMediaBytes") or 0)
-    names = sorted({state["conversations"][m["conversationExternalId"]]["name"] for m, _ in wanted})
-    known = qq_store_pictures(desktop, state, names) if driver == "qq" else {}
+    names = sorted({state["conversations"][m["conversationExternalId"]]["name"] for m, _, p in wanted if not p})
+    known = qq_store_pictures(desktop, state, names) if driver == "qq" and names else {}
     opened = 0
-    for message, row in wanted:
+    for message, row, listed in wanted:
+        # Past this point the scan would run out of the runtime's time; the rest can be fetched on request.
+        if time.monotonic() - started > 2 * SCAN_PICTURE_WINDOW_S:
+            break
         conversation = message["conversationExternalId"]
         target = state["conversations"].get(conversation)
-        picture = known.get(target["name"]) or {}
+        picture = listed or known.get(target["name"]) or {}
         try:
+            attachment = None
             if picture.get("path"):
                 attachment = stage_cached_picture(desktop, dict(request, maxMediaBytes=budget), picture)
-            else:
+            elif listed:
+                attachment = qq_picture_without_opening(desktop, state, dict(request, maxMediaBytes=budget), listed)
+            if attachment is None:
                 if opened >= MAX_SCAN_PICTURES or time.monotonic() - started > SCAN_PICTURE_WINDOW_S:
                     continue
                 if not opened:
                     desktop.activate(window_id)
                 opened += 1
-                if isinstance(row["unread"], int):
+                if row and isinstance(row["unread"], int):
                     state["carry"][conversation] = row["unread"] + state["carry"].get(conversation, 0)
                 attachment = capture_picture(desktop, driver, window_id, desktop.tree(window_id), target,
                                              dict(request, maxMediaBytes=budget), picture.get("md5"))
@@ -1967,7 +2205,20 @@ def fetch(request, config):
         desktop.activate(window_id)
         if kind == "image":
             picture = {}
-            if driver == "qq":
+            listed = re.search(r":m(\d+)$", str(request.get("messageExternalId") or ""))
+            if driver == "qq" and listed:
+                # The message is known exactly: its picture from the cache or QQ's media server, no chat opened.
+                try:
+                    found = desktop.store({"op": "message_picture", "key": state.get("qqKey") or "",
+                                           "id": listed.group(1), "self": request.get("account") or ""})
+                except AdapterError:
+                    found = {}
+                staged = qq_picture_without_opening(desktop, state, request, found) if found.get("md5") else None
+                save_state(state)
+                if staged:
+                    return {"ok": True, "attachment": staged}
+                picture = {"md5": found.get("md5")} if found.get("md5") else {}
+            elif driver == "qq":
                 picture = qq_store_pictures(desktop, state, [target["name"]]).get(target["name"]) or {}
                 save_state(state)
             if picture.get("path"):

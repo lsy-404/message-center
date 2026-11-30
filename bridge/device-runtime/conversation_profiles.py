@@ -241,7 +241,9 @@ def sync_sender_avatars(relay, avatars):
         digest = _digest({}, content_type, avatar)
         if _unchanged(relay, "sender_avatar", sender_id, digest):
             continue
-        headers = {"Content-Type": content_type, "x-content-sha256": hashlib.sha256(avatar).hexdigest()}
+        # Over the signal socket nothing adds Content-Length, which the Worker checks against the body.
+        headers = {"Content-Type": content_type, "Content-Length": str(len(avatar)),
+                   "x-content-sha256": hashlib.sha256(avatar).hexdigest()}
         _put(relay, "/api/connectors/sender-avatars/" + sender_id, headers, avatar, "sender_avatar")
         _remember(relay, "sender_avatar", sender_id, digest)
         sent += 1
