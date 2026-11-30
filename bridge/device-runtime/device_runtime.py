@@ -66,14 +66,12 @@ def _event_route(message):
     return "/api/connectors/group-text-backups" if background_group else "/api/connectors/events"
 
 
-def _is_batchable_text(message):
+def _is_batchable(message):
     if not isinstance(message, dict):
         return False
-    attachments = message.get("attachments", [])
-    content_type = message.get("contentType")
-    return (isinstance(message.get("body"), str)
-            and bool(message["body"]) and attachments == []
-            and content_type in (None, "", "text"))
+    return (isinstance(message.get("body"), str) and bool(message["body"])
+            and isinstance(message.get("attachments", []), list)
+            and message.get("contentType") in (None, "", "text"))
 
 
 def _is_late_attachment_enrichment(existing_body, incoming_body):
@@ -531,7 +529,7 @@ class Relay:
             first_message = json.loads(first_row[3])
         except (TypeError, ValueError):
             return [first_row], [None]
-        if not _is_batchable_text(first_message):
+        if not _is_batchable(first_message):
             return [first_row], [first_message]
         selected_rows = [first_row]
         selected_messages = [first_message]
@@ -546,7 +544,7 @@ class Relay:
                 message = json.loads(row[3])
             except (TypeError, ValueError):
                 break
-            if not _is_batchable_text(message) or _event_route(message) != route:
+            if not _is_batchable(message) or _event_route(message) != route:
                 break
             candidate_messages = selected_messages + [message]
             candidate_payload = {"connectorId": connector_id, "messages": candidate_messages}
@@ -878,20 +876,23 @@ class Relay:
                 profile = row[1]
                 self.select_connector(connector)
                 rows, messages = self._outbox_prefix(connector_id, row)
+                staged = []
+                for message in messages:
+                    uploaded = []
+                    for attachment in (message.get("attachments") or []) if isinstance(message, dict) else []:
+                        try:
+                            self.upload_attachment(message, attachment)
+                        except StagedFileMissing:
+                            # It can never upload; the message goes without it and stays fetchable.
+                            continue
+                        uploaded.append(attachment)
+                    staged += uploaded
+                    if uploaded:
+                        message["attachments"] = [{key: value for key, value in attachment.items()
+                                                   if key != "stagingKey"} for attachment in uploaded]
+                    elif isinstance(message, dict):
+                        message.pop("attachments", None)
                 message = messages[0]
-                attachments = []
-                for attachment in message.get("attachments", []):
-                    try:
-                        self.upload_attachment(message, attachment)
-                    except StagedFileMissing:
-                        # It can never upload; the message goes without it and stays fetchable.
-                        continue
-                    attachments.append(attachment)
-                if attachments:
-                    message["attachments"] = [{key: value for key, value in attachment.items()
-                                               if key != "stagingKey"} for attachment in attachments]
-                else:
-                    message.pop("attachments", None)
                 path = _event_route(message)
                 response = self.http_call("POST", path,
                                           {"connectorId": connector_id, "messages": messages})
@@ -900,7 +901,7 @@ class Relay:
                 self.outbox_failed(connector_id)
                 continue
             self._delete_outbox_prefix(connector_id, rows)
-            for attachment in attachments:
+            for attachment in staged:
                 try:
                     os.remove(os.path.join(self.media_directory_for(connector_id), attachment["stagingKey"]))
                 except OSError:

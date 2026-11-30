@@ -48,6 +48,12 @@ FOLDER_REFRESH_MS = 10 * 60 * 1000
 FULL_SCAN_MS = 5 * 60 * 1000
 RECENT_SEND_MS = 15 * 60 * 1000
 SCROLL_PAGES = 8
+MASK_REFRESH_MS = 10 * 60 * 1000
+BACKLOG_PICTURE_MS = 60 * 60 * 1000
+MUTE_SWEEP_MS = 6 * 60 * 60 * 1000
+SWEEP_PAGES = 40
+SWEEP_START_S = 15
+SWEEP_DEADLINE_S = 40
 MAX_ATTACHMENTS = 20
 OUTGOING_KEEP_S = 24 * 3600
 FILE_SEND_WAIT_S = 90
@@ -855,6 +861,60 @@ def row_locator(driver, list_name, name, placement="normal"):
     return locate
 
 
+def wechat_list_sweep(desktop, window_id, started):
+    """Every row of WeChat's chat list by name, read page by page from the top and then scrolled back; None when time
+    runs out before the last page."""
+    center = wechat_list_center(desktop.tree(window_id), "会话")
+    if not center:
+        return None
+
+    def visible():
+        chats = find(desktop.tree(window_id), lambda n: n.get("role") == "list" and n.get("name") == "会话")
+        return wechat_list_rows(chats, "normal") if chats else []
+    found, previous, complete = {}, None, False
+    try:
+        for _ in range(SWEEP_PAGES):
+            if time.monotonic() - started > SWEEP_DEADLINE_S:
+                break
+            rows = visible()
+            names = [row["name"] for row in rows]
+            if names == previous:
+                complete = True
+                break
+            found.update((row["name"], row) for row in rows)
+            previous = names
+            desktop.scroll(center, "down", 10)
+            time.sleep(0.3)
+    finally:
+        # The client drops wheel notches that arrive close together, so scroll up until the rows stop changing.
+        previous = None
+        for _ in range(SWEEP_PAGES):
+            desktop.scroll(center, "up", 30)
+            time.sleep(0.3)
+            names = [row["name"] for row in visible()]
+            if names == previous:
+                break
+            previous = names
+    return found if complete else None
+
+
+def muted_profiles(state, prefix, muted, profiles):
+    """Profiles for chats whose mute state differs from the one last reported, within the per-scan profile limit and
+    leaving out chats `profiles` already covers."""
+    reported = state.setdefault("muted", {})
+    covered = {profile["conversationExternalId"] for profile in profiles}
+    changed = []
+    for name, value in muted.items():
+        conversation = "{}-{}".format(prefix, digest(name))
+        if len(profiles) + len(changed) >= MAX_PROFILES:
+            break
+        if conversation in covered or reported.get(conversation) == value:
+            continue
+        changed.append({"conversationExternalId": conversation, "displayName": name[:200], "muted": value})
+        reported[conversation] = value
+    return changed
+
+
 def wechat_scroll_top(desktop, window_id):
     center = wechat_list_center(desktop.tree(window_id), "会话")
     if center:
@@ -1044,9 +1104,12 @@ def scan(request, config):
             if pictures_wanted:
                 attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
         sender_avatars = qq_sender_avatars(state, messages, now, started) if messages else []
+        if isinstance((feed or {}).get("muted"), dict):
+            state["quiet"] = feed["muted"]
+        quiet = muted_profiles(state, APPS[driver]["prefix"], state.get("quiet") or {}, [])
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": dict(cursor, qq=qq_cursor),
-                "messages": messages, "conversationProfiles": [], "senderAvatars": sender_avatars, "active": True,
+                "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "active": True,
                 "more": bool(feed and feed["more"])}
     if driver == "qq":
         desktop.activate(window_id)
@@ -1138,9 +1201,11 @@ def scan(request, config):
             messages.append(message)
             if PICTURE_PREVIEW.search(message["body"]):
                 pictures_wanted.append((message, row, None))
+        quiet = ((feed or {}).get("muted") or {}).get(row["name"])
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
                    "conversationType": "group" if group else "direct", "placement": row["placement"],
-                   "pinned": bool(row["pinned"]), "muted": bool(row["muted"])}
+                   "pinned": bool(row["pinned"]), "muted": bool(row["muted"]) if quiet is None else quiet}
+        state.setdefault("muted", {})[conversation] = profile["muted"]
         if changed:
             profile["lastMessagePreview"] = row["preview"][:500]
             profile["lastMessageAt"] = iso(latest_at.get(conversation, now))
@@ -1170,6 +1235,15 @@ def scan(request, config):
         reported[conversation] = count
     if pictures_wanted:
         attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
+    # The latest full picture of which chats are muted stays in the state until every change has gone out.
+    if isinstance((feed or {}).get("muted"), dict):
+        state["quiet"] = feed["muted"]
+    if driver == "wechat" and now - state.get("sweptAt", 0) > MUTE_SWEEP_MS and time.monotonic() - started < SWEEP_START_S:
+        swept = wechat_list_sweep(desktop, window_id, started)
+        if swept is not None:
+            state["quiet"] = {name: row["muted"] for name, row in swept.items() if name not in AGGREGATES[driver]}
+            state["sweptAt"] = now
+    profiles += muted_profiles(state, prefix, state.get("quiet") or {}, profiles)
     sender_avatars = qq_sender_avatars(state, messages, now, started) if driver == "qq" else []
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
@@ -2011,11 +2085,14 @@ def qq_store_feed(desktop, state, account, after, limit, names):
                 if not found.get("key"):
                     raise AdapterError(found.get("error") or "key_not_found")
                 state["qqKey"] = found["key"]
+            masks = int(time.time() * 1000) - state.get("masksAt", 0) > MASK_REFRESH_MS
             result = desktop.store({"op": "recent", "key": state["qqKey"], "self": account, "after": after,
-                                    "limit": limit, "names": names})
+                                    "limit": limit, "names": names, "masks": masks})
             if result.get("error") != "key_rejected":
                 if result.get("error"):
                     raise AdapterError(result["error"])
+                if isinstance(result.get("muted"), dict):
+                    state["masksAt"] = int(time.time() * 1000)
                 return result
             state.pop("qqKey", None)
         raise AdapterError("key_rejected")
@@ -2064,7 +2141,9 @@ def qq_feed_events(feed, account, owner, state, rows_by_name, now):
         elif item["notice"]:
             message.update({"presentation": "system", "isSelf": False})
             message.pop("senderId", None)
-        events.append((message, item["pictures"][-1] if item["pictures"] and not item["notice"] else None, row))
+        # Pictures of backlog older than an hour stay fetchable on request instead of slowing the catch-up.
+        fresh = now - item["time"] * 1000 < BACKLOG_PICTURE_MS
+        events.append((message, item["pictures"][-1] if item["pictures"] and not item["notice"] and fresh else None, row))
     return events
 
 

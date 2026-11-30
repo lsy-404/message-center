@@ -246,6 +246,12 @@ button { color: inherit; }
 }
 .nav-item:hover { color: var(--text-primary); background: var(--row-hover); }
 .nav-item:active { background: var(--subtle-pressed); }
+.nav-item { -webkit-touch-callout: none; }
+.is-touch-dragging { touch-action: none; user-select: none; }
+.nav-item.is-dragging { opacity: .45; }
+.nav-item.drop-before::after, .nav-item.drop-after::after { content: ""; position: absolute; left: 4px; right: 4px; height: 2px; border-radius: 1px; background: var(--accent-base); pointer-events: none; }
+.nav-item.drop-before::after { top: -1px; }
+.nav-item.drop-after::after { bottom: -1px; }
 .nav-item.active { color: var(--text-primary); background: var(--subtle-secondary); font-weight: 600; }
 .nav-item.active::before {
   position: absolute;

@@ -307,20 +307,42 @@ const filters = computed(() => {
     }))),
   ]
 })
-const navItems = computed(() => {
-  if (viewMode.value !== 'native') return filters.value.map((filter) => ({ ...filter, desktopKey: '' }))
+const orderedFilters = computed(() => {
   const [all, ...rest] = filters.value
-  const withDesktop = (id: string, connectorId: string) => nativeDesktops.value.some((desktop) =>
-    filterConnectors(id, connectorId).some((connector) => (connector.nativeDesktop || connector.id) === desktop.key))
-  return [
-    { ...all, desktopKey: '' },
-    ...nativeDesktops.value.map((desktop) => ({
-      id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
-      count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '', state: desktop.state as ConnectorState | null,
-    })),
-    ...rest.filter((filter) => !withDesktop(filter.id, filter.connectorId))
-      .map((filter) => ({ ...filter, desktopKey: '' })),
-  ]
+  const rank = (id: string) => {
+    const index = navOrder.value.indexOf(id)
+    return index < 0 ? Infinity : index
+  }
+  return [all, ...rest.map((filter, index) => ({ filter, index }))
+    .sort((a, b) => rank(a.filter.connectorId) - rank(b.filter.connectorId) || a.index - b.index)
+    .map((entry) => entry.filter)]
+})
+const navItems = computed(() => {
+  const [all, ...rest] = orderedFilters.value
+  const items = [{ ...all, desktopKey: '', members: [] as string[] }]
+  const desktopOf = new Map<string, string>()
+  if (viewMode.value === 'native') {
+    for (const connector of snapshot.value.connectors) {
+      const key = connector.nativeDesktop || connector.id
+      if (connector.native) desktopOf.set(connector.id, key)
+    }
+  }
+  const placed = new Set<string>()
+  for (const filter of rest) {
+    const key = desktopOf.get(filter.connectorId)
+    const desktop = key === undefined ? undefined : nativeDesktops.value.find((item) => item.key === key)
+    if (!desktop) {
+      items.push({ ...filter, desktopKey: '', members: [filter.connectorId] })
+    } else if (!placed.has(desktop.key)) {
+      placed.add(desktop.key)
+      items.push({
+        id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
+        count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '', state: desktop.state as ConnectorState | null,
+        members: rest.filter((item) => desktopOf.get(item.connectorId) === desktop.key).map((item) => item.connectorId),
+      })
+    }
+  }
+  return items
 })
 const connectorCounts = computed(() => {
   const counts: Record<ConnectorState, number> = { online: 0, busy: 0, fault: 0, offline: 0 }
@@ -1555,6 +1577,7 @@ watch(() => snapshot.value.filteredCount, () => {
 
 const VIEW_MODE_KEY = 'message-center:view-mode'
 const NATIVE_DESKTOP_KEY = 'message-center:native-desktop'
+const NAV_ORDER_KEY = 'message-center:nav-order'
 
 function readStored(key: string) {
   try {
@@ -1572,6 +1595,139 @@ function writeStored(key: string, value: string) {
 
 const viewMode = ref<'info' | 'native'>(readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
 const nativeDesktopKey = ref(readStored(NATIVE_DESKTOP_KEY))
+
+function readNavOrder() {
+  try {
+    const parsed = JSON.parse(readStored(NAV_ORDER_KEY))
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+type NavItem = (typeof navItems.value)[number]
+
+const navOrder = ref<string[]>(readNavOrder())
+const navDrag = ref<NavItem | null>(null)
+const navDrop = ref<{ key: string, after: boolean } | null>(null)
+
+function navKey(item: NavItem) {
+  return item.members[0] ?? item.id
+}
+
+function moveNavItem(item: NavItem, target: NavItem, after: boolean) {
+  if (item === target || !item.members.length || !target.members.length) return
+  const remaining = orderedFilters.value.slice(1).map((filter) => filter.connectorId)
+    .filter((id) => !item.members.includes(id))
+  const anchor = after ? target.members[target.members.length - 1] : target.members[0]
+  const at = remaining.indexOf(anchor)
+  if (at < 0) return
+  remaining.splice(after ? at + 1 : at, 0, ...item.members)
+  navOrder.value = remaining
+  writeStored(NAV_ORDER_KEY, JSON.stringify(remaining))
+}
+
+function onNavDragStart(event: DragEvent, item: NavItem) {
+  navDrag.value = item
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/plain', navKey(item))
+}
+
+function onNavDragOver(event: DragEvent, item: NavItem) {
+  if (!navDrag.value || !item.members.length) return
+  event.preventDefault()
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  navDrop.value = { key: navKey(item), after: event.clientY > rect.top + rect.height / 2 }
+}
+
+function onNavDrop(event: DragEvent, item: NavItem) {
+  event.preventDefault()
+  if (navDrag.value && navDrop.value) moveNavItem(navDrag.value, item, navDrop.value.after)
+  onNavDragEnd()
+}
+
+function onNavDragEnd() {
+  navDrag.value = null
+  navDrop.value = null
+}
+
+const navTouching = ref(false)
+let navPress: { item: NavItem, x: number, y: number, timer: number } | null = null
+let navSuppressClick = false
+
+const blockTouchScroll = (event: TouchEvent) => event.preventDefault()
+
+function endNavTouch() {
+  if (navPress) window.clearTimeout(navPress.timer)
+  navPress = null
+  document.removeEventListener('touchmove', blockTouchScroll)
+  navTouching.value = false
+  onNavDragEnd()
+}
+
+function onNavPointerDown(event: PointerEvent, item: NavItem) {
+  if (event.pointerType === 'mouse' || !item.members.length) return
+  const target = event.currentTarget as HTMLElement
+  const pointerId = event.pointerId
+  endNavTouch()
+  navPress = {
+    item, x: event.clientX, y: event.clientY,
+    timer: window.setTimeout(() => {
+      navTouching.value = true
+      navDrag.value = item
+      target.setPointerCapture(pointerId)
+      document.addEventListener('touchmove', blockTouchScroll, { passive: false })
+    }, 350),
+  }
+}
+
+function onNavPointerMove(event: PointerEvent) {
+  if (!navPress) return
+  if (!navTouching.value) {
+    if (Math.hypot(event.clientX - navPress.x, event.clientY - navPress.y) > 8) endNavTouch()
+    return
+  }
+  const over = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.nav-item[data-nav-key]')
+  const target = over && navItems.value.find((item) => item.members.length && navKey(item) === over.dataset.navKey)
+  if (!over || !target) {
+    navDrop.value = null
+    return
+  }
+  const rect = over.getBoundingClientRect()
+  navDrop.value = { key: navKey(target), after: event.clientY > rect.top + rect.height / 2 }
+}
+
+function onNavPointerUp() {
+  if (navTouching.value && navPress && navDrop.value) {
+    const target = navItems.value.find((item) => item.members.length && navKey(item) === navDrop.value?.key)
+    if (target) moveNavItem(navPress.item, target, navDrop.value.after)
+  }
+  if (navTouching.value) {
+    navSuppressClick = true
+    window.setTimeout(() => { navSuppressClick = false }, 300)
+  }
+  endNavTouch()
+}
+
+function onNavClick(item: NavItem) {
+  if (navSuppressClick) return
+  if (item.desktopKey) selectNativeDesktop(item.desktopKey)
+  else selectFilter(item.id, item.connectorId)
+}
+
+function onNavContextMenu(event: Event) {
+  if (navPress || navTouching.value) event.preventDefault()
+}
+
+function onNavKeydown(event: KeyboardEvent, item: NavItem) {
+  if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') || !item.members.length) return
+  const items = navItems.value
+  const target = items[items.indexOf(item) + (event.key === 'ArrowDown' ? 1 : -1)]
+  if (!target?.members.length) return
+  event.preventDefault()
+  moveNavItem(item, target, event.key === 'ArrowDown')
+}
 
 function storeDesktopKey(key: string) {
   nativeDesktopKey.value = key
@@ -2198,19 +2354,36 @@ onUnmounted(() => {
       </div>
 
       <nav class="nav-scroll" aria-label="收件箱分类">
-        <div class="nav-section">
+        <div class="nav-section" :class="{ 'is-touch-dragging': navTouching }">
           <p class="nav-label">收件箱</p>
           <button
             v-for="filter in navItems"
             :key="`${filter.id}:${filter.connectorId}`"
             class="nav-item"
-            :class="{ active: isNavItemActive(filter) }"
+            :class="{
+              active: isNavItemActive(filter),
+              'is-dragging': navDrag === filter,
+              'drop-before': navDrop?.key === navKey(filter) && !navDrop.after,
+              'drop-after': navDrop?.key === navKey(filter) && navDrop.after,
+            }"
             type="button"
+            :draggable="filter.members.length > 0"
+            :data-nav-key="filter.members.length ? navKey(filter) : undefined"
             :title="filter.label"
             :aria-current="isNavItemActive(filter) ? 'page' : undefined"
             :data-channel="filter.channel || undefined"
             :data-unread-count="filter.unread"
-            @click="filter.desktopKey ? selectNativeDesktop(filter.desktopKey) : selectFilter(filter.id, filter.connectorId)"
+            @dragstart="onNavDragStart($event, filter)"
+            @dragover="onNavDragOver($event, filter)"
+            @drop="onNavDrop($event, filter)"
+            @dragend="onNavDragEnd"
+            @keydown="onNavKeydown($event, filter)"
+            @pointerdown="onNavPointerDown($event, filter)"
+            @pointermove="onNavPointerMove"
+            @pointerup="onNavPointerUp"
+            @pointercancel="endNavTouch"
+            @contextmenu="onNavContextMenu"
+            @click="onNavClick(filter)"
           >
             <span
               class="nav-glyph"

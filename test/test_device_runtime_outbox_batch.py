@@ -193,7 +193,7 @@ class DeviceRuntimeOutboxBatchTests(unittest.TestCase):
         self.assertEqual(self.db.execute(
             "SELECT external_id FROM outbox WHERE connector_id='connector-b'").fetchall(), [])
 
-    def test_attachment_row_keeps_single_upload_path_and_blocks_following_batch(self):
+    def test_attachment_row_uploads_its_file_and_joins_the_batch(self):
         text_before = self.event("before")
         attachment = {"externalId": "file-1", "fileName": "image.png", "mimeType": "image/png",
                       "sizeBytes": 1, "sha256": "a" * 64, "stagingKey": "stage-1"}
@@ -209,13 +209,10 @@ class DeviceRuntimeOutboxBatchTests(unittest.TestCase):
         relay.http_call = lambda _method, path, payload=None: calls.append(
             (path, payload)) or self.event_ack(len(payload["messages"]))
         relay.flush_one()
-        relay.flush_one()
-        relay.flush_one()
-        self.assertEqual([len(payload["messages"]) for _, payload in calls], [1, 1, 1])
         self.assertEqual([[m["externalId"] for m in payload["messages"]] for _, payload in calls],
-                         [["before"], ["image"], ["after"]])
+                         [["before", "image", "after"]])
         self.assertEqual(uploaded, [("image", "file-1")])
-        self.assertNotIn("stagingKey", calls[1][1]["messages"][0]["attachments"][0])
+        self.assertNotIn("stagingKey", calls[0][1]["messages"][1]["attachments"][0])
 
     def test_wrong_or_partial_ack_keeps_whole_prefix_for_same_id_replay(self):
         for ident in ("retry-a", "retry-b", "retry-c"):
