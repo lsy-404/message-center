@@ -899,18 +899,21 @@ def wechat_list_sweep(desktop, window_id, started):
 
 
 def muted_profiles(state, prefix, muted, profiles):
-    """Profiles for chats whose mute state differs from the one last reported, within the per-scan profile limit and
-    leaving out chats `profiles` already covers."""
+    """Profiles for chats whose mute state differs from the one last reported, within the per-scan profile limit; a
+    chat `profiles` already covers gets the state on that profile instead, so busy chats are not starved."""
     reported = state.setdefault("muted", {})
-    covered = {profile["conversationExternalId"] for profile in profiles}
+    covered = {profile["conversationExternalId"]: profile for profile in profiles}
     changed = []
     for name, value in muted.items():
         conversation = "{}-{}".format(prefix, digest(name))
-        if len(profiles) + len(changed) >= MAX_PROFILES:
-            break
-        if conversation in covered or reported.get(conversation) == value:
+        if reported.get(conversation) == value:
             continue
-        changed.append({"conversationExternalId": conversation, "displayName": name[:200], "muted": value})
+        if conversation in covered:
+            covered[conversation]["muted"] = value
+        elif len(profiles) + len(changed) < MAX_PROFILES:
+            changed.append({"conversationExternalId": conversation, "displayName": name[:200], "muted": value})
+        else:
+            continue
         reported[conversation] = value
     return changed
 
