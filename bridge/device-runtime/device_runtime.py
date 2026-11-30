@@ -58,9 +58,10 @@ class SourceReadError(RuntimeError):
 
 def _event_route(message):
     default_trigger = "background" if message.get("conversationType") == "group" else "direct"
+    # System notices go through event ingestion, which shows them as notices instead of group chatter backups.
     background_group = (message.get("conversationType") == "group" and
                         message.get("trigger", default_trigger) == "background" and
-                        message.get("isSelf") is not True)
+                        message.get("isSelf") is not True and message.get("presentation") != "system")
     return "/api/connectors/group-text-backups" if background_group else "/api/connectors/events"
 
 
@@ -644,7 +645,7 @@ class Relay:
                 raise RuntimeError("invalid_event")
             if "isSelf" in message and type(message["isSelf"]) is not bool:
                 raise RuntimeError("invalid_event")
-            if "presentation" in message:
+            if "presentation" in message and (message["presentation"] != "system" or message.get("isSelf") is not False):
                 raise RuntimeError("invalid_event_presentation")
             attachments = message.get("attachments", [])
             if attachments is None:

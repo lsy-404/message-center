@@ -57,6 +57,55 @@ APPS = {
     "qq": {"app_id": "QQ", "sign_in": ("手机QQ扫码登录", "输入QQ密码"), "folder": "群助手", "prefix": "qq",
            "park": "我的手机"},
 }
+# A login page that signs in with one press of a saved account, as a client shows after a start that failed to sign in.
+LOGIN_BUTTONS = {"qq": {"登录", "进入QQ"}, "wechat": {"进入微信", "進入微信", "登录", "Enter Weixin", "Enter WeChat"}}
+# A client started before the network was up stays on this page; a restart signs it in with the saved session.
+OFFLINE_TEXTS = ("网络连接已断开", "请检查网络设置", "网络不可用", "当前网络不可用")
+CLIENT_RESTART_GAP_S = 600
+# The client's processes are stopped with SIGTERM, then restarted as the desktop's own start script starts them, with
+# the environment (display, session and accessibility buses) of the client being replaced.
+CLIENT_RESTART = r"""
+import os, signal, subprocess, sys, time
+program, command = sys.argv[1], sys.argv[2:]
+marker = "/tmp/mc-client-restart-" + os.path.basename(program)
+try:
+    if time.time() - os.path.getmtime(marker) < {gap}:
+        sys.exit(3)
+except OSError:
+    pass
+pids, environment = [], None
+for entry in os.listdir("/proc"):
+    try:
+        with open("/proc/%s/cmdline" % entry, "rb") as handle:
+            argv = handle.read().split(b"\0")
+    except OSError:
+        continue
+    if entry.isdigit() and argv[0] == program.encode():
+        pids.append(int(entry))
+        if environment is None or not any(a.startswith(b"--type=") for a in argv):
+            with open("/proc/%s/environ" % entry, "rb") as handle:
+                environment = dict(item.split(b"=", 1) for item in handle.read().split(b"\0") if b"=" in item)
+if environment is None:
+    sys.exit(4)
+open(marker, "w").close()
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+deadline = time.time() + 10
+while time.time() < deadline and any(os.path.exists("/proc/%d" % pid) for pid in pids):
+    time.sleep(0.5)
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+subprocess.Popen(command, env={k.decode(): v.decode() for k, v in environment.items()}, cwd=environment.get(b"HOME", b"/config").decode(),
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+""".replace("{gap}", str(CLIENT_RESTART_GAP_S))
+CLIENT_PROGRAMS = {"qq": ("/opt/QQ/qq", ["/usr/bin/qq", "--no-sandbox"]),
+                   "wechat": ("/usr/bin/wechat", ["/scripts/wechat/wechat-start.sh"])}
 # Rows that gather other chats rather than being one conversation.
 AGGREGATES = {
     "wechat": {"公众号", "折叠的聊天", "服务号", "订阅号"},
@@ -72,6 +121,10 @@ TIME_LABEL = re.compile(r"^(\d{1,4}[:/]\d{1,2}(/\d{1,2})?|昨天|前天|星期.)
 # Row-level markers the client prints in front of a preview; they describe the row, not the message.
 ROW_MARKERS = re.compile(r"^(\[(有人@我|有新文件|有人@你|草稿)\])+")
 SENDER = re.compile(r"^([^:：\[\]\n]{1,64})(?:: |：)(.*)$", re.S)
+# QQ's grey group notices; the chat list shows them as the last message with no sender.
+QQ_NOTICE = re.compile(r"(加入了?群聊|加入了本群|退出了群聊|移出了?群聊|被移出|撤回了一条(成员)?消息|拍了拍|修改了?群名称?|"
+                       r"成为了?(新的)?管理员|取消了.{0,20}管理员|全员禁言|被禁言|解除了.{0,20}禁言|转让给|设为群主|"
+                       r"群公告|设置了.{0,20}头衔)")
 CONTAINER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 INPUT_TIMEOUT = 20
 # Each signed-in account leaves a marker here; the newest one is the account signed in now.
@@ -314,6 +367,16 @@ class Desktop:
             return json.loads(result.stdout.decode("utf-8"))
         except (OSError, subprocess.SubprocessError, ValueError):
             raise AdapterError("store_unreachable")
+
+    def restart_client(self, driver):
+        """Restarts the client inside the running container (never the container), at most once per ten minutes."""
+        program, command = CLIENT_PROGRAMS[driver]
+        try:
+            result = subprocess.run([self.docker, "exec", "-i", "-u", "ubuntu", self.name, "python3", "-", program] + command,
+                                    input=CLIENT_RESTART.encode("utf-8"), capture_output=True, timeout=40)
+        except (OSError, subprocess.SubprocessError):
+            raise AdapterError("client_restart_failed")
+        return result.returncode == 0
 
     def read_file(self, path):
         try:
@@ -677,10 +740,27 @@ def open_client(desktop, driver):
     if found is None and restore_from_tray(desktop, driver):
         found = main_window()
     if found is None:
+        recover_sign_in(desktop, driver, client_windows())
         raise AdapterError("chat_list_hidden")
     if driver == "qq":
         close_chat_windows(desktop, client_windows(), found[0])
     return found
+
+
+def recover_sign_in(desktop, driver, windows):
+    """Signs a client back in from the page a failed start leaves on screen: presses the saved account's login button,
+    or restarts the client when it reports no network. Raises with what it did; returns when it sees neither page."""
+    for window in windows:
+        window_id = int(window["id"])
+        tree = desktop.tree(window_id)
+        button = next((n for n in walk(tree) if n.get("role") in ("button", "push button")
+                       and (n.get("name") or "").strip() in LOGIN_BUTTONS[driver]
+                       and (n.get("states") or {}).get("enabled", True)), None)
+        if button is not None:
+            desktop.press(button)
+            raise AdapterError("client_signing_in")
+        if any(text_of(n).strip() in OFFLINE_TEXTS for n in walk(tree)):
+            raise AdapterError("client_restarting" if desktop.restart_client(driver) else "client_offline")
 
 
 def close_chat_windows(desktop, windows, main_id):
@@ -983,6 +1063,8 @@ def scan(request, config):
             }
             if group and owner and sender == owner:
                 message["isSelf"] = True
+            elif driver == "qq" and group and not sender and QQ_NOTICE.search(body or ""):
+                message.update({"presentation": "system", "isSelf": False, "senderName": row["name"][:200]})
             messages.append(message)
             if PICTURE_PREVIEW.search(message["body"]):
                 pictures_wanted.append((message, row))

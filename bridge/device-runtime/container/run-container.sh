@@ -1,7 +1,7 @@
 #!/bin/sh
 # Usage: run-container.sh <instance> <port> <wechat|qq>
 # Builds the desktop image (upstream wechat-selkies plus the input executor) from the container/ folder beside this
-# script and recreates one desktop running one client.
+# script and recreates one desktop running one client when its image or settings changed.
 # DESKTOP_ROOT (default ~/.local/share/wechat-selkies) holds the shared password and frame-ancestors files and one folder
 # per instance with its config volume, master-token and browser-token, and the machine identity the clients tie sign-ins
 # to: hostname, machine-id, product-uuid and mac-address, generated once on first run so every recreation is the same
@@ -30,8 +30,18 @@ fi
 HOST="$(cat "$I/hostname")"
 # Without provenance attestations an unchanged build keeps the same image id, so all instances share one image.
 docker build --pull --provenance=false -q -t "$IMAGE" "$SRC" >/dev/null
-docker rm -f "selkies-$NAME" >/dev/null 2>&1 || true
-docker run -d --name "selkies-$NAME" --hostname "$HOST" --mac-address "$(cat "$I/mac-address")" --restart unless-stopped \
+# A running container built from the same image with the same settings is left alone: stopping it would sign the
+# clients out of nothing. Otherwise it gets a minute to stop, so the clients exit cleanly and keep their sessions.
+SETTINGS="$( { docker image inspect -f '{{.Id}}' "$IMAGE"; echo "$PORT $APP"; cat "$0" "$I/hostname" "$I/machine-id" \
+  "$I/product-uuid" "$I/mac-address" "$I/master-token" "$D/password" "$D/frame-ancestors"; } | cksum | cut -d' ' -f1)"
+if [ "$(docker inspect -f '{{.State.Running}} {{index .Config.Labels "mc.settings"}}' "selkies-$NAME" 2>/dev/null)" = "true $SETTINGS" ]; then
+  echo "selkies-$NAME is up to date"
+  exit 0
+fi
+docker stop --time 60 "selkies-$NAME" >/dev/null 2>&1 || true
+docker rm "selkies-$NAME" >/dev/null 2>&1 || true
+docker run -d --name "selkies-$NAME" --label "mc.settings=$SETTINGS" --stop-timeout 60 \
+  --hostname "$HOST" --mac-address "$(cat "$I/mac-address")" --restart unless-stopped \
   -v "$I/machine-id:/etc/machine-id:ro" -v "$I/machine-id:/var/lib/dbus/machine-id:ro" \
   -v "$I/product-uuid:/sys/devices/virtual/dmi/id/product_uuid:ro" \
   -p "127.0.0.1:$PORT:3000" --shm-size 1gb --memory 3g --cap-add SYS_PTRACE \
