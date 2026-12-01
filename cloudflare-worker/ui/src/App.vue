@@ -2557,7 +2557,7 @@ onUnmounted(() => {
         </div>
         <FluentButton
           v-if="displayedUnread"
-          class="quiet-button"
+          class="quiet-button mark-all-read"
           type="button"
           :disabled="markingAllRead"
           title="将当前列表中的会话全部标为已读"

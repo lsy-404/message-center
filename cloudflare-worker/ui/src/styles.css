@@ -317,6 +317,7 @@ button { color: inherit; }
 .license-link { padding: 5px; color: var(--text-tertiary); font-size: 11px; text-decoration: none; }
 .license-link:hover { color: var(--text-primary); text-decoration: underline; }
 
+.mark-all-read { white-space: nowrap; flex-shrink: 0; }
 .quiet-button {
   display: inline-grid;
   width: 34px;
