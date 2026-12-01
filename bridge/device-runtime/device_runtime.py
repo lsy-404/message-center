@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small direct HTTPS relay for a device adapter process."""
 
+import concurrent.futures
 import json
 import hashlib
 import http.client
@@ -40,6 +41,8 @@ STAGING_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$")
 IMAGE_MIME = re.compile(r"^image/[a-z0-9.+-]{1,100}$", re.IGNORECASE)
 DEFAULT_OUTBOX_BYTES = 128 * 1024 * 1024
 MAX_DELIVERIES_PER_PASS = 30
+FETCH_ROUNDS_PER_POLL = 3
+PARALLEL_FETCHES = 4
 HEARTBEAT_MIN_INTERVAL = 30
 HEARTBEAT_SIGNAL_INTERVAL = 600
 COMMAND_POLL_FALLBACK = 600
@@ -917,13 +920,8 @@ class Relay:
 
     def fetch_media(self, command, profile):
         """Runs an owner-requested fetch of a chat's image or file and uploads it for the target message. Fetching
-        sends nothing, so a failure is final and never ambiguous."""
+        sends nothing, so a failure is final and never ambiguous, and the lease it was just given is long enough."""
         payload = command.get("payload") or {}
-        try:
-            self.http_call("POST", "/api/connectors/commands/" + urllib.parse.quote(command["id"], safe="") + "/lease",
-                           {"connectorId": self.connector, "leaseToken": command["leaseToken"]})
-        except Exception:
-            return False
         outcome = {"ok": False, "error": "fetch_failed"}
         try:
             connector = self.connector_by_id[self.connector]
@@ -932,7 +930,7 @@ class Relay:
                 "account": connector_account(connector),
                 "conversationExternalId": payload.get("externalConversationId"),
                 "kind": payload.get("kind"), "fileName": payload.get("fileName"),
-                "messageExternalId": payload.get("messageExternalId"),
+                "messageExternalId": payload.get("messageExternalId"), "open": payload.get("open") is not False,
                 "mediaDirectory": self.media_directory_for(self.connector),
                 "maxMediaBytes": MAX_ATTACHMENT_BYTES})
             if result.get("ok") is True:
@@ -1165,13 +1163,23 @@ class Relay:
             self.last_command_poll[connector_id] = time.monotonic()
             path = "/api/connectors/commands?connectorId=" + urllib.parse.quote(self.connector, safe="") + "&limit=1"
             try:
-                commands = self.http_call("GET", path, None).get("commands", [])
-                if commands:
-                    # One command per lease; look again next pass for any queued behind it.
+                for _ in range(FETCH_ROUNDS_PER_POLL):
+                    commands = self.http_call("GET", path, None).get("commands", [])
+                    if not commands:
+                        break
+                    if commands[0].get("kind") != "fetch_media":
+                        # One command per lease; look again next pass for any queued behind it.
+                        self.on_signal(connector_id)
+                        if self.process_command(commands[0], connector["profile"]) is False:
+                            raise RuntimeError("command_failed")
+                        break
+                    # Fetches send nothing and the inbox waits on them, so those queued are run together.
+                    commands += self.http_call("GET", path.replace("limit=1", "kind=fetch_media&limit={}".format(
+                        PARALLEL_FETCHES - 1)), None).get("commands", [])
+                    with concurrent.futures.ThreadPoolExecutor(len(commands)) as pool:
+                        list(pool.map(lambda item: self.fetch_media(item, connector["profile"]), commands))
+                else:
                     self.on_signal(connector_id)
-                    if self.process_command(commands[0], connector["profile"]) is False:
-                        self.failed(connector_id)
-                        continue
                 self.succeeded(connector_id)
             except Exception:
                 self.failed(connector_id)

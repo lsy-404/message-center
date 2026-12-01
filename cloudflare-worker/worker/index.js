@@ -2923,6 +2923,7 @@ async function leaseCommands(request, env, url) {
   const connectorId = url.searchParams.get("connectorId") || "";
   if (connectorId !== authenticatedConnectorId) return fail("connector_id_mismatch", 403);
   const limit = Math.max(1, Math.min(Number(url.searchParams.get("limit") || 10), 25));
+  const kind = url.searchParams.get("kind") === "fetch_media" ? "fetch_media" : "";
   if (!validId(connectorId) || !await connectorRow(env, connectorId)) throw new Error("connector_not_found");
   const leaseToken = crypto.randomUUID();
   const stamp = now();
@@ -2932,11 +2933,11 @@ async function leaseCommands(request, env, url) {
   const result = await env.DB.prepare(`
     UPDATE commands SET state = 'leased', lease_token = ?, lease_expires_at = ?, attempts = attempts + 1
     WHERE id IN (
-      SELECT id FROM commands WHERE connector_id = ?
+      SELECT id FROM commands WHERE connector_id = ? AND (? = '' OR kind = ?)
       AND (state = 'pending' OR (state = 'leased' AND lease_expires_at < ?))
       ORDER BY created_at ASC LIMIT ?
     ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at
-  `).bind(leaseToken, leaseExpiresAt, connectorId, stamp, limit).all();
+  `).bind(leaseToken, leaseExpiresAt, connectorId, kind, kind, stamp, limit).all();
   return json({ ok: true, commands: (result.results || []).map((row) => ({
     id: row.id, conversationId: row.conversation_id, messageId: row.message_id, kind: row.kind,
     payload: safeJson(row.payload_json, {}), idempotencyKey: row.idempotency_key,
@@ -2996,7 +2997,7 @@ function messageMedia(body, externalId) {
   return picture ? { kind: "image", sticker: picture[1] !== "图片" } : null;
 }
 
-async function requestMediaFetch(env, identity, messageId) {
+async function requestMediaFetch(env, identity, messageId, open) {
   const row = await env.DB.prepare(`
     SELECT m.id, m.external_id AS message_external_id, m.body, m.conversation_id, m.occurred_at, m.direction,
       c.external_id, c.connector_id,
@@ -3035,7 +3036,7 @@ async function requestMediaFetch(env, identity, messageId) {
       VALUES (?, ?, ?, ?, 'fetch_media', ?, 'pending', ?, 0, ?, ?)
     `).bind(commandId, row.connector_id, row.conversation_id, messageId,
       JSON.stringify({ externalConversationId: row.external_id, kind: media.kind, fileName: media.fileName || "",
-        messageExternalId: row.message_external_id || "" }),
+        messageExternalId: row.message_external_id || "", open }),
       crypto.randomUUID(), identity.id, stamp),
   ]);
   await signalCommand(env, row.connector_id);
@@ -4095,7 +4096,9 @@ export default {
       const emailContent = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/email$/);
       if (emailContent && request.method === "GET") return json(await readEmailContent(env, emailContent[1]));
       const mediaFetch = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/fetch-media$/);
-      if (mediaFetch && request.method === "POST") return await requestMediaFetch(env, identity, mediaFetch[1]);
+      if (mediaFetch && request.method === "POST") {
+        return await requestMediaFetch(env, identity, mediaFetch[1], url.searchParams.get("open") !== "0");
+      }
       const readMark = url.pathname.match(/^\/api\/conversations\/([a-zA-Z0-9._:-]+)\/read$/);
       if (readMark && request.method === "POST") return await markConversationRead(env, readMark[1]);
       const policy = url.pathname.match(/^\/api\/conversations\/([a-zA-Z0-9._:-]+)\/policy$/);

@@ -42,6 +42,10 @@ MAX_SCAN_PICTURES = 3
 QQ_LOAD_WAIT_S = 6
 # Pictures start only this many seconds into a scan, inside the runtime's 60-second scan limit.
 SCAN_PICTURE_WINDOW_S = 20
+PICTURE_CACHE_BYTES = 2 * 1024 ** 3
+PREFETCH_WINDOW_S = 12
+PREFETCH_RECENT_MS = 10 * 60 * 1000
+MAX_PREFETCH_BYTES = 30 * 1024 * 1024
 MAX_BODY = 20000
 MAX_STATE_CONVERSATIONS = 1000
 FOLDER_REFRESH_MS = 10 * 60 * 1000
@@ -49,10 +53,6 @@ FULL_SCAN_MS = 5 * 60 * 1000
 RECENT_SEND_MS = 15 * 60 * 1000
 SCROLL_PAGES = 8
 MASK_REFRESH_MS = 10 * 60 * 1000
-MUTE_SWEEP_MS = 6 * 60 * 60 * 1000
-SWEEP_PAGES = 40
-SWEEP_START_S = 15
-SWEEP_DEADLINE_S = 40
 MAX_ATTACHMENTS = 20
 OUTGOING_KEEP_S = 24 * 3600
 FILE_SEND_WAIT_S = 90
@@ -860,43 +860,6 @@ def row_locator(driver, list_name, name, placement="normal"):
     return locate
 
 
-def wechat_list_sweep(desktop, window_id, started):
-    """Every row of WeChat's chat list by name, read page by page from the top and then scrolled back; None when time
-    runs out before the last page."""
-    center = wechat_list_center(desktop.tree(window_id), "会话")
-    if not center:
-        return None
-
-    def visible():
-        chats = find(desktop.tree(window_id), lambda n: n.get("role") == "list" and n.get("name") == "会话")
-        return wechat_list_rows(chats, "normal") if chats else []
-    found, previous, complete = {}, None, False
-    try:
-        for _ in range(SWEEP_PAGES):
-            if time.monotonic() - started > SWEEP_DEADLINE_S:
-                break
-            rows = visible()
-            names = [row["name"] for row in rows]
-            if names == previous:
-                complete = True
-                break
-            found.update((row["name"], row) for row in rows)
-            previous = names
-            desktop.scroll(center, "down", 10)
-            time.sleep(0.3)
-    finally:
-        # The client drops wheel notches that arrive close together, so scroll up until the rows stop changing.
-        previous = None
-        for _ in range(SWEEP_PAGES):
-            desktop.scroll(center, "up", 30)
-            time.sleep(0.3)
-            names = [row["name"] for row in visible()]
-            if names == previous:
-                break
-            previous = names
-    return found if complete else None
-
-
 def muted_profiles(state, prefix, muted, profiles):
     """Profiles for chats whose mute state differs from the one last reported, within the per-scan profile limit; a
     chat `profiles` already covers gets the state on that profile instead, so busy chats are not starved."""
@@ -919,8 +882,18 @@ def muted_profiles(state, prefix, muted, profiles):
 
 def wechat_scroll_top(desktop, window_id):
     center = wechat_list_center(desktop.tree(window_id), "会话")
-    if center:
+    if not center:
+        return
+    # The client drops wheel notches that arrive close together, so scroll up until the rows stop changing.
+    previous = None
+    for _ in range(SCROLL_PAGES):
         desktop.scroll(center, "up", 30)
+        time.sleep(0.3)
+        chats = find(desktop.tree(window_id), lambda n: n.get("role") == "list" and n.get("name") == "会话")
+        names = [row["name"] for row in wechat_list_rows(chats, "normal")] if chats else []
+        if names == previous:
+            return
+        previous = names
 
 
 def read_folder(desktop, driver, window_id, rows):
@@ -1079,6 +1052,12 @@ def scan(request, config):
     full_at = cursor.get("full") if isinstance(cursor.get("full"), int) else 0
 
     rows = main_rows(driver, tree) or []
+    if driver == "wechat" and rows and not any(r["preview"] for r in rows if r["name"] not in AGGREGATES[driver]):
+        # Rows below the top show no preview: an earlier send or fetch left the list scrolled down.
+        wechat_scroll_top(desktop, window_id)
+        time.sleep(0.5)
+        tree = desktop.tree(window_id)
+        rows = main_rows(driver, tree) or []
     account = str(request.get("account") or "")
     # QQ's own database gives every chat's messages in full, with sender and time, folded chats included.
     feed = qq_store_feed(desktop, state, account, cursor.get("qq"), limit, [
@@ -1100,6 +1079,7 @@ def scan(request, config):
         if feed and feed["messages"]:
             messages = qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now)
             qq_cursor = feed_cursor(qq_cursor, feed["messages"])
+            prefetch_pictures(desktop, state, feed["messages"], now, started)
         sender_avatars = qq_sender_avatars(state, messages, now, started) if messages else []
         if isinstance((feed or {}).get("muted"), dict):
             state["quiet"] = feed["muted"]
@@ -1145,6 +1125,7 @@ def scan(request, config):
             latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
         qq_cursor = feed_cursor(qq_cursor, feed["messages"])
         more = bool(feed["more"])
+        prefetch_pictures(desktop, state, feed["messages"], now, started)
     contacts = (feed or {}).get("chats") or {}
     for row in rows:
         if row["name"] in AGGREGATES[driver] or not row["preview"]:
@@ -1194,7 +1175,8 @@ def scan(request, config):
             elif not sender and (QQ_NOTICE if driver == "qq" else WECHAT_NOTICE_PREVIEW).search(body or ""):
                 message.update({"presentation": "system", "isSelf": False, "senderName": row["name"][:200]})
             messages.append(message)
-            if PICTURE_PREVIEW.search(message["body"]):
+            # WeChat pictures need the chat opened, which scrolls the list and marks it read, so they wait for 取回.
+            if driver == "qq" and PICTURE_PREVIEW.search(message["body"]):
                 pictures_wanted.append((message, row))
         quiet = ((feed or {}).get("muted") or {}).get(row["name"])
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
@@ -1233,11 +1215,10 @@ def scan(request, config):
     # The latest full picture of which chats are muted stays in the state until every change has gone out.
     if isinstance((feed or {}).get("muted"), dict):
         state["quiet"] = feed["muted"]
-    if driver == "wechat" and now - state.get("sweptAt", 0) > MUTE_SWEEP_MS and time.monotonic() - started < SWEEP_START_S:
-        swept = wechat_list_sweep(desktop, window_id, started)
-        if swept is not None:
-            state["quiet"] = {name: row["muted"] for name, row in swept.items() if name not in AGGREGATES[driver]}
-            state["sweptAt"] = now
+    if driver == "wechat":
+        # WeChat's mute state is read from each row as it shows; a chat with new messages comes to the top.
+        state.pop("quiet", None)
+        state.pop("sweptAt", None)
     profiles += muted_profiles(state, prefix, state.get("quiet") or {}, profiles)
     sender_avatars = qq_sender_avatars(state, messages, now, started) if driver == "qq" else []
     save_state(state)
@@ -2212,6 +2193,59 @@ def qq_download(desktop, state, picture, budget):
     return None
 
 
+def picture_cache(profile):
+    """The folder where this node keeps QQ pictures it downloaded, by MD5."""
+    folder = "{}.{}.pictures".format(STATE_BASE, profile)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    return folder
+
+
+def kept_picture(state, md5):
+    path = os.path.join(picture_cache(state["profile"]), md5)
+    return path if os.path.isfile(path) else None
+
+
+def keep_picture(state, md5, data):
+    folder = picture_cache(state["profile"])
+    descriptor, partial = tempfile.mkstemp(dir=folder, suffix=".part")
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+    os.replace(partial, os.path.join(folder, md5))
+
+
+def prune_pictures(profile):
+    """Removes the oldest kept pictures once the folder holds more than PICTURE_CACHE_BYTES."""
+    entries = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(picture_cache(profile)) if e.is_file()]
+    total = sum(size for _, size, _ in entries)
+    for _, size, path in sorted(entries):
+        if total <= PICTURE_CACHE_BYTES * 0.9:
+            break
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        total -= size
+
+
+def prefetch_pictures(desktop, state, items, now, started):
+    """Downloads the pictures of recent feed messages to this node, newest first and for a few seconds per scan, so a
+    later fetch reads them here; backlog pictures are left to the fetch itself."""
+    fetched = 0
+    for item in sorted(items, key=lambda entry: -entry["time"]):
+        if time.monotonic() - started > PREFETCH_WINDOW_S or now - item["time"] * 1000 > PREFETCH_RECENT_MS:
+            break
+        picture = item["pictures"][-1] if item["pictures"] and not item["notice"] else {}
+        md5 = picture.get("md5") or ""
+        if not re.match(r"^[0-9a-f]{32}$", md5) or kept_picture(state, md5):
+            continue
+        data = qq_download(desktop, state, picture, MAX_PREFETCH_BYTES)
+        if data:
+            keep_picture(state, md5, data)
+            fetched += 1
+    if fetched:
+        prune_pictures(state["profile"])
+
+
 def stage_qq_bytes(request, data, md5):
     for magic, mime_type, extension in PICTURE_TYPES:
         if data.startswith(magic):
@@ -2226,6 +2260,12 @@ def qq_picture_without_opening(desktop, state, request, picture):
     md5 = picture.get("md5") or ""
     if not re.match(r"^[0-9a-f]{32}$", md5):
         return None
+    kept = kept_picture(state, md5)
+    if kept:
+        if os.path.getsize(kept) > int(request.get("maxMediaBytes") or 0):
+            raise AdapterError("media_too_large")
+        with open(kept, "rb") as handle:
+            return stage_qq_bytes(request, handle.read(), md5)
     try:
         cached = desktop.store({"op": "locate", "md5": md5})
     except AdapterError:
@@ -2233,7 +2273,10 @@ def qq_picture_without_opening(desktop, state, request, picture):
     if cached.get("path"):
         return stage_cached_picture(desktop, request, dict(cached, md5=md5))
     data = qq_download(desktop, state, picture, int(request.get("maxMediaBytes") or 0))
-    return stage_qq_bytes(request, data, md5) if data else None
+    if not data:
+        return None
+    keep_picture(state, md5, data)
+    return stage_qq_bytes(request, data, md5)
 
 
 def capture_picture(desktop, driver, window_id, tree, target, request, md5=None):
@@ -2338,6 +2381,8 @@ def fetch(request, config):
                 save_state(state)
                 if staged:
                     return {"ok": True, "attachment": staged}
+                if request.get("open") is False:
+                    return {"ok": False, "error": "media_not_on_node"}
                 picture = {"md5": found.get("md5")} if found.get("md5") else {}
             elif driver == "qq":
                 picture = qq_store_pictures(desktop, state, [target["name"]]).get(target["name"]) or {}

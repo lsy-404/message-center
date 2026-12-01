@@ -1540,7 +1540,7 @@ function canFetchMedia(message: Message, kind: string) {
 async function fetchMedia(message: Message, quiet = false) {
   fetchingMessageIds.value = new Set([...fetchingMessageIds.value, message.id])
   try {
-    await api(`/api/messages/${encodeURIComponent(message.id)}/fetch-media`, { method: 'POST' })
+    await api(`/api/messages/${encodeURIComponent(message.id)}/fetch-media${quiet ? '?open=0' : ''}`, { method: 'POST' })
     if (!quiet) notify('已请求取回，完成后会出现在这条消息下')
     // A failed fetch leaves no trace in the thread, so the button comes back after the adapter's time limit.
     window.setTimeout(() => {
