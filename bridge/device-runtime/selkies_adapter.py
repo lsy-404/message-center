@@ -129,10 +129,12 @@ QQ_MUTED = "免打扰"
 QQ_MEMBER_COUNT = re.compile(r"\s*\(\d+人\)$")
 TIME_LABEL = re.compile(r"^(\d{1,4}[:/]\d{1,2}(/\d{1,2})?|昨天|前天|星期.)")
 # Row-level markers the client prints in front of a preview; they describe the row, not the message.
-ROW_MARKERS = re.compile(r"^(\[(有人@我|有新文件|有人@你|草稿)\])+")
+# A muted chat's row counts what it has not shown: [4条] name: text.
+ROW_MARKERS = re.compile(r"^(\[(有人@我|有新文件|有人@你|草稿|\d+条)\]\s*)+")
 SENDER = re.compile(r"^([^:：\[\]\n]{1,64})(?:: |：)(.*)$", re.S)
 # WeChat's grey notices as its chat list previews them, with no sender (a pat reads 我拍了拍 "name" 说).
-WECHAT_NOTICE_PREVIEW = re.compile(r"拍了拍|撤回了一条消息|加入了群聊|移出了?群聊|修改群名为|成为新群主|领取了.{0,30}红包")
+WECHAT_NOTICE_PREVIEW = re.compile(r"拍了拍|撤回了一条消息|加入了群聊|移出了?群聊|修改群名为|成为新群主|领取了.{0,30}红包|"
+                                   r"不是朋友关系|邀请你加入|群公告")
 # QQ's grey group notices; the chat list shows them as the last message with no sender.
 QQ_NOTICE = re.compile(r"(加入了?群聊|加入了本群|退出了群聊|移出了?群聊|被移出|撤回了一条(成员)?消息|拍了拍|修改了?群名称?|"
                        r"成为了?(新的)?管理员|取消了.{0,20}管理员|全员禁言|被禁言|解除了.{0,20}禁言|转让给|设为群主|"
@@ -981,7 +983,8 @@ def split_preview(preview):
     marker_text = markers.group(0) if markers else ""
     rest = preview[len(marker_text):]
     sender = SENDER.match(rest)
-    if sender:
+    # A pat with a suffix reads 我拍了拍 "name" 说：text, which is a notice rather than a sender.
+    if sender and "拍了拍" not in sender.group(1):
         return marker_text, sender.group(1).strip(), sender.group(2).strip()
     return marker_text, None, rest.strip()
 
@@ -1199,7 +1202,8 @@ def scan(request, config):
         if (changed and feed is None and len(messages) >= limit) or len(profiles) >= MAX_PROFILES:
             more = True
             continue
-        if changed and feed is None and not own_echo(state, conversation, [row["preview"], body], now):
+        # A draft row previews unsent text in the input box.
+        if changed and feed is None and "草稿" not in markers and not own_echo(state, conversation, [row["preview"], body], now):
             message = {
                 "externalId": "{}:{}:{}".format(conversation, fingerprint, now),
                 "conversationExternalId": conversation,
@@ -1212,10 +1216,14 @@ def scan(request, config):
                 "trigger": ("mention" if "@" in markers else "background") if group else "direct",
                 "placement": row["placement"],
             }
+            notice = not sender and (QQ_NOTICE if driver == "qq" else WECHAT_NOTICE_PREVIEW).search(body or "")
             if group and owner and sender == owner:
                 message["isSelf"] = True
-            elif not sender and (QQ_NOTICE if driver == "qq" else WECHAT_NOTICE_PREVIEW).search(body or ""):
+            elif notice:
                 message.update({"presentation": "system", "isSelf": False, "senderName": row["name"][:200]})
+            elif driver == "wechat" and group and not sender:
+                # WeChat names the sender of every group preview except the account's own messages.
+                message.update({"isSelf": True, "senderName": "我"})
             messages.append(message)
         quiet = ((feed or {}).get("muted") or {}).get(row["name"])
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
