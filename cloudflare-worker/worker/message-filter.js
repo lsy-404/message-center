@@ -21,7 +21,7 @@ const MAX_EVALUATED_BODY = 4000;
 const CUSTOM_RULE_TYPES = new Set(["sender", "body", "regex"]);
 
 export const DEFAULT_FILTER_SETTINGS = {
-  enabled: false, linkDrop: false, spamKeywords: false, customRules: [], allowlist: [],
+  enabled: false, linkDrop: false, spamKeywords: false, alwaysQuiet: false, customRules: [], allowlist: [],
 };
 
 // Rejects the common catastrophic-backtracking shape: a quantified group that itself contains a quantifier.
@@ -58,6 +58,7 @@ export function normalizeFilterSettings(value) {
     enabled: input.enabled === true,
     linkDrop: input.linkDrop === true,
     spamKeywords: input.spamKeywords === true,
+    alwaysQuiet: input.alwaysQuiet === true,
     customRules,
     allowlist,
   };

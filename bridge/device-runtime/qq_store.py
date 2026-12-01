@@ -5,15 +5,14 @@ reads one JSON object from stdout. It needs only the standard library and the im
 
 - ``{"op": "key"}`` finds the database passphrase in the running client's memory (the container needs SYS_PTRACE)
   and returns ``{"key": ...}``;
-- ``{"op": "pictures", "key": ..., "names": [...]}`` returns, per chat name, the MD5 and cache file of the picture or
-  sticker in that chat's latest message that has one: ``{"pictures": {name: {"md5", "path", "size"}}}``;
 - ``{"op": "locate", "md5": ...}`` returns ``{"path", "size"}`` once the client has the picture in its cache;
 - ``{"op": "recent", "key": ..., "self": <own QQ number>, "after": [time, [ids]] | null, "limit": n, "names": [...]}``
   returns the messages of every chat after the cursor, oldest first, each as shown in the client and with its chat
   (``name``, ``kind``, ``peer``, ``uin``), whether more follow, and the chat for each of ``names``:
   ``{"messages": [...], "more", "chats": {name: {...}}}``. Without a cursor it returns ``"start"``, a cursor at the
   newest message, and no messages. Each picture is ``{"md5", "url"}``; ``"unread"`` is every chat's unread count;
-  with ``"masks": true``, ``"muted"`` is whether each group chat is kept quiet (otherwise null);
+  with ``"masks": true``, ``"muted"`` is whether each group chat is kept quiet and ``"folded"`` whether it sits in
+  群助手 (otherwise null); ``"everyone"`` is every recent chat by name;
 - ``{"op": "rkeys"}`` returns the picture download keys the client holds (``{"rkeys": [...]}``);
 - ``{"op": "message_picture", "key": ..., "id": <message id>}`` returns that message's last picture.
 """
@@ -311,17 +310,18 @@ def decode_message(body, own_uin):
     return out
 
 
-def group_muted(folder, key, contacts):
-    """Per group chat name, whether QQ keeps it quiet: the group's message setting (group_list column 60252) is 2 收进群助手,
-    3 屏蔽 or 4 接收不提醒 rather than 1 接收并提醒."""
+def group_settings(folder, key, contacts):
+    """Per group chat name, whether QQ keeps it quiet and whether it sits in 群助手: the group's message setting
+    (group_list column 60252) is 1 接收并提醒, 2 收进群助手, 3 屏蔽 or 4 接收不提醒."""
     masks = {str(row["code"]): row["mask"] for row in query(
         folder, key, 'SELECT "60001" AS code, "60252" AS mask FROM group_list;', "group_info.db")}
-    muted = {}
+    muted, folded = {}, {}
     for contact in contacts:
         mask = masks.get(str(contact.get("peer"))) or masks.get(str(contact.get("uin")))
         if contact["kind"] == GROUP and contact.get("name") and isinstance(mask, int) and mask:
             muted[clean_name(contact["name"])] = mask != 1
-    return muted
+            folded[clean_name(contact["name"])] = mask == 2
+    return muted, folded
 
 
 def recent(key, own_uin, after, names, limit, masks=False):
@@ -345,7 +345,7 @@ def recent(key, own_uin, after, names, limit, masks=False):
         upto = read_upto.get("{}_{}".format(contact["kind"], contact.get("peer")))
         if upto is not None and contact.get("name") and isinstance(contact.get("seq"), int):
             unread[clean_name(contact["name"])] = max(0, contact["seq"] - upto)
-    muted = group_muted(folder, key, contacts) if masks else None
+    muted, folded = group_settings(folder, key, contacts) if masks else (None, None)
     by_name = {}
     for contact in contacts:
         by_name.setdefault(squeeze(contact.get("name")), []).append(contact)
@@ -354,6 +354,7 @@ def recent(key, own_uin, after, names, limit, masks=False):
         return {"name": clean_name(contact.get("name")), "kind": "group" if contact["kind"] == GROUP else "direct",
                 "peer": contact["peer"], "uin": str(contact.get("uin") or "")}
     named = {}
+    everyone = {clean_name(c["name"]): chat(c) for c in contacts if c.get("name") and isinstance(c.get("peer"), str)}
     for name in names:
         matches = by_name.get(squeeze(name)) or []
         if len(matches) == 1 and isinstance(matches[0].get("peer"), str):
@@ -363,7 +364,7 @@ def recent(key, own_uin, after, names, limit, masks=False):
         newest = max((int(row.get("t") or 0) for _, table in tables
                       for row in query(folder, key, 'SELECT max("40050") AS t FROM {};'.format(table))), default=0)
         return {"messages": [], "more": False, "start": [newest, []], "chats": named, "unread": unread,
-                "muted": muted}
+                "muted": muted, "folded": folded, "everyone": everyone}
     seen = {str(i) for i in after[1]}
     columns = ('"40001" AS id, "40050" AS t, "40003" AS seq, "40011" AS mt, "40021" AS peer, "40033" AS uin, '
                '"40090" AS card, "40093" AS nick, hex("40800") AS body')
@@ -384,7 +385,8 @@ def recent(key, own_uin, after, names, limit, masks=False):
                        "text": decoded["text"] if decoded else "", "pictures": decoded["pictures"] if decoded else [],
                        "reply": decoded["reply"] if decoded else None,
                        "mentioned": bool(decoded and decoded["mentioned"])})
-    return {"messages": listed, "more": len(rows) > limit, "chats": named, "unread": unread, "muted": muted}
+    return {"messages": listed, "more": len(rows) > limit, "chats": named, "unread": unread, "muted": muted,
+            "folded": folded, "everyone": everyone}
 
 
 RKEY = re.compile(rb"rkey=([A-Za-z0-9_\-]{20,400})")
@@ -422,8 +424,6 @@ def main(request):
     try:
         if request.get("op") == "key":
             result = find_key()
-        elif request.get("op") == "pictures":
-            result = pictures(request["key"], request.get("names") or [])
         elif request.get("op") == "recent":
             result = recent(request["key"], request.get("self") or "", request.get("after"), request.get("names") or [],
                             max(1, min(int(request.get("limit") or 20), 100)), bool(request.get("masks")))

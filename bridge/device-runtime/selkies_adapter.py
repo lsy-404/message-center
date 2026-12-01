@@ -31,6 +31,7 @@ import urllib.request
 import zlib
 
 import network
+from qq_store import clean_name
 
 REQUEST_TIMEOUT = 15
 MAX_REMEMBERED = 300
@@ -38,10 +39,10 @@ AVATAR_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 MAX_PROFILES = 20
 # A picture missing from the client's cache costs opening its chat, so a scan opens a few and leaves the rest to the
 # next one or to 取回.
-MAX_SCAN_PICTURES = 3
+QQ_AVATARS_PER_SCAN = 8
+QQ_AVATAR_WINDOW_S = 20
 QQ_LOAD_WAIT_S = 6
 # Pictures start only this many seconds into a scan, inside the runtime's 60-second scan limit.
-SCAN_PICTURE_WINDOW_S = 20
 PICTURE_CACHE_BYTES = 2 * 1024 ** 3
 PREFETCH_WINDOW_S = 12
 PREFETCH_RECENT_MS = 10 * 60 * 1000
@@ -146,7 +147,6 @@ ACCOUNT_MARKERS = {
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 SAFE_FILE_NAME = re.compile(r"^[^/\\\x00-\x1f]{1,200}$")
 # QQ's small [表情] faces are under media_nodes' size floor, so only these previews are fetched on their own.
-PICTURE_PREVIEW = re.compile(r"\[(图片|动画表情)\]")
 # A picture still loading is a flat placeholder, which compresses to almost nothing.
 BLANK_PICTURE_BYTES = 1024
 
@@ -199,7 +199,6 @@ def load_state(profile):
     state.setdefault("conversations", {})
     state.setdefault("recent", {})
     state.setdefault("avatars", {})
-    state.setdefault("carry", {})
     state["profile"] = profile
     return state
 
@@ -214,7 +213,7 @@ def save_state(state):
                        for key, entries in state["recent"].items()}
     state["recent"] = {key: entries for key, entries in state["recent"].items() if entries}
     state["avatars"] = {key: at for key, at in state.get("avatars", {}).items() if key in state["conversations"]}
-    state["carry"] = {key: n for key, n in state.get("carry", {}).items() if key in state["conversations"]}
+    state.pop("carry", None)
     state["unread"] = {key: n for key, n in state.get("unread", {}).items() if key in state["conversations"]}
     state["senders"] = dict(sorted(state.get("senders", {}).items(), key=lambda item: -item[1])[:3000])
     path = state_path(state["profile"])
@@ -558,7 +557,8 @@ def qq_list_rows(chats, placement):
         content = find(panel, lambda n: any(c.get("role") == "static" and text_of(c) for c in n.get("children") or []))
         if content is None:
             continue
-        name = "".join(text_of(c) for c in content.get("children") or [] if c.get("role") == "static" and text_of(c))
+        name = clean_name("".join(text_of(c) for c in content.get("children") or []
+                                  if c.get("role") == "static" and text_of(c)))
         label, preview, unread, muted = "", [], 0, False
         for child in content.get("children") or []:
             if child.get("role") == "static":
@@ -860,24 +860,73 @@ def row_locator(driver, list_name, name, placement="normal"):
     return locate
 
 
-def muted_profiles(state, prefix, muted, profiles):
-    """Profiles for chats whose mute state differs from the one last reported, within the per-scan profile limit; a
-    chat `profiles` already covers gets the state on that profile instead, so busy chats are not starved."""
-    reported = state.setdefault("muted", {})
+def remember_settings(state, feed):
+    """Keeps the latest full picture of QQ's per-group settings in the state until every change has gone out."""
+    if isinstance((feed or {}).get("muted"), dict):
+        state["quiet"] = feed["muted"]
+    if isinstance((feed or {}).get("folded"), dict):
+        state["folders"] = feed["folded"]
+
+
+def placement_of(state, row):
+    folded = (state.get("folders") or {}).get(row["name"])
+    if folded is None or row["placement"] == "message_box":
+        return row["placement"]
+    return "folded" if folded else "normal"
+
+
+def settings_profiles(state, prefix, profiles):
+    """Profiles for chats whose mute state or 群助手 placement differs from the one last reported, within the per-scan
+    profile limit; a chat `profiles` already covers gets them on that profile instead, so busy chats are not starved."""
+    muted, folders = state.get("quiet") or {}, state.get("folders") or {}
+    reported, placed = state.setdefault("muted", {}), state.setdefault("placed", {})
     covered = {profile["conversationExternalId"]: profile for profile in profiles}
     changed = []
-    for name, value in muted.items():
+    for name in sorted(set(muted) | set(folders)):
         conversation = "{}-{}".format(prefix, digest(name))
-        if reported.get(conversation) == value:
+        update = {}
+        if name in muted and reported.get(conversation) != muted[name]:
+            update["muted"] = muted[name]
+        placement = None if name not in folders else "folded" if folders[name] else "normal"
+        if placement and placed.get(conversation) != placement:
+            update["placement"] = placement
+        if not update:
             continue
         if conversation in covered:
-            covered[conversation]["muted"] = value
+            covered[conversation].update(update)
         elif len(profiles) + len(changed) < MAX_PROFILES:
-            changed.append({"conversationExternalId": conversation, "displayName": name[:200], "muted": value})
+            changed.append(dict(update, conversationExternalId=conversation, displayName=name[:200]))
         else:
             continue
-        reported[conversation] = value
+        if "muted" in update:
+            reported[conversation] = update["muted"]
+        if placement:
+            placed[conversation] = placement
     return changed
+
+
+def qq_missing_avatars(state, feed, profiles, now, started):
+    """Avatar profiles for known QQ chats off the visible list whose picture is missing or stale, a few per scan."""
+    everyone = (feed or {}).get("everyone") or {}
+    covered = {p["conversationExternalId"] for p in profiles if p.get("avatarBase64")}
+    budget = 120_000 - sum(len(p.get("avatarBase64", "")) for p in profiles)
+    out = []
+    for conversation, known in sorted(state["conversations"].items(), key=lambda item: -item[1].get("at", 0)):
+        if len(out) >= QQ_AVATARS_PER_SCAN or len(profiles) + len(out) >= MAX_PROFILES or budget <= 0 \
+                or time.monotonic() - started > QQ_AVATAR_WINDOW_S:
+            break
+        chat = everyone.get(clean_name(known.get("name")))
+        if not chat or conversation in covered or now - state["avatars"].get(conversation, 0) <= AVATAR_REFRESH_MS:
+            continue
+        state["avatars"][conversation] = now
+        picture = qq_avatar(chat["kind"], chat["peer"] if chat["kind"] == "group" else chat["uin"])
+        if picture is None:
+            continue
+        encoded = base64.b64encode(picture).decode("ascii")
+        budget -= len(encoded)
+        out.append({"conversationExternalId": conversation, "displayName": chat["name"][:200],
+                    "conversationType": chat["kind"], "avatarBase64": encoded})
+    return out
 
 
 def wechat_scroll_top(desktop, window_id):
@@ -1069,7 +1118,7 @@ def scan(request, config):
                        now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0)
                        > AVATAR_REFRESH_MS for r in rows)
     unread_moved = any(
-        state.get("unread", {}).get(key, count) != count + state["carry"].get(key, 0)
+        state.get("unread", {}).get(key, count) != count
         for key, count in (("{}-{}".format(APPS[driver]["prefix"], digest(name)), n)
                            for name, n in ((feed or {}).get("unread") or {}).items()) if key in state["conversations"])
     if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, cursor.get("a")) \
@@ -1081,9 +1130,9 @@ def scan(request, config):
             qq_cursor = feed_cursor(qq_cursor, feed["messages"])
             prefetch_pictures(desktop, state, feed["messages"], now, started)
         sender_avatars = qq_sender_avatars(state, messages, now, started) if messages else []
-        if isinstance((feed or {}).get("muted"), dict):
-            state["quiet"] = feed["muted"]
-        quiet = muted_profiles(state, APPS[driver]["prefix"], state.get("quiet") or {}, [])
+        remember_settings(state, feed)
+        quiet = settings_profiles(state, APPS[driver]["prefix"], [])
+        quiet += qq_missing_avatars(state, feed, quiet, now, started)
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": dict(cursor, qq=qq_cursor),
                 "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "active": True,
@@ -1116,7 +1165,6 @@ def scan(request, config):
 
     prefix = APPS[driver]["prefix"]
     messages, profiles, more = [], [], False
-    pictures_wanted = []
     latest_at, avatar_fetches = {}, 0
     if feed:
         for message in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
@@ -1137,12 +1185,6 @@ def scan(request, config):
         group = contact["kind"] == "group" if contact else bool(sender) or bool(previous and previous.get("g"))
         fingerprint = digest(row["preview"])
         unread = row["unread"] if isinstance(row["unread"], int) else 0
-        # Opening a chat to fetch its picture zeroes the client's count; the count it had is carried until a new
-        # message arrives already read (read on another device).
-        carry = state["carry"].get(conversation, 0)
-        if carry and previous and previous.get("p") != fingerprint and unread == 0:
-            carry = 0
-            state["carry"].pop(conversation, None)
         state["conversations"][conversation] = {"name": row["name"], "folder": row["placement"] == "folded", "at": now}
         if row["pinned"] is None:
             row["pinned"] = bool(previous and len(previous.get("s") or "") > 1 and previous["s"][1] == "1")
@@ -1175,19 +1217,18 @@ def scan(request, config):
             elif not sender and (QQ_NOTICE if driver == "qq" else WECHAT_NOTICE_PREVIEW).search(body or ""):
                 message.update({"presentation": "system", "isSelf": False, "senderName": row["name"][:200]})
             messages.append(message)
-            # WeChat pictures need the chat opened, which scrolls the list and marks it read, so they wait for 取回.
-            if driver == "qq" and PICTURE_PREVIEW.search(message["body"]):
-                pictures_wanted.append((message, row))
         quiet = ((feed or {}).get("muted") or {}).get(row["name"])
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
-                   "conversationType": "group" if group else "direct", "placement": row["placement"],
+                   "conversationType": "group" if group else "direct", "placement": placement_of(state, row),
                    "pinned": bool(row["pinned"]), "muted": bool(row["muted"]) if quiet is None else quiet}
         state.setdefault("muted", {})[conversation] = profile["muted"]
         if changed:
             profile["lastMessagePreview"] = row["preview"][:500]
             profile["lastMessageAt"] = iso(latest_at.get(conversation, now))
-        if isinstance(row["unread"], int):
-            profile["unreadCount"] = row["unread"] + carry
+        # QQ's database counts what was read on any device; the list badge stops at 99+.
+        count = ((feed or {}).get("unread") or {}).get(row["name"], row["unread"])
+        if isinstance(count, int):
+            profile["unreadCount"] = count
             profile["unreadObservedAt"] = iso(now)
         if picture is not None and sum(len(p.get("avatarBase64", "")) for p in profiles) < 120_000:
             profile["avatarBase64"] = base64.b64encode(picture).decode("ascii")
@@ -1204,22 +1245,20 @@ def scan(request, config):
         conversation = "{}-{}".format(prefix, digest(name))
         if conversation not in state["conversations"] or len(profiles) >= MAX_PROFILES:
             continue
-        count += state["carry"].get(conversation, 0)
         if reported.get(conversation) == count:
             continue
         profiles.append({"conversationExternalId": conversation, "displayName": name[:200], "unreadCount": count,
                          "unreadObservedAt": iso(now)})
         reported[conversation] = count
-    if pictures_wanted:
-        attach_pictures(desktop, driver, window_id, request, state, pictures_wanted, started)
     # The latest full picture of which chats are muted stays in the state until every change has gone out.
-    if isinstance((feed or {}).get("muted"), dict):
-        state["quiet"] = feed["muted"]
+    remember_settings(state, feed)
     if driver == "wechat":
         # WeChat's mute state is read from each row as it shows; a chat with new messages comes to the top.
         state.pop("quiet", None)
         state.pop("sweptAt", None)
-    profiles += muted_profiles(state, prefix, state.get("quiet") or {}, profiles)
+    profiles += settings_profiles(state, prefix, profiles)
+    if driver == "qq":
+        profiles += qq_missing_avatars(state, feed, profiles, now, started)
     sender_avatars = qq_sender_avatars(state, messages, now, started) if driver == "qq" else []
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
@@ -1984,28 +2023,6 @@ def save_file_as(desktop, driver, window_id, node, entry, file_name):
 PICTURE_TYPES = ((b"\xff\xd8\xff", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
 
 
-def qq_store_pictures(desktop, state, names):
-    """Per chat name, the MD5 and cache file of the picture in that chat's latest message with one, read from the
-    client's own database. The database key, found once in the client's memory, is kept in the state."""
-    try:
-        for _ in range(2):
-            if not state.get("qqKey"):
-                found = desktop.store({"op": "key"})
-                if not found.get("key"):
-                    raise AdapterError(found.get("error") or "key_not_found")
-                state["qqKey"] = found["key"]
-            result = desktop.store({"op": "pictures", "key": state["qqKey"], "names": names})
-            if result.get("error") != "key_rejected":
-                if result.get("error"):
-                    raise AdapterError(result["error"])
-                return result.get("pictures") or {}
-            state.pop("qqKey", None)
-        raise AdapterError("key_rejected")
-    except AdapterError as error:
-        print("qq_store_failed {}".format(error), file=sys.stderr)
-        return {}
-
-
 _connections = {}
 
 
@@ -2093,7 +2110,9 @@ def qq_feed_events(feed, account, owner, state, rows_by_name, now):
             continue
         row = rows_by_name.get(chat["name"])
         known = state["conversations"].get(conversation) or {}
-        folded = row["placement"] == "folded" if row else bool(known.get("folder"))
+        folded = (state.get("folders") or {}).get(chat["name"])
+        if folded is None:
+            folded = row["placement"] == "folded" if row else bool(known.get("folder"))
         state["conversations"][conversation] = {"name": chat["name"], "folder": folded, "at": now}
         group = chat["kind"] == "group"
         message = {
@@ -2106,7 +2125,7 @@ def qq_feed_events(feed, account, owner, state, rows_by_name, now):
             "body": (item["text"] or "[图片]")[:MAX_BODY],
             "conversationType": "group" if group else "direct",
             "trigger": ("mention" if item["mentioned"] and not own else "background") if group else "direct",
-            "placement": row["placement"] if row else ("folded" if folded else "unknown"),
+            "placement": "folded" if folded else (row["placement"] if row else "unknown"),
         }
         if item["uin"] and item["uin"] != "0":
             message["senderId"] = "qq-" + item["uin"]
@@ -2303,52 +2322,6 @@ def capture_picture(desktop, driver, window_id, tree, target, request, md5=None)
     raise AdapterError("media_not_visible" if not nodes else "media_not_loaded")
 
 
-def attach_pictures(desktop, driver, window_id, request, state, wanted, started):
-    """Attaches the picture of each scanned [图片] / [动画表情] message. On QQ a picture already in the client's cache is
-    taken from there without opening anything; a chat is opened only for a picture the client has not downloaded yet,
-    after which the adapter opens the account's own chat so no fetched chat stays open and reads its next messages."""
-    budget = int(request.get("maxMediaBytes") or 0)
-    names = sorted({state["conversations"][m["conversationExternalId"]]["name"] for m, _ in wanted})
-    known = qq_store_pictures(desktop, state, names) if driver == "qq" and names else {}
-    opened = 0
-    for message, row in wanted:
-        # Past this point the scan would run out of the runtime's time; the rest can be fetched on request.
-        if time.monotonic() - started > SCAN_PICTURE_WINDOW_S + 10:
-            break
-        conversation = message["conversationExternalId"]
-        target = state["conversations"].get(conversation)
-        picture = known.get(target["name"]) or {}
-        try:
-            attachment = None
-            if picture.get("path"):
-                attachment = stage_cached_picture(desktop, dict(request, maxMediaBytes=budget), picture)
-            if attachment is None:
-                if opened >= MAX_SCAN_PICTURES or time.monotonic() - started > SCAN_PICTURE_WINDOW_S:
-                    continue
-                if not opened:
-                    desktop.activate(window_id)
-                opened += 1
-                if row and isinstance(row["unread"], int):
-                    state["carry"][conversation] = row["unread"] + state["carry"].get(conversation, 0)
-                attachment = capture_picture(desktop, driver, window_id, desktop.tree(window_id), target,
-                                             dict(request, maxMediaBytes=budget), picture.get("md5"))
-        except (AdapterError, OSError) as error:
-            print("picture_failed {}".format(error), file=sys.stderr)
-            continue
-        budget -= attachment["sizeBytes"]
-        message["attachments"] = [attachment]
-    if not opened:
-        return
-    try:
-        tree = desktop.tree(window_id)
-        if driver == "wechat" and in_folder(driver, tree):
-            leave_folder(desktop, driver, window_id, tree)
-            tree = desktop.tree(window_id)
-        open_conversation(desktop, driver, window_id, tree, APPS[driver]["park"], False)
-    except AdapterError as error:
-        print("park_failed {}".format(error), file=sys.stderr)
-
-
 def fetch(request, config):
     """Fetches the last image, sticker or named file of a chat and stages it for upload. A QQ picture already in the
     client's cache, and a file WeChat already downloaded, are taken from there; otherwise the chat is opened (which
@@ -2384,17 +2357,18 @@ def fetch(request, config):
                 if request.get("open") is False:
                     return {"ok": False, "error": "media_not_on_node"}
                 picture = {"md5": found.get("md5")} if found.get("md5") else {}
-            elif driver == "qq":
-                picture = qq_store_pictures(desktop, state, [target["name"]]).get(target["name"]) or {}
-                save_state(state)
             if picture.get("path"):
                 return {"ok": True, "attachment": stage_cached_picture(desktop, request, picture)}
+            if request.get("open") is False:
+                return {"ok": False, "error": "media_not_on_node"}
             return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request,
                                                               picture.get("md5"))}
         downloaded = wechat_received_file(desktop, file_name) if driver == "wechat" else None
         if downloaded:
             return {"ok": True, "attachment": stage_media(request, desktop.read_file(downloaded), file_name,
                                                           "application/octet-stream")}
+        if request.get("open") is False:
+            return {"ok": False, "error": "media_not_on_node"}
         tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
         desktop.park_pointer(window_id)
         time.sleep(0.5)

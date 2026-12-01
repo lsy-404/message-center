@@ -1955,6 +1955,31 @@ async function markConversationRead(env, conversationId) {
   return json({ ok: true });
 }
 
+async function markAllRead(request, env) {
+  const body = await readJson(request, 64 * 1024);
+  const clauses = [];
+  const values = [];
+  if (body.connectorId !== undefined) {
+    if (!validId(body.connectorId)) throw new Error("invalid_connector_id");
+    clauses.push("connector_id = ?");
+    values.push(body.connectorId);
+  }
+  if (body.conversationIds !== undefined) {
+    const ids = body.conversationIds;
+    if (!Array.isArray(ids) || ids.length > 512 || !ids.every(validId)) throw new Error("invalid_conversation_id");
+    for (let index = 0; index < ids.length; index += 50) {
+      const chunk = ids.slice(index, index + 50);
+      const marks = chunk.map(() => "?").join(",");
+      await env.DB.prepare(`UPDATE conversations SET read_baseline = unread_count
+        WHERE id IN (${marks})${clauses.length ? ` AND ${clauses.join(" AND ")}` : ""}`).bind(...chunk, ...values).run();
+    }
+    return json({ ok: true });
+  }
+  await env.DB.prepare(`UPDATE conversations SET read_baseline = unread_count${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`)
+    .bind(...values).run();
+  return json({ ok: true });
+}
+
 async function readInbox(env, selectedConversationId, selectedContactId) {
   const connectorsResult = await env.DB.prepare(`
     SELECT * FROM connector_instances ORDER BY kind, display_name
@@ -1969,7 +1994,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
       p.avatar_object_key, p.avatar_sha256,
       k.kind AS connector_kind, k.channel_label AS connector_channel_label,
       k.account_label, k.display_name AS connector_name,
-      k.state AS connector_state, k.last_seen_at AS connector_last_seen, k.capabilities_json
+      k.state AS connector_state, k.last_seen_at AS connector_last_seen, k.capabilities_json, k.filter_settings_json
     FROM conversations c JOIN connector_instances k ON k.id = c.connector_id
     LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id
       AND p.conversation_external_id = c.external_id
@@ -1994,7 +2019,8 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     connectorAccount: row.account_label, connectorName: row.connector_name,
     connectorChannelLabel: row.conversation_channel_label || row.connector_channel_label || row.connector_kind,
     conversationType: row.conversation_type, placement: row.placement,
-    pinned: Boolean(row.is_pinned), muted: Boolean(row.is_muted), title: row.profile_title,
+    pinned: Boolean(row.is_pinned),
+    muted: Boolean(row.is_muted) || parseFilterSettings(row.filter_settings_json).alwaysQuiet, title: row.profile_title,
     avatarLabel: row.avatar_label, trustTier: row.trust_tier, unreadCount: visibleUnread(row.unread_count, row.read_baseline),
     avatarPath: row.avatar_object_key
       ? `/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
@@ -2069,8 +2095,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
           : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
         agentRead: row.agent_state ? row.agent_state !== "pending" : null,
         attachments: displayedAttachments,
-        ...(row.connector_kind === "qq" && row.direction === "inbound" && !attachments.length &&
-          exactMessageId(row.external_id) && LOCAL_PICTURE.test(String(row.body || "")) ? { localMedia: true } : {}),
+        ...(row.direction === "inbound" && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
         ...(reply ? { reply } : {}),
         ...(row.connector_kind === "email" && row.direction === "inbound" && metadata.email ? { email: {
           subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
@@ -2988,6 +3013,13 @@ const LOCAL_PICTURE = /\[(图片|动画表情)\]/u;
 // and a picture anywhere in its text qualifies.
 function exactMessageId(externalId) {
   return /:m\d+$/.test(String(externalId || ""));
+}
+
+// QQ keeps pictures of messages read from its database, and WeChat downloads files below its size limit itself, so
+// these can be fetched from the node without opening the chat.
+function nodeLocalMedia(row) {
+  if (row.connector_kind === "qq") return exactMessageId(row.external_id) && LOCAL_PICTURE.test(String(row.body || ""));
+  return row.connector_kind === "wechat" && fetchableMedia(row.body)?.kind === "file";
 }
 
 function messageMedia(body, externalId) {
@@ -4099,6 +4131,7 @@ export default {
       if (mediaFetch && request.method === "POST") {
         return await requestMediaFetch(env, identity, mediaFetch[1], url.searchParams.get("open") !== "0");
       }
+      if (url.pathname === "/api/conversations/read-all" && request.method === "POST") return await markAllRead(request, env);
       const readMark = url.pathname.match(/^\/api\/conversations\/([a-zA-Z0-9._:-]+)\/read$/);
       if (readMark && request.method === "POST") return await markConversationRead(env, readMark[1]);
       const policy = url.pathname.match(/^\/api\/conversations\/([a-zA-Z0-9._:-]+)\/policy$/);

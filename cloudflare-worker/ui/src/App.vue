@@ -54,11 +54,12 @@ type FilterSettings = {
   enabled: boolean
   linkDrop: boolean
   spamKeywords: boolean
+  alwaysQuiet: boolean
   customRules: FilterRule[]
   allowlist: string[]
 }
 
-type FilterDraft = Omit<FilterSettings, 'allowlist'> & { allowlistText: string, dirty: boolean }
+type FilterDraft = Omit<FilterSettings, 'allowlist' | 'alwaysQuiet'> & { allowlistText: string, dirty: boolean }
 
 type FilteredMessage = {
   id: string
@@ -695,23 +696,23 @@ function isVideo(file: Attachment) {
 }
 
 function messageBody(message: Message) {
-  let loadedPhotoCount = message.attachments.filter((file) =>
-    isImage(file) && !isSticker(file) && loadedAttachmentImages.value.has(`${message.id}:${file.id}`),
-  ).length
-  let loadedStickerCount = message.attachments.filter((file) =>
-    isSticker(file) && loadedAttachmentImages.value.has(`${message.id}:${file.id}`),
-  ).length
-  if (!loadedPhotoCount && !loadedStickerCount) return message.body || ''
-  return (message.body || '').split(/\r?\n/).filter((line) => {
-    if (loadedPhotoCount > 0 && /^[ \t]*\[图片\][ \t]*$/.test(line)) {
-      loadedPhotoCount -= 1
-      return false
-    }
-    if (loadedStickerCount > 0 && /^[ \t]*\[表情\][ \t]*$/.test(line)) {
-      loadedStickerCount -= 1
-      return false
-    }
-    return true
+  const loaded = (file: Attachment) => loadedAttachmentImages.value.has(`${message.id}:${file.id}`)
+  const budget = {
+    photo: message.attachments.filter((file) => isImage(file) && !isSticker(file) && loaded(file)).length,
+    sticker: message.attachments.filter((file) => isSticker(file) && loaded(file)).length,
+    video: message.attachments.filter(isVideo).length,
+    file: message.attachments.filter((file) => file.downloadable && !isImage(file) && !isVideo(file)).length,
+  }
+  if (!budget.photo && !budget.sticker && !budget.video && !budget.file) return message.body || ''
+  const kinds: Record<string, keyof typeof budget> = { 图片: 'photo', 表情: 'sticker', 动画表情: 'sticker', 视频: 'video', 语音: 'file', 文件: 'file' }
+  return (message.body || '').split(/\r?\n/).flatMap((line) => {
+    const kept = line.replace(/\[(图片|动画表情|表情|视频|语音)\]|^[ \t]*\[文件\].*$/gu, (token, name) => {
+      const kind = kinds[name || '文件']
+      if (budget[kind] <= 0) return token
+      budget[kind] -= 1
+      return ''
+    })
+    return kept !== line && !kept.trim() ? [] : [kept]
   }).join('\n')
 }
 
@@ -1292,6 +1293,37 @@ async function setAgentAccess(connector: Connector, event: Event) {
   else (event.target as HTMLSelectElement).value = connector.agentAccess
 }
 
+async function setAlwaysQuiet(connector: Connector, event: Event) {
+  const input = event.target as HTMLInputElement
+  const filter = { ...connector.filter, alwaysQuiet: input.checked }
+  if (await saveConnectorSettings(connector, { filter })) await refreshNow()
+  else input.checked = connector.filter.alwaysQuiet
+}
+
+const markingAllRead = ref(false)
+
+async function markAllRead() {
+  if (markingAllRead.value) return
+  const ids = [...new Set(conversationListModel.value.scopeConversations.flatMap((item) =>
+    item.members ? item.members.map((member) => member.id) : [item.id]))]
+  if (!ids.length) return
+  markingAllRead.value = true
+  try {
+    for (let index = 0; index < ids.length; index += 50) {
+      await api('/api/conversations/read-all', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ conversationIds: ids.slice(index, index + 50) }),
+      })
+    }
+    await refreshNow()
+  } catch (error) {
+    notify(`操作失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    markingAllRead.value = false
+  }
+}
+
 function addFilterRule(draft: FilterDraft) {
   draft.customRules.push({ type: 'body', pattern: '' })
   draft.dirty = true
@@ -1309,6 +1341,7 @@ async function saveFilter(connector: Connector) {
     enabled: draft.enabled,
     linkDrop: draft.linkDrop,
     spamKeywords: draft.spamKeywords,
+    alwaysQuiet: connector.filter.alwaysQuiet,
     customRules: draft.customRules
       .map((rule) => ({ type: rule.type, pattern: rule.pattern.trim() }))
       .filter((rule) => rule.pattern),
@@ -1557,8 +1590,8 @@ async function fetchMedia(message: Message, quiet = false) {
   }
 }
 
-// Pictures of QQ messages stay on the node and are fetched by message id, without opening the chat, once the message
-// scrolls into view; each is tried once per page load, after which the 取回 button retries it.
+// Media already on the node (QQ pictures, files WeChat downloaded itself) is fetched without opening the chat once the
+// message scrolls into view; each is tried once per page load, after which the 取回 button retries it.
 const localMediaTried = new Set<string>()
 const localMediaMessages = new WeakMap<Element, Message>()
 const localMediaObserver = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
@@ -1566,7 +1599,8 @@ const localMediaObserver = typeof IntersectionObserver === 'undefined' ? null : 
     const message = item.isIntersecting ? localMediaMessages.get(item.target) : undefined
     if (!message) continue
     localMediaObserver?.unobserve(item.target)
-    if (!message.localMedia || localMediaTried.has(message.id) || !canFetchMedia(message, 'image')) continue
+    if (!message.localMedia || localMediaTried.has(message.id)) continue
+    if (!canFetchMedia(message, 'image') && !canFetchMedia(message, 'file')) continue
     localMediaTried.add(message.id)
     void fetchMedia(message, true)
   }
@@ -2522,6 +2556,14 @@ onUnmounted(() => {
           </p>
         </div>
         <FluentButton
+          v-if="displayedUnread"
+          class="quiet-button"
+          type="button"
+          :disabled="markingAllRead"
+          title="将当前列表中的会话全部标为已读"
+          @click="markAllRead"
+        >全部已读</FluentButton>
+        <FluentButton
           class="quiet-button refresh-button"
           :class="{ spinning: manualRefreshing }"
           type="button"
@@ -3277,6 +3319,10 @@ onUnmounted(() => {
                 <option value="read">只读</option>
                 <option value="send">可发送</option>
               </select>
+            </label>
+            <label class="setting-row">
+              <span>始终安静</span>
+              <input type="checkbox" :checked="connector.filter.alwaysQuiet" @change="setAlwaysQuiet(connector, $event)">
             </label>
             <details v-if="filterDrafts[connector.id]" class="filter-settings">
               <summary>消息过滤<span v-if="connector.filter.enabled" class="filter-on">已开启</span></summary>
