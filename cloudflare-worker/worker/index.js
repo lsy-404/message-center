@@ -2081,7 +2081,8 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
           ? { ...publicAttachment, presentation: "sticker" } : publicAttachment;
       });
       const reply = normalizedReplyPreview(metadata.reply);
-      const verifiedSystemPresentation = row.connector_kind === "qq" && row.direction === "inbound" &&
+      const verifiedSystemPresentation = (row.connector_kind === "qq" || row.connector_kind === "wechat") &&
+        row.direction === "inbound" &&
         metadata.presentation === "system" && row.content_type === "text" && String(row.body || "").trim().length > 0 &&
         attachments.length === 0;
       return {

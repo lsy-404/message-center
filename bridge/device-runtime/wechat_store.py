@@ -47,7 +47,7 @@ PLACEHOLDERS = {IMAGE: "[图片]", VOICE: "[语音]", CARD: "[名片]", VIDEO: "
                 LOCATION: "[位置]"}
 APP_LABELS = {5: "链接", 6: "文件", 19: "聊天记录", 24: "笔记", 33: "小程序", 36: "小程序", 3: "音乐", 4: "视频",
               51: "视频号", 2000: "转账", 2001: "微信红包"}
-APP_STICKER = 8
+APP_STICKER, APP_PAT = 8, 62
 USER_NAME = re.compile(r"^[A-Za-z0-9_@.\-]{3,64}$")
 MAX_AVATARS = 50
 GROUP_SENDER = re.compile(r"^([A-Za-z0-9_@.\-]{3,64}):\n", re.S)
@@ -274,6 +274,9 @@ def describe(kind, content, display):
         title = node_text(root, ".//appmsg/title") or node_text(root, ".//appmsg/des")
         if app_type == APP_STICKER:
             return PLACEHOLDERS[STICKER], None, False
+        if app_type == APP_PAT:
+            # The title is the pat as the client words it for this account (我拍了拍 "name" 肩上的…).
+            return node_text(root, ".//appmsg/title"), None, True
         if app_type == 57:
             refer = root.find(".//appmsg/refermsg")
             quoted = None

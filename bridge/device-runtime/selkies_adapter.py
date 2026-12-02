@@ -2110,11 +2110,12 @@ def feed_events(driver, feed, owner, state, rows_by_name, now):
         if item["reply"]:
             message["reply"] = {"sourceText": item["reply"][:4000], "sourceTextTruncated": len(item["reply"]) > 4000,
                                 "sourceExpired": False}
-        if own:
-            message["isSelf"] = True
-        elif item["notice"]:
+        # A notice is a grey line even when the account caused it (its own pat or recall).
+        if item["notice"]:
             message.update({"presentation": "system", "isSelf": False})
             message.pop("senderId", None)
+        elif own:
+            message["isSelf"] = True
         events.append(message)
     return events
 
