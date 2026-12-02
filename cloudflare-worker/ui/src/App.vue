@@ -169,6 +169,17 @@ type Message = {
   localMedia?: boolean
 }
 
+type MailProvider = 'gmail' | 'outlook'
+
+type MailAccount = {
+  id: string
+  provider: MailProvider
+  address: string
+  aliases: string[]
+  state: string
+  lastError?: string | null
+}
+
 type StatusInfo = { label: string, tone: 'muted' | 'success' | 'warning' | 'danger', icon: IconName }
 
 type Snapshot = {
@@ -222,6 +233,16 @@ const detailLoading = ref(false)
 const draft = ref('')
 const staged = ref<StagedAttachment[]>([])
 const toast = ref('')
+const mailProviders = ref<Record<MailProvider, boolean>>({ gmail: false, outlook: false })
+const mailAccounts = ref<MailAccount[]>([])
+const mailAccountsLoading = ref(false)
+const mailAccountSaving = ref(new Set<string>())
+const mailAliasDrafts = ref<Record<string, string>>({})
+const replyToMessage = ref<Message | null>(null)
+const replyFromAddress = ref('')
+const mailCompose = ref({ accountId: '', to: '', subject: '', body: '', fromAddress: '' })
+const mailComposeBusy = ref(false)
+const mailComposeIdempotencyKey = ref('')
 const inboxReads = createInboxReadGate()
 let inboxTimeout: number | undefined
 let refreshLoop: ReturnType<typeof createInboxRefreshLoop> | undefined
@@ -494,6 +515,7 @@ const fileAccept = computed(() => {
 const canSend = computed(() => {
   const hasText = Boolean(draft.value.trim())
   const hasFiles = staged.value.length > 0
+  const replying = replyToMessage.value?.conversationId === selectedId.value
   return Boolean(selectedConversation.value)
     && !sendingConversationIds.value.has(selectedId.value)
     && !uploadingConversationIds.value.has(selectedId.value)
@@ -501,6 +523,7 @@ const canSend = computed(() => {
     && (!deviceConversation.value || !(hasText && hasFiles))
     && (!deviceConversation.value || staged.value.length <= 1)
     && (!hasText || (canSendText.value && draft.value.length <= maxTextLength.value))
+    && (!replying || Boolean(replyFromAddress.value))
     && (!hasFiles || (canSendFiles.value
       && staged.value.every((file) => supportsAttachment(
         selectedConversation.value?.capabilities ?? [], file.mimeType, file.fileName,
@@ -593,6 +616,7 @@ function deliveryStateInfo(message: Message): StatusInfo | null {
   return ({
     queued: { label: '等待发送', tone: 'muted', icon: 'clock' },
     delivered: { label: '已发送', tone: 'success', icon: 'check' },
+    sent: { label: '已提交', tone: 'success', icon: 'check' },
     failed: { label: '发送失败', tone: 'danger', icon: 'error' },
     uncertain: { label: '待确认（不可自动重发）', tone: 'warning', icon: 'warning' },
   } as Record<string, StatusInfo>)[message.deliveryState || ''] || null
@@ -819,6 +843,7 @@ function storeComposer() {
 function restoreComposer(conversationId: string) {
   rememberedMentions.value = []
   mentionPicker.value = null
+  if (replyToMessage.value?.conversationId !== conversationId) cancelReply()
   draft.value = draftCache.get(conversationId) || ''
   staged.value = [...(stagedCache.get(conversationId) || [])]
 }
@@ -845,6 +870,173 @@ async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Pro
   }
   if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`)
   return body as T
+}
+
+function normalizeAddress(value: string) {
+  return value.trim().toLowerCase()
+}
+
+function accountAddresses(account: MailAccount) {
+  return [...new Set([account.address, ...account.aliases].map(normalizeAddress).filter(Boolean))]
+}
+
+function recipientAddresses(message: Message) {
+  return (message.email?.to || '')
+    .split(/[;,]/)
+    .map((value) => value.match(/<([^>]+)>/)?.[1] || value)
+    .map(normalizeAddress)
+    .filter(Boolean)
+}
+
+function preferredReplyFrom(message: Message) {
+  const recipients = new Set(recipientAddresses(message))
+  for (const account of mailAccounts.value) {
+    const matched = accountAddresses(account).find((address) => recipients.has(address))
+    if (matched) return matched
+  }
+  return mailAccounts.value.length === 1 ? normalizeAddress(mailAccounts.value[0].address) : ''
+}
+
+const replyFromOptions = computed(() => [...new Set(mailAccounts.value
+  .flatMap(accountAddresses))])
+
+const mailComposeAccount = computed(() => mailAccounts.value
+  .find((account) => account.id === mailCompose.value.accountId) ?? null)
+const mailComposeFromOptions = computed(() => mailComposeAccount.value ? accountAddresses(mailComposeAccount.value) : [])
+
+async function loadMailAccounts(quiet = false) {
+  if (mailAccountsLoading.value) return
+  mailAccountsLoading.value = true
+  try {
+    const result = await api<{ providers: Record<MailProvider, boolean>, accounts: MailAccount[] }>('/api/mail/accounts')
+    mailProviders.value = { gmail: Boolean(result.providers.gmail), outlook: Boolean(result.providers.outlook) }
+    mailAccounts.value = result.accounts
+    mailAliasDrafts.value = Object.fromEntries(result.accounts.map((account) => [
+      account.id,
+      accountAddresses(account).join('\n'),
+    ]))
+    if (!mailCompose.value.accountId || !result.accounts.some((account) => account.id === mailCompose.value.accountId)) {
+      mailCompose.value.accountId = result.accounts[0]?.id || ''
+      mailCompose.value.fromAddress = ''
+    }
+  } catch (error) {
+    if (!quiet) notify(`加载邮箱账号失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    mailAccountsLoading.value = false
+  }
+}
+
+function resetMailCompose() {
+  mailCompose.value = { accountId: mailAccounts.value[0]?.id || '', to: '', subject: '', body: '', fromAddress: '' }
+  mailComposeIdempotencyKey.value = ''
+}
+
+function onMailComposeAccountChange() {
+  mailCompose.value.fromAddress = ''
+}
+
+async function sendMailCompose() {
+  const draft = mailCompose.value
+  if (mailComposeBusy.value || !draft.accountId || !draft.to.trim() || !draft.subject.trim() || !draft.body.trim()) return
+  if (!mailComposeIdempotencyKey.value) mailComposeIdempotencyKey.value = crypto.randomUUID()
+  mailComposeBusy.value = true
+  try {
+    const result = await api<{ conversationId: string, state: string, error?: string }>('/api/mail/send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        accountId: draft.accountId,
+        to: draft.to.trim(),
+        subject: draft.subject.trim(),
+        body: draft.body,
+        ...(draft.fromAddress ? { fromAddress: draft.fromAddress } : {}),
+        idempotencyKey: mailComposeIdempotencyKey.value,
+      }),
+    })
+    if (result.state === 'manual_review') {
+      notify(result.error || '邮件已提交，需人工复核；草稿已保留')
+      return
+    }
+    if (result.state !== 'sent') {
+      notify(result.error || '邮件尚未确认提交；草稿已保留')
+      return
+    }
+    resetMailCompose()
+    notify('邮件已提交')
+  } catch (error) {
+    notify(`发送失败：${error instanceof Error ? error.message : String(error)}；草稿已保留`)
+  } finally {
+    mailComposeBusy.value = false
+  }
+}
+
+async function disconnectMailAccount(account: MailAccount) {
+  if (!window.confirm(`断开 ${account.address}？历史邮件会保留。`)) return
+  try {
+    await api(`/api/mail/accounts/${encodeURIComponent(account.id)}`, { method: 'DELETE' })
+    if (mailCompose.value.accountId === account.id) resetMailCompose()
+    await loadMailAccounts(true)
+    notify('邮箱已断开，历史邮件仍可查看')
+  } catch (error) {
+    notify(`断开失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+async function startMailConnection(provider: MailProvider) {
+  try {
+    const result = await api<{ url: string }>('/api/mail/oauth/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    })
+    window.location.assign(result.url)
+  } catch (error) {
+    notify(`连接失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+async function saveMailAliases(account: MailAccount) {
+  if (mailAccountSaving.value.has(account.id)) return
+  const aliases = [...new Set([
+    normalizeAddress(account.address),
+    ...(mailAliasDrafts.value[account.id] || '').split(/[\n,;]/).map(normalizeAddress),
+  ].filter(Boolean))]
+  const saving = new Set(mailAccountSaving.value)
+  saving.add(account.id)
+  mailAccountSaving.value = saving
+  try {
+    await api(`/api/mail/accounts/${encodeURIComponent(account.id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ aliases }),
+    })
+    await loadMailAccounts(true)
+    notify('发件地址已保存')
+  } catch (error) {
+    notify(`保存失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    const next = new Set(mailAccountSaving.value)
+    next.delete(account.id)
+    mailAccountSaving.value = next
+  }
+}
+
+async function beginReply(message: Message) {
+  if (!message.email) return
+  if (!mailAccounts.value.length) await loadMailAccounts()
+  if (!mailAccounts.value.length) {
+    notify('请先在接入管理中连接邮箱账号')
+    return
+  }
+  replyToMessage.value = message
+  replyFromAddress.value = preferredReplyFrom(message)
+  await nextTick()
+  composerInput.value?.focus()
+}
+
+function cancelReply() {
+  replyToMessage.value = null
+  replyFromAddress.value = ''
 }
 
 const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
@@ -2097,9 +2289,11 @@ async function send() {
   if (!conversation || !canSend.value || sendingConversationIds.value.has(conversation.id)) return
   const targetConversationId = conversation.id
   const sentDraft = draft.value
+  const replyTarget = replyToMessage.value?.conversationId === conversation.id ? replyToMessage.value : null
   const sentMentions = mentionable.value
     ? rememberedMentions.value.filter((name) => sentDraft.includes(`@${name}`)) : []
   const sentFiles = [...staged.value]
+  let manualReview = false
   sendingConversationIds.value = new Set([...sendingConversationIds.value, targetConversationId])
   try {
     const pendingRequest = await getPendingSendRequestKey(
@@ -2109,6 +2303,7 @@ async function send() {
       ok: boolean
       messageId?: string
       commandId?: string
+      state?: string
     }>('/api/messages/send', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -2116,11 +2311,18 @@ async function send() {
         conversationId: conversation.id,
         body: sentDraft,
         attachmentIds: sentFiles.map((file) => file.id),
+        ...(replyTarget ? { replyToMessageId: replyTarget.id } : {}),
+        ...(replyTarget && replyFromAddress.value ? { fromAddress: replyFromAddress.value } : {}),
         ...(sentMentions.length ? { mentions: sentMentions } : {}),
         clientRequestId: pendingRequest.clientRequestId,
       }),
     })
     if (!isAcceptedSendResponse(accepted)) throw new Error('send_acceptance_unconfirmed')
+    manualReview = accepted.state === 'manual_review'
+    if (manualReview) {
+      notify('邮件已提交，需人工复核；草稿已保留')
+      return
+    }
     try {
       clearPendingSendRequestKey(pendingRequest.fingerprint, pendingRequest.clientRequestId)
     } catch {
@@ -2134,6 +2336,7 @@ async function send() {
     remaining.delete(targetConversationId)
     sendingConversationIds.value = remaining
   }
+  if (manualReview) return
   if (draftCache.get(targetConversationId) === sentDraft) draftCache.delete(targetConversationId)
   const sentFileIds = new Set(sentFiles.map((file) => file.id))
   const cachedFiles = stagedCache.get(targetConversationId)
@@ -2146,6 +2349,7 @@ async function send() {
     if (draft.value === sentDraft) {
       draft.value = ''
       rememberedMentions.value = []
+      if (replyTarget && replyToMessage.value?.id === replyTarget.id) cancelReply()
     }
     staged.value = staged.value.filter((file) => !sentFileIds.has(file.id))
   }
@@ -2345,6 +2549,17 @@ function textParts(text: string) {
 }
 
 onMounted(() => {
+  void loadMailAccounts(true)
+  const mailResult = new URLSearchParams(window.location.search).get('mail')
+  if (mailResult === 'connected') {
+    showInstances.value = true
+    notify('邮箱已连接')
+    window.history.replaceState({}, '', window.location.pathname)
+  } else if (mailResult === 'error') {
+    showInstances.value = true
+    notify('邮箱连接未完成，请重试')
+    window.history.replaceState({}, '', window.location.pathname)
+  }
   fetch('/qq-faces/index.json').then((response) => (response.ok ? response.json() : null)).then((table) => {
     if (table && typeof table === 'object') qqFaceTable.value = table
   }, () => {})
@@ -2991,6 +3206,11 @@ onUnmounted(() => {
                     </span>
                   </div>
                 </div>
+                <div v-if="entry.message.email" class="message-status">
+                  <FluentButton type="button" tone="subtle" @click="beginReply(entry.message)">
+                    <AppIcon name="forward" :size="14" />回复
+                  </FluentButton>
+                </div>
                 <p v-if="entry.delivery || entry.aiRead" class="message-status">
                   <span v-if="entry.delivery" class="message-delivery-state" :class="`tone-${entry.delivery.tone}`"><AppIcon :name="entry.delivery.icon" :size="12" />{{ entry.delivery.label }}</span>
                   <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
@@ -3007,6 +3227,18 @@ onUnmounted(() => {
         </div>
 
         <footer class="composer">
+          <div v-if="replyToMessage" class="message-status">
+            <span>回复：{{ replyToMessage.senderName || replyToMessage.email?.from || '邮件' }}</span>
+            <label v-if="replyFromOptions.length > 1" class="send-target">
+              <span class="sr-only">发件地址</span>
+              <select v-model="replyFromAddress" aria-label="发件地址">
+                <option value="" disabled>选择发件地址</option>
+                <option v-for="address in replyFromOptions" :key="address" :value="address">从 {{ address }} 发出</option>
+              </select>
+            </label>
+            <span v-else-if="replyFromAddress">从 {{ replyFromAddress }} 发出</span>
+            <FluentButton type="button" tone="subtle" @click="cancelReply">取消回复</FluentButton>
+          </div>
           <div v-if="staged.length" class="staged-files" aria-label="待发送附件">
             <button
               v-for="(file, index) in staged"
@@ -3262,6 +3494,51 @@ onUnmounted(() => {
             <FluentButton type="button" :disabled="pushBusy || !pushDevices.length" @click="sendTestPush">发送测试通知</FluentButton>
           </div>
         </template>
+      </section>
+      <section class="push-panel" aria-label="邮箱接入">
+        <h2>邮箱接入</h2>
+        <p>连接 Gmail 或 Outlook 后，邮件会出现在收件箱中；回复时可选择对应的收件地址。</p>
+        <div class="push-actions">
+          <FluentButton class="accent-button" tone="primary" type="button" :disabled="mailAccountsLoading || !mailProviders.gmail" @click="startMailConnection('gmail')">连接 Gmail</FluentButton>
+          <FluentButton type="button" :disabled="mailAccountsLoading || !mailProviders.outlook" @click="startMailConnection('outlook')">连接 Outlook</FluentButton>
+          <FluentButton type="button" :disabled="mailAccountsLoading" @click="loadMailAccounts">刷新账号</FluentButton>
+        </div>
+        <p v-if="!mailAccountsLoading && !mailProviders.gmail && !mailProviders.outlook">当前服务器未配置可用的邮箱 OAuth 接入。</p>
+        <div v-if="mailAccounts.length" class="instance-grid">
+          <article class="instance-card">
+            <header>
+              <span class="instance-glyph channel-tone tone-indigo">写</span>
+              <div class="instance-heading"><p>新邮件</p><h2>撰写并提交</h2></div>
+            </header>
+            <form class="instance-settings" @submit.prevent="sendMailCompose">
+              <label class="setting-row"><span>账号</span><select v-model="mailCompose.accountId" @change="onMailComposeAccountChange"><option v-for="account in mailAccounts" :key="account.id" :value="account.id">{{ account.address }}</option></select></label>
+              <label class="setting-row"><span>收件人</span><input v-model="mailCompose.to" type="email" required autocomplete="email" placeholder="name@example.com"></label>
+              <label class="setting-row"><span>主题</span><input v-model="mailCompose.subject" required maxlength="998" placeholder="邮件主题"></label>
+              <label v-if="mailComposeFromOptions.length > 1" class="setting-row"><span>发件地址</span><select v-model="mailCompose.fromAddress"><option value="">默认主地址</option><option v-for="address in mailComposeFromOptions" :key="address" :value="address">{{ address }}</option></select></label>
+              <p v-if="mailComposeAccount?.provider === 'outlook' && mailCompose.fromAddress && mailCompose.fromAddress !== normalizeAddress(mailComposeAccount.address)" class="setting-label">Outlook 实际发件地址取决于微软账户的发送权限；首次请验收。</p>
+              <label class="setting-label" for="mail-compose-body">正文</label>
+              <textarea id="mail-compose-body" v-model="mailCompose.body" rows="8" required placeholder="输入邮件正文" />
+              <FluentButton class="accent-button" tone="primary" type="submit" :disabled="mailComposeBusy">{{ mailComposeBusy ? '提交中' : '提交邮件' }}</FluentButton>
+            </form>
+          </article>
+          <article v-for="account in mailAccounts" :key="account.id" class="instance-card" :class="account.state === 'connected' ? 'online' : account.state === 'error' ? 'fault' : 'offline'">
+            <header>
+              <span class="instance-glyph channel-tone" :class="account.provider === 'gmail' ? 'tone-rose' : 'tone-blue'">{{ account.provider === 'gmail' ? 'G' : 'O' }}</span>
+              <div class="instance-heading"><p>{{ account.provider === 'gmail' ? 'Gmail' : 'Outlook' }}</p><h2>{{ account.address }}</h2></div>
+              <span class="status-pill" :class="account.state === 'connected' ? 'online' : account.state === 'error' ? 'fault' : 'offline'">{{ account.state }}</span>
+            </header>
+            <div class="instance-settings">
+              <p v-if="account.lastError" class="setting-label">{{ account.lastError }}</p>
+              <label class="setting-label" :for="`mail-aliases-${account.id}`">可用发件地址（每行一个，主地址将始终保留）</label>
+              <textarea :id="`mail-aliases-${account.id}`" v-model="mailAliasDrafts[account.id]" rows="3" />
+              <FluentButton type="button" :disabled="mailAccountSaving.has(account.id)" @click="saveMailAliases(account)">{{ mailAccountSaving.has(account.id) ? '保存中' : '保存发件地址' }}</FluentButton>
+            </div>
+            <footer class="instance-actions">
+              <FluentButton type="button" tone="subtle" @click="startMailConnection(account.provider)">重新授权</FluentButton>
+              <FluentButton type="button" tone="subtle" @click="disconnectMailAccount(account)">断开</FluentButton>
+            </footer>
+          </article>
+        </div>
       </section>
       <div class="instance-grid">
         <article

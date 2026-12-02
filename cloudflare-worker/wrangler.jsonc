@@ -20,7 +20,7 @@
 		"OIDC_REDIRECT_URI": "https://message.example.com/api/auth/callback"
 	},
 	"triggers": {
-		"crons": ["17 * * * *"]
+		"crons": ["17 * * * *", "*/5 * * * *"]
 	},
 	"routes": [
 		{

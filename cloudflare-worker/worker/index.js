@@ -5,6 +5,7 @@ import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
 import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
+import { accountAliases, cleanupMailOAuth, disconnectMailAccount, findMailAccount, finishMailOAuth, listMailAccounts, mailAddress, sendMailThroughAccount, startMailOAuth, syncMailAccounts, updateMailAliases } from "./mail-accounts.js";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -2097,7 +2098,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
         attachments: displayedAttachments,
         ...(row.direction === "inbound" && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
         ...(reply ? { reply } : {}),
-        ...(row.connector_kind === "email" && row.direction === "inbound" && metadata.email ? { email: {
+        ...(row.connector_kind === "email" && metadata.email ? { email: {
           subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
           attachmentNames: Array.isArray(metadata.email.attachmentNames) ? metadata.email.attachmentNames.map(String) : [],
           hasRaw: Boolean(metadata.email.rawObjectKey) && !metadata.email.parseFailed,
@@ -2611,6 +2612,12 @@ async function queueOutbound(env, input, retryDepth = 0) {
   if (attachmentIds.length > 10) throw new Error("too_many_attachments");
   if (new Set(attachmentIds).size !== attachmentIds.length) throw new Error("duplicate_attachment_id");
   const mentions = normalizedMentions(input.mentions, body);
+  const mailRequest = {
+    replyToMessageId: String(input.replyToMessageId || ""),
+    fromAddress: String(input.fromAddress || ""),
+    to: String(input.mailTo || ""),
+    subject: String(input.mailSubject || ""),
+  };
   const requestFingerprint = await sha256Hex(ENCODER.encode(JSON.stringify({
     idempotencyKey: input.idempotencyKey,
     userId: input.userId,
@@ -2620,7 +2627,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
   })));
   const readExisting = async () => {
     const row = await env.DB.prepare(`
-      SELECT id, message_id, state, conversation_id, payload_json, created_by
+      SELECT id, message_id, state, conversation_id, payload_json, created_by, result_json
       FROM commands WHERE idempotency_key = ?
     `).bind(input.idempotencyKey).first();
     if (!row) return null;
@@ -2629,10 +2636,13 @@ async function queueOutbound(env, input, retryDepth = 0) {
       ? payload.attachments.map((file) => String(file?.id || "")) : [];
     if (row.created_by !== input.userId || row.conversation_id !== input.conversationId ||
         String(payload.body || "") !== body ||
-        JSON.stringify(storedAttachmentIds) !== JSON.stringify(attachmentIds)) {
+        JSON.stringify(storedAttachmentIds) !== JSON.stringify(attachmentIds) ||
+        JSON.stringify(payload.mailRequest || { replyToMessageId: "", fromAddress: "", to: "", subject: "" }) !== JSON.stringify(mailRequest)) {
       throw new Error("idempotency_key_conflict");
     }
-    return { messageId: row.message_id, commandId: row.id, state: row.state };
+    const error = safeJson(row.result_json, {})?.error;
+    const state = payload.mailRequest && row.state === "completed" ? "sent" : row.state;
+    return { messageId: row.message_id, commandId: row.id, state, ...(error ? { error } : {}) };
   };
   const waitForConcurrent = async () => {
     for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -2668,6 +2678,10 @@ async function queueOutbound(env, input, retryDepth = 0) {
   if (!conversation) throw new Error("conversation_not_found");
   const capabilities = capabilitySet(conversation);
   if (body && !capabilities.has("send_text")) throw new Error("connector_text_send_not_supported");
+  const emailDelivery = conversation.connector_kind === "email" &&
+      (conversation.connector_id === EMAIL_CONNECTOR_ID || /^mail-(gmail|outlook)-/.test(conversation.connector_id))
+    ? await prepareEmailDelivery(env, conversation, input, mailRequest, attachmentIds)
+    : null;
   if (mentions.length && !isMentionableGroup(conversation)) throw new Error("mentions_group_only");
   if (conversation.connector_mode === "device_relay" && body.length > 500) {
     throw new Error("message_too_large");
@@ -2797,9 +2811,9 @@ async function queueOutbound(env, input, retryDepth = 0) {
       INSERT INTO messages (
         id, conversation_id, connector_id, external_id, direction, sender_id, sender_name, body,
         content_type, delivery_state, metadata_json, occurred_at, created_by, created_at
-      ) VALUES (?, ?, ?, NULL, 'outbound', ?, ?, ?, ?, 'queued', '{}', ?, ?, ?)
+      ) VALUES (?, ?, ?, NULL, 'outbound', ?, ?, ?, ?, ?, '{}', ?, ?, ?)
     `).bind(messageId, input.conversationId, conversation.connector_id, input.userId,
-      input.userName.slice(0, 200), body, files.length ? "mixed" : "text", stamp, input.userId, stamp);
+      input.userName.slice(0, 200), body, files.length ? "mixed" : "text", emailDelivery ? "uncertain" : "queued", stamp, input.userId, stamp);
   const statements = [
     messageInsert,
     env.DB.prepare(`
@@ -2807,14 +2821,15 @@ async function queueOutbound(env, input, retryDepth = 0) {
         id, connector_id, conversation_id, message_id, kind, payload_json, state,
         idempotency_key, attempts, created_by, created_at
       )
-      SELECT ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
       WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?)
     `).bind(commandId, conversation.connector_id, input.conversationId, messageId,
       files.length ? "send_message_with_files" : "send_text",
       JSON.stringify({ externalConversationId: conversation.external_id, body,
         ...(mentions.length ? { mentions } : {}),
+        ...(emailDelivery ? { mailRequest } : {}),
         attachments: files.map((file) => ({ ...file, downloadPath: `/api/files/${file.id}` })) }),
-      input.idempotencyKey, input.userId, stamp, messageId),
+      emailDelivery ? "manual_review" : "pending", input.idempotencyKey, input.userId, stamp, messageId),
     env.DB.prepare(`
       UPDATE conversations SET last_message_preview = ?, last_message_at = ?, updated_at = ?
       WHERE id = ? AND EXISTS (SELECT 1 FROM messages WHERE id = ?)
@@ -2854,8 +2869,8 @@ async function queueOutbound(env, input, retryDepth = 0) {
     console.error(JSON.stringify({ event: "audit_write_failed", action: "outbound_queued",
       message: error instanceof Error ? error.message : String(error) }));
   }
-  if (conversation.connector_kind === "email") {
-    return deliverEmail(env, conversation, { messageId, commandId, body });
+  if (emailDelivery) {
+    return deliverEmail(env, emailDelivery, { messageId, commandId, body });
   }
   await signalCommand(env, conversation.connector_id);
   return { messageId, commandId, state: "pending" };
@@ -2872,6 +2887,7 @@ async function sendHumanMessage(request, env, identity) {
   const result = await queueOutbound(env, {
     conversationId, body: String(body.body || ""), attachmentIds, mentions: body.mentions,
     userId: identity.id, userName: identity.name, idempotencyKey,
+    replyToMessageId: body.replyToMessageId, fromAddress: body.fromAddress,
   });
   return json({ ok: true, ...result }, 202);
 }
@@ -3794,18 +3810,40 @@ async function ensureEmailConnector(env, stamp) {
   `).bind(EMAIL_CONNECTOR_ID, stamp, stamp, stamp).run();
 }
 
-async function receiveEmail(message, env, ctx) {
+async function emailConversation(env, connectorId, recipient, stamp) {
+  const externalId = "to:" + recipient;
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO conversations (id, connector_id, external_id, title, avatar_label, created_at, updated_at) "
+    + "VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).bind(crypto.randomUUID(), connectorId, externalId, recipient, recipient[0].toUpperCase(), stamp, stamp).run();
+  const conversation = await env.DB.prepare(
+    "SELECT id, title, avatar_label FROM conversations WHERE connector_id = ? AND external_id = ?",
+  ).bind(connectorId, externalId).first();
+  if (!conversation) throw new Error("conversation_not_found");
+  return { ...conversation, externalId };
+}
+
+function deliveredMailAlias(account, item, parsed) {
+  const allowed = new Set([account.address, ...accountAliases(account)]);
+  const headerValues = (parsed?.headers || [])
+    .filter(({ key }) => key === "delivered-to" || key === "x-original-to")
+    .map(({ value }) => value.match(/<([`>]+)>/)?.[1] || value);
+  const recipientValues = [...headerValues, ...(parsed?.to || []).map(({ address }) => address),
+    ...(parsed?.cc || []).map(({ address }) => address), ...(item.recipients || [])];
+  return recipientValues.map(mailAddress).find((address) => allowed.has(address)) || account.address;
+}
+
+async function receiveEmail(message, env, ctx, source) {
   const stamp = now();
-  const recipient = String(message.to || "unknown").trim().toLowerCase().slice(0, 320) || "unknown";
+  const connectorId = source?.account.id || EMAIL_CONNECTOR_ID;
   const envelopeFrom = String(message.from || "").slice(0, 320);
   const declaredSize = Number(message.rawSize) || 0;
   const emailId = crypto.randomUUID();
   const objectKey = `email/${stamp.slice(0, 7)}/${emailId}.eml`;
 
   let raw = null;
-  if (declaredSize <= MAX_EMAIL_RAW_BYTES) {
-    raw = new Uint8Array(await new Response(message.raw).arrayBuffer());
-    await env.FILES.put(objectKey, raw, { httpMetadata: { contentType: "message/rfc822" } });
+  if (declaredSize <= MAX_EMAIL_RAW_BYTES && message.raw) {
+    raw = message.raw instanceof Uint8Array ? message.raw : new Uint8Array(await new Response(message.raw).arrayBuffer());
   }
 
   let parsed = null;
@@ -3814,6 +3852,9 @@ async function receiveEmail(message, env, ctx) {
     try { parsed = await PostalMime.parse(raw); } catch { parseFailed = true; }
   } else parseFailed = true;
 
+  const recipient = source
+    ? deliveredMailAlias(source.account, source.item, parsed)
+    : String(message.to || "unknown").trim().toLowerCase().slice(0, 320) || "unknown";
   const subject = String(parsed?.subject || "").trim();
   const plain = String(parsed?.text || "").trim() || emailHtmlToText(parsed?.html);
   const fromAddress = String(parsed?.from?.address || envelopeFrom || "unknown").toLowerCase().slice(0, 320);
@@ -3828,30 +3869,34 @@ async function receiveEmail(message, env, ctx) {
   const dateMs = Date.parse(String(parsed?.date || ""));
   const occurredAt = Number.isFinite(dateMs) && dateMs <= Date.now() ? new Date(dateMs).toISOString() : stamp;
   const rawMessageId = String(parsed?.messageId || "").trim();
-  const externalId = rawMessageId
+  const externalId = source ? "provider:" + await sha256Hex(ENCODER.encode(source.item.id)) : rawMessageId
     ? `${recipient}|${rawMessageId}`.length <= 190 ? `${recipient}|${rawMessageId}`
       : `${recipient}|${await sha256Hex(ENCODER.encode(rawMessageId))}`
     : `email:${emailId}`;
 
-  await ensureEmailConnector(env, stamp);
-  const emailConnector = await connectorRow(env, EMAIL_CONNECTOR_ID);
-  const conversationExternalId = `to:${recipient}`;
-  await env.DB.prepare(`
-    INSERT OR IGNORE INTO conversations (
-      id, connector_id, external_id, title, avatar_label, trust_tier, agent_policy_json,
-      unread_count, last_message_preview, last_message_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'untrusted', '{}', 0, '', NULL, ?, ?)
-  `).bind(crypto.randomUUID(), EMAIL_CONNECTOR_ID, conversationExternalId, recipient,
-    (recipient[0] || "@").toUpperCase(), stamp, stamp).run();
-  const conversation = await env.DB.prepare(
-    "SELECT id, title, avatar_label FROM conversations WHERE connector_id = ? AND external_id = ?",
-  ).bind(EMAIL_CONNECTOR_ID, conversationExternalId).first();
-  if (!conversation) throw new Error("conversation_not_found");
+  if (!source) await ensureEmailConnector(env, stamp);
+  const emailConnector = await connectorRow(env, connectorId);
+  const existing = await env.DB.prepare(
+    "SELECT m.id, m.conversation_id, m.occurred_at, m.body, m.queue_class, c.title, c.avatar_label, c.external_id "
+    + "FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE m.connector_id = ? AND m.external_id = ?",
+  )
+    .bind(connectorId, externalId).first();
+  if (existing) {
+    await ensureImmediateMessageState(env, {
+      messageId: existing.id, connectorId, conversationId: existing.conversation_id,
+      conversationExternalId: existing.external_id, conversationTitle: existing.title, avatarLabel: existing.avatar_label,
+      preview: existing.body.slice(0, 500), occurredAt: existing.occurred_at, attachments: [], stamp,
+      filtered: existing.queue_class === "filtered", enqueueForAgents: false,
+    });
+    return;
+  }
+  const conversation = await emailConversation(env, connectorId, recipient, stamp);
+  const conversationExternalId = conversation.externalId;
 
   const filterVerdict = await evaluateMessageFilter(parseFilterSettings(emailConnector?.filter_settings_json), {
     body, senderId: fromAddress, senderName: fromName, conversationExternalId,
     conversationType: "direct", hasAttachments: false,
-  }, () => conversationHasOutbound(env, EMAIL_CONNECTOR_ID, conversationExternalId));
+  }, () => conversationHasOutbound(env, connectorId, conversationExternalId));
   const messageId = crypto.randomUUID();
   const attachmentNames = (parsed?.attachments || []).slice(0, 50)
     .map((item) => cleanName(item.filename || "attachment"));
@@ -3860,39 +3905,49 @@ async function receiveEmail(message, env, ctx) {
     context: [], attachments: [], observedAt: null, isSelf: false,
     email: { subject, from: fromAddress, to: recipient, envelopeFrom, parseFailed,
       attachmentNames, rawObjectKey: raw ? objectKey : null,
-      messageId: rawMessageId.slice(0, 500), references: String(parsed?.references || "").slice(0, 1500) },
+      messageId: rawMessageId.slice(0, 500), references: String(parsed?.references || "").slice(0, 1500),
+      replyTo: mailAddress(parsed?.replyTo?.[0]?.address),
+      ...(source ? { providerId: source.item.id, threadId: source.item.threadId || "" } : {}) },
     ...(filterVerdict ? { filter: filterVerdict } : {}),
   });
-  const inserted = await env.DB.prepare(`
+  if (raw) await env.FILES.put(objectKey, raw, { httpMetadata: { contentType: "message/rfc822" } });
+  const messageStatement = env.DB.prepare(`
     INSERT OR IGNORE INTO messages (
       id, conversation_id, connector_id, external_id, direction, sender_id, sender_name, body,
       content_type, delivery_state, queue_class, metadata_json, occurred_at, created_by, created_at
     ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, 'text', 'received', ?, ?, ?, NULL, ?)
-  `).bind(messageId, conversation.id, EMAIL_CONNECTOR_ID, externalId, fromAddress,
+  `).bind(messageId, conversation.id, connectorId, externalId, fromAddress,
     fromName.slice(0, 200), body, filterVerdict ? "filtered" : "immediate",
-    metadata, occurredAt, stamp).run();
+    metadata, occurredAt, stamp);
+  const statements = [messageStatement];
+  if (raw) {
+    const digest = await sha256Hex(raw);
+    statements.push(env.DB.prepare(`
+      INSERT OR IGNORE INTO attachments (
+        id, message_id, connector_id, external_id, conversation_external_id, owner_user_id,
+        object_key, file_name, mime_type, size_bytes, sha256, state, created_at
+      ) SELECT ?, ?, ?, ?, ?, NULL, ?, ?, 'message/rfc822', ?, ?, 'received', ?
+        WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?)
+    `).bind(crypto.randomUUID(), messageId, connectorId, `raw:${emailId}`, conversationExternalId,
+      objectKey, `${cleanName((subject || "message").slice(0, 80), "message")}.eml`,
+      raw.byteLength, digest, stamp, messageId));
+  }
+  const inserted = (await env.DB.batch(statements))[0];
   if (!count(inserted.meta?.changes)) {
     if (raw) await env.FILES.delete(objectKey).catch(() => {});
     return;
   }
-  if (raw) {
-    const digest = await sha256Hex(raw);
-    await env.DB.prepare(`
-      INSERT INTO attachments (
-        id, message_id, connector_id, external_id, conversation_external_id, owner_user_id,
-        object_key, file_name, mime_type, size_bytes, sha256, state, created_at
-      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'message/rfc822', ?, ?, 'received', ?)
-    `).bind(crypto.randomUUID(), messageId, EMAIL_CONNECTOR_ID, `raw:${emailId}`, conversationExternalId,
-      objectKey, `${cleanName((subject || "message").slice(0, 80), "message")}.eml`,
-      raw.byteLength, digest, stamp).run();
-  }
   await ensureImmediateMessageState(env, {
-    messageId, connectorId: EMAIL_CONNECTOR_ID, conversationId: conversation.id, conversationExternalId,
+    messageId, connectorId, conversationId: conversation.id, conversationExternalId,
     conversationTitle: conversation.title, avatarLabel: conversation.avatar_label,
     preview: (subject || plain || body).slice(0, 500), occurredAt, attachments: [], stamp,
     isSelf: false, filtered: Boolean(filterVerdict), enqueueForAgents: false,
   });
   if (!filterVerdict) runInBackground(ctx, notifyInbound(env, [messageId]));
+}
+
+function ingestAccountMail(env, ctx, account, item, raw) {
+  return receiveEmail({ raw, rawSize: raw?.byteLength ?? MAX_EMAIL_RAW_BYTES + 1 }, env, ctx, { account, item });
 }
 
 function trimReferences(references, messageId) {
@@ -3902,29 +3957,84 @@ function trimReferences(references, messageId) {
   return value;
 }
 
-async function deliverEmail(env, conversation, { messageId, commandId, body }) {
+async function prepareEmailDelivery(env, conversation, input, request, attachmentIds) {
+  if (attachmentIds.length) throw new Error("mail_attachments_not_supported");
+  if (input.leaseGuard) throw new Error("mail_agent_send_not_supported");
+  const account = conversation.connector_id === EMAIL_CONNECTOR_ID ? null : await findMailAccount(env, conversation.connector_id);
+  if (account && account.owner_id !== input.userId) throw new Error("mail_account_not_allowed");
+  if (account && !["connected", "fault"].includes(account.state)) throw new Error("mail_reauthorize_required");
+  const conversationAddress = mailAddress(conversation.external_id.replace(/^to:/, ""));
+  const preferredAlias = request.fromAddress || conversationAddress;
+  const from = mailAddress(preferredAlias || account?.address);
+  if (!from || (account ? ![account.address, ...accountAliases(account)].includes(from) : from !== conversationAddress)) {
+    throw new Error("mail_from_not_allowed");
+  }
+  if (request.to) {
+    const to = mailAddress(request.to);
+    const subject = String(request.subject || "").trim();
+    if (!account || !to || !subject || subject.length > 300 || /[\r\n\x00-\x1f\x7f]/.test(subject)) {
+      throw new Error("invalid_mail_draft");
+    }
+    return { account, from, to, subject };
+  }
+  if (!validId(request.replyToMessageId)) throw new Error("mail_reply_target_required");
+  const inbound = await env.DB.prepare(
+    "SELECT metadata_json FROM messages WHERE id = ? AND conversation_id = ? AND direction = 'inbound'",
+  ).bind(request.replyToMessageId, conversation.id).first();
+  const email = safeJson(inbound?.metadata_json, {}).email;
+  const to = mailAddress(email?.replyTo || email?.from);
+  if (!to || !email) throw new Error("mail_reply_target_not_found");
+  const original = String(email.subject || "").replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim().slice(0, 290);
+  const subject = /^re:/i.test(original) ? original : `Re: ${original || "(无主题)"}`;
+  const nativeReply = account?.provider === "outlook" && from === account.address &&
+    (!email.replyTo || mailAddress(email.from) === to);
+  return { account, from, to, subject, parentMessageId: email.messageId, references: email.references,
+    threadId: email.threadId || undefined, providerId: nativeReply ? email.providerId || undefined : undefined };
+}
+
+async function sendNewMail(request, env, identity) {
+  const draft = await readJson(request, 64 * 1024);
+  const accountId = String(draft.accountId || "");
+  const idempotencyKey = String(draft.idempotencyKey || "");
+  if (!validId(accountId) || !validId(idempotencyKey)) throw new Error("invalid_send_request");
+  const account = await findMailAccount(env, accountId);
+  if (!account || account.owner_id !== identity.id) throw new Error("mail_account_not_found");
+  if (!["connected", "fault"].includes(account.state)) throw new Error("mail_reauthorize_required");
+  const from = mailAddress(draft.fromAddress || account.address);
+  if (![account.address, ...accountAliases(account)].includes(from)) throw new Error("mail_from_not_allowed");
+  const to = mailAddress(draft.to);
+  const subject = String(draft.subject || "").trim();
+  const body = String(draft.body || "").trim();
+  if (!to || !subject || !body || subject.length > 300 || /[\r\n\x00-\x1f\x7f]/.test(subject)) {
+    throw new Error("invalid_mail_draft");
+  }
+  const conversation = await emailConversation(env, account.id, from, now());
+  const result = await queueOutbound(env, {
+    conversationId: conversation.id, body, attachmentIds: [], fromAddress: from, mailTo: to,
+    mailSubject: subject, idempotencyKey, userId: identity.id, userName: identity.name,
+  });
+  return json({ ok: true, ...result, conversationId: conversation.id }, 202);
+}
+
+async function deliverEmail(env, email, { messageId, commandId, body }) {
   let state = "completed";
   let result;
-  let subject = "";
   try {
-    const inbound = await env.DB.prepare(`
-      SELECT metadata_json FROM messages
-      WHERE conversation_id = ? AND direction = 'inbound' ORDER BY occurred_at DESC, created_at DESC LIMIT 1
-    `).bind(conversation.id).first();
-    const email = safeJson(inbound?.metadata_json, {}).email;
-    if (!email?.from) throw new Error("email_reply_target_not_found");
-    if (!env.EMAIL) throw new Error("email_sending_not_configured");
-    const original = String(email.subject || "").trim();
-    subject = /^re:/i.test(original) ? original : `Re: ${original || "(无主题)"}`;
-    const headers = email.messageId
-      ? { "In-Reply-To": email.messageId, References: trimReferences(email.references, email.messageId) } : {};
-    const sent = await env.EMAIL.send({
-      from: String(conversation.external_id).replace(/^to:/, ""), to: email.from, subject, text: body, headers,
-    });
-    result = { ok: true, messageId: sent?.messageId || null };
+    if (email.account) {
+      const sent = await sendMailThroughAccount(env, email.account, email, body);
+      result = { ok: true, messageId: sent?.id || null };
+    } else {
+      if (!env.EMAIL) throw new Error("email_sending_not_configured");
+      const id = String(email.parentMessageId || "").trim();
+      const headers = /^<[^<>\s]+>$/.test(id)
+        ? { "In-Reply-To": id, References: trimReferences(email.references, id) } : {};
+      const sent = await env.EMAIL.send({ from: email.from, to: email.to, subject: email.subject, text: body, headers });
+      result = { ok: true, messageId: sent?.messageId || null };
+    }
   } catch (error) {
-    state = "failed";
-    result = { ok: false, error: String(error?.code || (error instanceof Error ? error.message : error)).slice(0, 200) };
+    const code = String(error?.code || error?.message || "");
+    state = code === "mail_delivery_uncertain" ? "manual_review" : "failed";
+    result = { ok: false, error: /^(?:mail|email)_[a-z0-9_]{1,64}$/.test(code) ? code : "mail_send_failed" };
     console.error(JSON.stringify({ event: "email_send_failed", error: result.error }));
   }
   const stamp = now();
@@ -3932,17 +4042,19 @@ async function deliverEmail(env, conversation, { messageId, commandId, body }) {
     env.DB.prepare("UPDATE commands SET state = ?, result_json = ?, completed_at = ? WHERE id = ?")
       .bind(state, JSON.stringify(result), stamp, commandId),
     env.DB.prepare("UPDATE messages SET delivery_state = ?, metadata_json = ? WHERE id = ?")
-      .bind(state === "completed" ? "delivered" : "failed", JSON.stringify({ email: { subject } }), messageId),
+      .bind(state === "completed" ? "sent" : (state === "manual_review" ? "uncertain" : "failed"),
+        JSON.stringify({ email: { subject: email.subject, from: email.from, to: email.to } }), messageId),
   ]);
   await signalOwner(env);
-  return { messageId, commandId, state };
+  return { messageId, commandId, state: result.ok ? "sent" : state, ...(result.ok ? {} : { error: result.error }) };
 }
 
 async function readEmailContent(env, messageId) {
   if (!validId(messageId)) throw new Error("invalid_message_id");
   const row = await env.DB.prepare(
-    "SELECT metadata_json FROM messages WHERE id = ? AND connector_id = ? AND direction = 'inbound'",
-  ).bind(messageId, EMAIL_CONNECTOR_ID).first();
+    "SELECT m.metadata_json FROM messages m JOIN connector_instances k ON k.id = m.connector_id "
+    + "WHERE m.id = ? AND k.kind = 'email' AND m.direction = 'inbound'",
+  ).bind(messageId).first();
   const key = safeJson(row?.metadata_json, {}).email?.rawObjectKey;
   const object = key ? await env.FILES.get(key) : null;
   if (!object) throw new Error("email_not_found");
@@ -3981,8 +4093,13 @@ export default {
     await receiveEmail(message, env, ctx);
   },
   async scheduled(controller, env, ctx) {
+    if (controller?.cron === "*/5 * * * *") {
+      ctx.waitUntil(syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw)));
+      return;
+    }
     ctx.waitUntil(Promise.all([
       cleanupOidcSessions(env),
+      cleanupMailOAuth(env),
       cleanupStagedFiles(env),
       cleanupUnboundInboundFiles(env),
       cleanupOrphanConversationAvatars(env),
@@ -4050,6 +4167,33 @@ export default {
       if (!identity && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html") && request.method === "GET") return redirect("/login");
       if (!identity) return fail("access_required", 401, "Administrator sign-in is required at /login.");
       if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && !sameOrigin(request)) return fail("cross_origin_denied", 403);
+      if (url.pathname === "/api/mail/accounts" && request.method === "GET") return json(await listMailAccounts(env, identity.id));
+      if (url.pathname === "/api/mail/oauth/start" && request.method === "POST") {
+        const { provider } = await readJson(request, 4096);
+        return json({ url: await startMailOAuth(env, identity.id, String(provider || ""), url.origin) });
+      }
+      const mailCallback = url.pathname.match(/^\/api\/mail\/oauth\/(gmail|outlook)\/callback$/);
+      if (mailCallback && request.method === "GET") {
+        try {
+          const accountId = await finishMailOAuth(env, identity.id, mailCallback[1], url);
+          runInBackground(ctx, syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw), accountId));
+          return redirect("/?mail=connected");
+        } catch (error) {
+          const code = error?.code || error?.message;
+          const reason = typeof code === "string" && /^mail_[a-z0-9_]{1,64}$/.test(code) ? code : "mail_oauth_failed";
+          return redirect("/?mail=error&reason=" + reason);
+        }
+      }
+      const mailAccount = url.pathname.match(/^\/api\/mail\/accounts\/([a-zA-Z0-9._:-]+)$/);
+      if (mailAccount && request.method === "PUT") {
+        const { aliases } = await readJson(request, 8192);
+        return json({ account: await updateMailAliases(env, identity.id, mailAccount[1], aliases) });
+      }
+      if (mailAccount && request.method === "DELETE") {
+        await disconnectMailAccount(env, identity.id, mailAccount[1]);
+        return json({ ok: true });
+      }
+      if (url.pathname === "/api/mail/send" && request.method === "POST") return await sendNewMail(request, env, identity);
       if (url.pathname === "/api/live" && request.method === "GET") {
         if (!sameOrigin(request)) return fail("cross_origin_denied", 403);
         if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") return fail("websocket_required", 426);

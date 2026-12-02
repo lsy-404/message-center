@@ -1,0 +1,351 @@
+import { gmailMail } from "./gmail-mail.js";
+import { outlookMail } from "./outlook-mail.js";
+
+const PROVIDERS = Object.freeze({ gmail: gmailMail, outlook: outlookMail });
+const LABELS = { gmail: "Gmail", outlook: "Outlook" };
+const ENCODER = new TextEncoder();
+const DECODER = new TextDecoder();
+const SYNC_INTERVAL = 5 * 60_000;
+const LEASE_DURATION = 6 * 60_000;
+const MAX_ALIAS_COUNT = 20;
+const ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+export function mailAddress(value) {
+  const address = String(value || "").trim().toLowerCase();
+  return address.length <= 254 && ADDRESS.test(address) ? address : "";
+}
+
+function addresses(values) {
+  return Array.isArray(values) ? [...new Set(values.map(mailAddress).filter(Boolean))].slice(0, MAX_ALIAS_COUNT) : [];
+}
+
+function storedAddresses(value) {
+  return addresses(JSON.parse(value || "[]"));
+}
+
+export function accountAliases(account) {
+  return [...new Set([...storedAddresses(account.discovered_aliases), ...storedAddresses(account.aliases)])]
+    .filter((address) => address !== account.address);
+}
+
+function providerConfig(env, name) {
+  if (!Object.hasOwn(PROVIDERS, name)) return null;
+  const prefix = name.toUpperCase() + "_MAIL";
+  const clientId = env[prefix + "_CLIENT_ID"];
+  const clientSecret = env[prefix + "_CLIENT_SECRET"];
+  if (!clientId || !clientSecret || !env.MAIL_TOKEN_KEY) return null;
+  return { adapter: PROVIDERS[name], clientId, clientSecret };
+}
+
+function configOrThrow(env, provider) {
+  const config = providerConfig(env, provider);
+  if (!config) throw new Error("mail_provider_unavailable");
+  return config;
+}
+
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function unbase64url(value) {
+  return Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+}
+
+function sha256(value) {
+  return crypto.subtle.digest("SHA-256", ENCODER.encode(value));
+}
+
+function stateId() {
+  return base64url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+function callbackUrl(origin, provider) {
+  return new URL("/api/mail/oauth/" + provider + "/callback", origin).href;
+}
+
+function accountView(account) {
+  return {
+    id: account.id, provider: account.provider, address: account.address,
+    aliases: accountAliases(account), state: account.state, lastError: account.last_error,
+  };
+}
+
+export async function listMailAccounts(env, ownerId) {
+  const providers = Object.fromEntries(Object.keys(PROVIDERS).map((name) => [name, Boolean(providerConfig(env, name))]));
+  const rows = await env.DB.prepare(
+    "SELECT * FROM mail_accounts WHERE owner_id = ? ORDER BY provider, address",
+  ).bind(ownerId).all();
+  return { providers, accounts: (rows.results || []).map(accountView) };
+}
+
+export async function startMailOAuth(env, ownerId, provider, origin) {
+  const { adapter, clientId } = configOrThrow(env, provider);
+  const state = stateId();
+  const verifier = stateId();
+  const challenge = base64url(new Uint8Array(await sha256(verifier)));
+  const url = adapter.authorizationUrl({ clientId, redirectUri: callbackUrl(origin, provider), state, challenge });
+  await env.DB.prepare(
+    "INSERT INTO mail_oauth_states (state, owner_id, provider, verifier, expires_at) VALUES (?, ?, ?, ?, ?)",
+  ).bind(state, ownerId, provider, verifier, Date.now() + 10 * 60_000).run();
+  return url;
+}
+
+function tokenKey(env) {
+  const bytes = unbase64url(env.MAIL_TOKEN_KEY || "");
+  if (bytes.length !== 32) throw new Error("mail_key_invalid");
+  return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+async function seal(env, id, token) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: ENCODER.encode(id) }, await tokenKey(env), ENCODER.encode(JSON.stringify(token)),
+  );
+  return base64url(iv) + "." + base64url(new Uint8Array(encrypted));
+}
+
+async function unseal(env, account) {
+  const [iv, encrypted] = account.credential.split(".");
+  const data = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: unbase64url(iv), additionalData: ENCODER.encode(account.id) },
+    await tokenKey(env), unbase64url(encrypted),
+  );
+  return JSON.parse(DECODER.decode(data));
+}
+
+function normalizedToken(token, previousRefreshToken) {
+  const refreshToken = token.refreshToken || previousRefreshToken;
+  if (!refreshToken || !token.accessToken || !(token.expiresIn > 0)) throw new Error("mail_offline_access_required");
+  return { refreshToken, accessToken: token.accessToken };
+}
+
+export async function finishMailOAuth(env, ownerId, provider, url) {
+  const { adapter, clientId, clientSecret } = configOrThrow(env, provider);
+  const state = url.searchParams.get("state") || "";
+  if (!/^[a-zA-Z0-9_-]{43}$/.test(state)) throw new Error("mail_oauth_state_invalid");
+  const proof = await env.DB.prepare(
+    "DELETE FROM mail_oauth_states WHERE state = ? AND owner_id = ? AND provider = ? AND expires_at > ? RETURNING verifier",
+  ).bind(state, ownerId, provider, Date.now()).first();
+  if (!proof) throw new Error("mail_oauth_state_invalid");
+  if (url.searchParams.has("error")) throw new Error("mail_oauth_denied");
+  const code = url.searchParams.get("code");
+  if (!code) throw new Error("mail_oauth_code_missing");
+  const token = await adapter.exchangeCode({
+    clientId, clientSecret, redirectUri: callbackUrl(url.origin, provider), code, verifier: proof.verifier,
+  });
+  const identity = await adapter.getIdentity(token.accessToken);
+  const address = mailAddress(identity.address);
+  if (!address || !identity.id) throw new Error("mail_identity_unavailable");
+  const principal = base64url(new Uint8Array(await sha256(provider + "\n" + identity.id)));
+  const id = "mail-" + provider + "-" + principal;
+  const existing = await findMailAccount(env, id);
+  if (existing && existing.owner_id !== ownerId) throw new Error("mail_account_already_linked");
+  const previousToken = existing?.credential && !token.refreshToken ? await unseal(env, existing) : null;
+  const credential = await seal(env, id, normalizedToken(token, previousToken?.refreshToken));
+  const stamp = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO connector_instances (id, kind, channel_label, account_label, display_name, mode, state, capabilities_json, last_seen_at, created_at, updated_at, agent_access) "
+      + "VALUES (?, 'email', ?, ?, ?, 'webhook', 'online', ?, ?, ?, ?, 'none') "
+      + "ON CONFLICT(id) DO UPDATE SET account_label = excluded.account_label, display_name = excluded.display_name, "
+      + "state = 'online', last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at "
+      + "WHERE EXISTS (SELECT 1 FROM mail_accounts WHERE id = excluded.id AND owner_id = ?)",
+    ).bind(id, LABELS[provider], address, address, '["receive_text","receive_files","send_text"]', stamp, stamp, stamp, ownerId),
+    env.DB.prepare(
+      "INSERT INTO mail_accounts (id, owner_id, provider, address, discovered_aliases, credential, access_expires_at) "
+      + "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET address = excluded.address, "
+      + "discovered_aliases = excluded.discovered_aliases, credential = excluded.credential, access_expires_at = excluded.access_expires_at, "
+      + "token_lease = NULL, token_lease_until = 0, sync_lease = NULL, sync_lease_until = 0, sync_after = 0, last_error = NULL, state = 'connected' "
+      + "WHERE mail_accounts.owner_id = excluded.owner_id",
+    ).bind(id, ownerId, provider, address, JSON.stringify(addresses(identity.aliases)), credential, Date.now() + token.expiresIn * 1000),
+  ]);
+  const connected = await findMailAccount(env, id);
+  if (!connected || connected.owner_id !== ownerId) throw new Error("mail_account_already_linked");
+  return id;
+}
+
+export async function findMailAccount(env, id) {
+  return env.DB.prepare("SELECT * FROM mail_accounts WHERE id = ?").bind(id).first();
+}
+
+export async function updateMailAliases(env, ownerId, id, values) {
+  const account = await findMailAccount(env, id);
+  if (!account || account.owner_id !== ownerId) throw new Error("mail_account_not_found");
+  if (account.provider !== "outlook") throw new Error("mail_alias_edit_not_supported");
+  if (!Array.isArray(values) || values.length > MAX_ALIAS_COUNT || values.some((value) => !mailAddress(value))) {
+    throw new Error("invalid_mail_aliases");
+  }
+  const aliases = addresses(values).filter((address) => address !== account.address);
+  const updated = await env.DB.prepare("UPDATE mail_accounts SET aliases = ? WHERE id = ? AND owner_id = ? RETURNING *")
+    .bind(JSON.stringify(aliases), id, ownerId).first();
+  return accountView(updated);
+}
+
+export async function disconnectMailAccount(env, ownerId, id) {
+  const [changed] = await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE mail_accounts SET credential = NULL, access_expires_at = 0, token_lease = NULL, token_lease_until = 0, "
+      + "sync_lease = NULL, sync_lease_until = 0, state = 'disconnected', last_error = NULL WHERE id = ? AND owner_id = ?",
+    ).bind(id, ownerId),
+    env.DB.prepare(
+      "UPDATE connector_instances SET state = 'offline' WHERE id = ? "
+      + "AND EXISTS (SELECT 1 FROM mail_accounts WHERE id = ? AND owner_id = ?)",
+    ).bind(id, id, ownerId),
+  ]);
+  if (!changed.meta?.changes) throw new Error("mail_account_not_found");
+}
+
+function mailProviderError(error) {
+  const code = error?.code || error?.message;
+  return typeof code === "string" && /^mail_[a-z0-9_]{1,64}$/.test(code) ? code : "mail_provider_unavailable";
+}
+
+function needsConsent(error) {
+  return error?.status === 401 || mailProviderError(error) === "mail_oauth_invalid_grant";
+}
+
+async function mailboxAccess(env, id, config) {
+  const account = await findMailAccount(env, id);
+  if (account?.state === "reauthorize") throw new Error("mail_reauthorize_required");
+  if (!account?.credential) throw new Error("mail_account_disconnected");
+  const token = await unseal(env, account);
+  if (account.access_expires_at > Date.now() + 60_000) return token.accessToken;
+  const time = Date.now();
+  const lease = crypto.randomUUID();
+  const changed = await env.DB.prepare(
+    "UPDATE mail_accounts SET token_lease = ?, token_lease_until = ? "
+    + "WHERE id = ? AND credential = ? AND token_lease_until <= ? RETURNING id",
+  ).bind(lease, time + 45_000, id, account.credential, time).first();
+  if (!changed) throw new Error("mail_account_busy");
+  try {
+    const next = await config.adapter.refreshToken({ ...config, refreshToken: token.refreshToken });
+    const normalized = normalizedToken(next, token.refreshToken);
+    const credential = await seal(env, id, normalized);
+    const updated = await env.DB.prepare(
+      "UPDATE mail_accounts SET credential = ?, access_expires_at = ? WHERE id = ? AND token_lease = ? RETURNING id",
+    ).bind(credential, Date.now() + next.expiresIn * 1000, id, lease).first();
+    if (!updated) throw new Error("mail_account_busy");
+    return normalized.accessToken;
+  } catch (error) {
+    if (needsConsent(error)) {
+      await env.DB.prepare("UPDATE mail_accounts SET state = 'reauthorize', last_error = 'mail_reauthorize_required' WHERE id = ? AND token_lease = ?")
+        .bind(id, lease).run();
+    }
+    throw error;
+  } finally {
+    await env.DB.prepare("UPDATE mail_accounts SET token_lease = NULL, token_lease_until = 0 WHERE id = ? AND token_lease = ?")
+      .bind(id, lease).run();
+  }
+}
+
+function rfcMessageId(value) {
+  const match = String(value || "").trim();
+  return /^<[^<>\s\x00-\x1f\x7f]{1,495}>$/.test(match) ? match : "";
+}
+
+function encodeSubject(value) {
+  const parts = [];
+  let part = "";
+  let bytes = 0;
+  for (const character of value) {
+    const width = ENCODER.encode(character).byteLength;
+    if (bytes + width > 39) {
+      parts.push(part);
+      part = "";
+      bytes = 0;
+    }
+    part += character;
+    bytes += width;
+  }
+  if (part) parts.push(part);
+  return parts.map((word) => "=?UTF-8?B?" + btoa(String.fromCharCode(...ENCODER.encode(word))) + "?=").join("\r\n ");
+}
+
+export function buildMailMime({ from, to, subject, body, parentMessageId, references }) {
+  const parent = rfcMessageId(parentMessageId);
+  const referenceIds = [...new Set((String(references || "").match(/<[^<>\s]+>/g) || []).map(rfcMessageId).filter(Boolean))];
+  const chain = referenceIds.filter((id) => id !== parent).slice(-12).concat(parent ? [parent] : []);
+  const bytes = ENCODER.encode(body.replace(/\r\n?|\n/g, "\r\n"));
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 57) {
+    chunks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + 57))));
+  }
+  return ENCODER.encode([
+    "From: " + from, "To: " + to, "Subject: " + encodeSubject(subject),
+    ...(parent ? ["In-Reply-To: " + parent, "References: " + chain.join("\r\n ")] : []),
+    "MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "", ...chunks, "",
+  ].join("\r\n"));
+}
+
+export async function sendMailThroughAccount(env, account, email, body) {
+  if (account.state === "disconnected" || account.state === "reauthorize") throw new Error("mail_reauthorize_required");
+  const config = configOrThrow(env, account.provider);
+  const accessToken = await mailboxAccess(env, account.id, config);
+  const raw = buildMailMime({ ...email, body });
+  try {
+    return await config.adapter.sendRaw(accessToken, { raw, threadId: email.threadId, replyId: email.providerId, from: email.from });
+  } catch (error) {
+    if (!error?.status || error.status >= 500) {
+      const uncertain = new Error("mail_delivery_uncertain");
+      uncertain.code = "mail_delivery_uncertain";
+      throw uncertain;
+    }
+    throw new Error(mailProviderError(error));
+  }
+}
+
+export async function syncMailAccounts(env, ingest, accountId) {
+  if (!env.MAIL_TOKEN_KEY || !Object.keys(PROVIDERS).some((provider) => providerConfig(env, provider))) return;
+  const timestamp = Date.now();
+  const query = accountId
+    ? env.DB.prepare("SELECT * FROM mail_accounts WHERE id = ? AND credential IS NOT NULL AND state IN ('connected','fault')").bind(accountId)
+    : env.DB.prepare("SELECT * FROM mail_accounts WHERE credential IS NOT NULL AND state IN ('connected','fault') AND sync_after <= ? ORDER BY sync_after LIMIT 4")
+      .bind(timestamp);
+  const result = await query.all();
+  for (const candidate of result.results || []) {
+    const config = providerConfig(env, candidate.provider);
+    if (!config) continue;
+    const time = Date.now();
+    const lease = crypto.randomUUID();
+    const account = await env.DB.prepare(
+      "UPDATE mail_accounts SET sync_lease = ?, sync_lease_until = ? WHERE id = ? AND credential IS NOT NULL "
+      + "AND state IN ('connected', 'fault') AND sync_lease_until <= ? RETURNING *",
+    ).bind(lease, time + LEASE_DURATION, candidate.id, time).first();
+    if (!account) continue;
+    try {
+      const accessToken = await mailboxAccess(env, account.id, config);
+      const page = await config.adapter.syncInbox(accessToken, account.sync_cursor);
+      for (const item of page.items) {
+        let raw;
+        try {
+          raw = await config.adapter.getRaw(accessToken, item.id);
+        } catch (error) {
+          if (error.status === 404) continue;
+          if (error.status !== 413) throw error;
+        }
+        await ingest(account, item, raw);
+      }
+      const updated = await env.DB.prepare(
+        "UPDATE mail_accounts SET sync_cursor = ?, sync_after = ?, sync_lease = NULL, sync_lease_until = 0, state = 'connected', last_error = NULL "
+        + "WHERE id = ? AND sync_lease = ? RETURNING id",
+      ).bind(page.cursor, Date.now() + (page.more ? 0 : SYNC_INTERVAL), account.id, lease).first();
+      if (updated) {
+        const stamp = new Date().toISOString();
+        await env.DB.prepare("UPDATE connector_instances SET state = 'online', last_seen_at = ?, updated_at = ? WHERE id = ?")
+          .bind(stamp, stamp, account.id).run();
+      }
+    } catch (error) {
+      const code = mailProviderError(error);
+      const state = needsConsent(error) ? "reauthorize" : "fault";
+      const updated = await env.DB.prepare(
+        "UPDATE mail_accounts SET state = CASE WHEN state = 'reauthorize' THEN state ELSE ? END, last_error = ?, "
+        + "sync_after = ?, sync_lease = NULL, sync_lease_until = 0 WHERE id = ? AND sync_lease = ? RETURNING id",
+      ).bind(state, code, Date.now() + SYNC_INTERVAL, account.id, lease).first();
+      if (updated) await env.DB.prepare("UPDATE connector_instances SET state = 'fault' WHERE id = ?").bind(account.id).run();
+    }
+  }
+}
+
+export function cleanupMailOAuth(env) {
+  return env.DB.prepare("DELETE FROM mail_oauth_states WHERE expires_at <= ?").bind(Date.now()).run();
+}

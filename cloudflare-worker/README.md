@@ -41,7 +41,7 @@
 
 ## Agent 消息触发
 
-- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；在邮件会话里回复时由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以该会话的收件地址为发件人、最近一封来信的发件人为收件人发出，主题加 `Re:`，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；会话中的邮件以标题、发件人/收件人/时间头加沙箱 iframe 正文展示（脚本与远程图片默认拦截，内嵌图片转为 data URI），纯文本折叠引用；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
+- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；在邮件会话里回复时由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以该会话的收件地址为发件人、选中的原邮件的 Reply-To（没有时用 From）为收件人发出，主题加 `Re:`，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；会话中的邮件以标题、发件人/收件人/时间头加沙箱 iframe 正文展示（脚本与远程图片默认拦截，内嵌图片转为 data URI），纯文本折叠引用；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
 - 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新实例默认 `read`；迁移时已有已登记（trusted 且策略启用）会话的实例升为 `send`。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
 - 私聊默认进入 Agent 队列。
@@ -77,6 +77,15 @@
 - 排队操作保证幂等。设备 relay 在本地持久化执行账本；只有明确未调用客户端时才自动重试。客户端调用结果不确定时转入人工检查，避免一次物理发送被重复执行。
 - `CommandSignal` Durable Object 持有休眠的 WebSocket：设备连 `/api/connectors/signal`，命令排队时收到 `command` 后立即领取；已登录的页面连 `/api/live`，命令完成、新消息入库或表情取回完成时收到 `changed` 后立即刷新。两边都只传唤醒信号，内容仍走原有接口；页面在实时连接断开时每 5 秒轮询，连接正常时每 60 秒轮询一次以刷新接入状态。设备还可在同一条连接上发 `{"t":"req","id","method","path","headers","body","bodyEncoding"}` 帧调用 `/api/connectors/*` 接口（`signal` 与 `files/*` 除外，单帧上限 1 MiB），Worker 以同样的路由与鉴权处理后回 `{"t":"res","id","status","body"}`，省去单独的 HTTP 请求。
 - QQ / 微信群聊支持提及与拍一拍：`POST /api/messages/send` 可带 `mentions`（至多 10 个互不相同的显示名，正文须含对应的 `@名字`），写入发送命令的 `payload.mentions`；`POST /api/messages/:messageId/pat`（带 `clientRequestId`）对群里的入站消息发送者排队一条 `pat` 命令，载荷为 `externalConversationId`、`senderName`、`messageText`（前 200 字）和 `body`，设备按发送命令的租约与回报格式处理。`/api/inbox` 在选中群聊时返回 `members`（入站发送者名，最近发言在前，至多 200）。
+
+## 接入 Gmail 和 Outlook
+
+管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每五分钟同步新来信。写邮件和回复均可选择该账户允许的发件地址。回复绑定选中的原邮件。出站目前支持纯文本，提交带附件会返回错误。界面的「已提交」表示邮箱服务已接受发信请求。
+
+- Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
+- Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。
+- Worker secrets 使用 `GMAIL_MAIL_CLIENT_ID`、`GMAIL_MAIL_CLIENT_SECRET`、`OUTLOOK_MAIL_CLIENT_ID`、`OUTLOOK_MAIL_CLIENT_SECRET` 和 `MAIL_TOKEN_KEY`（32 随机字节的无填充 base64url）。为 OAuth 平台登记的 URL 需要包含站点的 HTTPS 域名。令牌加密后存入 D1，使用同一 Worker 密钥维持已有连接。
+- Outlook 优先显示 Microsoft Graph 返回的邮箱别名；管理员可以补充属于该邮箱的地址。来信有可识别的别名时，回复默认选该地址。Microsoft 最终是否保留别名取决于邮箱权限与服务行为；首次用别名应从实际收到的邮件检查 From。断开连接后停止同步，已导入邮件保留。
 
 ## 构建与部署
 
