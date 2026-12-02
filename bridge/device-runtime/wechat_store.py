@@ -14,7 +14,10 @@ reads one JSON object from stdout. It needs only the standard library (zstd incl
   whether it sits in 折叠的群聊, and ``"everyone"`` every chat by name;
 - ``{"op": "avatars", "keys": {...}, "users": [...]}`` returns each user's (or group's) profile picture as
   ``{"avatars": {user: {"data": base64} | {"url": ...}}}``: the client's own copy from ``head_image.db`` when it has
-  one, else the picture's address on WeChat's CDN from ``contact.db``.
+  one, else the picture's address on WeChat's CDN from ``contact.db``;
+- ``{"op": "message_picture", "keys": {...}, "id": <server id>}`` returns that picture message's image, decrypted
+  into a file in the container, as ``{"path", "size", "md5"}``: the original or HD copy when the client downloaded
+  one, else the thumbnail it keeps of every received picture.
 """
 
 import base64
@@ -31,6 +34,10 @@ import tempfile
 import xml.etree.ElementTree as ElementTree
 
 ROOT = "/config/xwechat_files"
+KVCOMM = "/config/.xwechat/net/kvcomm"
+PICTURES = "/tmp/wechat-pictures"
+IMAGE_V2 = b"\x07\x08V2\x08\x07"
+IMAGE_HEADER = 15
 PAGE = 4096
 PRAGMAS = ("PRAGMA cipher_page_size=4096; PRAGMA kdf_iter=256000; PRAGMA cipher_hmac_algorithm=HMAC_SHA512; "
            "PRAGMA cipher_kdf_algorithm=PBKDF2_HMAC_SHA512;")
@@ -428,10 +435,99 @@ def avatars(keys, users):
     return {"avatars": found}
 
 
+def image_key(account):
+    """WeChat's V2 picture key: the first 16 hex digits of md5(<uin><user name>), and the low byte of the uin for the
+    XOR-ed tail. The uin is the first number of the key statistics files the client writes."""
+    for name in os.listdir(KVCOMM):
+        match = re.match(r"^key_(\d+)_", name)
+        if match:
+            uin = int(match.group(1))
+            return hashlib.md5("{}{}".format(uin, account).encode("ascii")).hexdigest()[:16].encode("ascii"), uin & 0xFF
+    raise LookupError("picture_key_missing")
+
+
+def decrypt_image(data, key, mask):
+    """A V2 .dat picture: an AES-128-ECB head (PKCS7-padded), a plain middle and an XOR-ed tail."""
+    if not data.startswith(IMAGE_V2) or len(data) < IMAGE_HEADER:
+        raise LookupError("picture_format_unknown")
+    aes_size = int.from_bytes(data[6:10], "little")
+    xor_size = int.from_bytes(data[10:14], "little")
+    body = data[IMAGE_HEADER:]
+    padded = aes_size + 16 - aes_size % 16
+    result = subprocess.run(["openssl", "enc", "-d", "-aes-128-ecb", "-K", key.hex(), "-nopad"],
+                            input=body[:padded], capture_output=True, timeout=10)
+    if result.returncode != 0:
+        raise LookupError("picture_decrypt_failed")
+    tail = body[len(body) - xor_size:] if xor_size else b""
+    return result.stdout[:aes_size] + body[padded:len(body) - xor_size] + bytes(b ^ mask for b in tail)
+
+
+def wxgf_to_jpeg(data, target):
+    """WeChat's wxgf container wraps an HEVC frame; ffmpeg turns it into a JPEG."""
+    start = data.find(b"\x00\x00\x00\x01")
+    if start < 0:
+        raise LookupError("picture_format_unknown")
+    with tempfile.NamedTemporaryFile(suffix=".hevc", dir=PICTURES) as stream:
+        stream.write(data[start:])
+        stream.flush()
+        result = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", stream.name, "-frames:v", "1", target],
+                                capture_output=True, timeout=30)
+    if result.returncode != 0 or not os.path.isfile(target):
+        raise LookupError("picture_convert_failed")
+
+
+def message_picture(keys, server_id):
+    folder, account = storage()
+    ids = {row["rowid"]: row["user_name"] for row in query(
+        folder, keys, "message/message_0.db", "SELECT rowid, user_name FROM Name2Id;")}
+    tables = {"Msg_" + hashlib.md5(user.encode("utf-8")).hexdigest(): user for user in ids.values() if user}
+    present = [row["name"] for row in query(folder, keys, "message/message_0.db",
+                                            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%';")]
+    sql = " UNION ALL ".join("SELECT '{0}' AS tbl, hex(packed_info_data) AS packed FROM {0} WHERE server_id = {1}".format(
+        table, int(server_id)) for table in present if table in tables)
+    rows = query(folder, keys, "message/message_0.db", sql + ";") if sql else []
+    if not rows:
+        return {}
+    md5 = None
+    try:
+        for number, value in fields(bytes.fromhex(rows[0]["packed"] or "")):
+            if number == 3 and isinstance(value, bytes):
+                inner = dict(fields(value)).get(4)
+                if isinstance(inner, bytes) and re.match(rb"^[0-9a-f]{32}$", inner):
+                    md5 = inner.decode("ascii")
+    except (ValueError, IndexError):
+        return {}
+    if not md5:
+        return {}
+    chat = hashlib.md5(tables[rows[0]["tbl"]].encode("utf-8")).hexdigest()
+    attach = os.path.join(os.path.dirname(folder), "msg", "attach", chat)
+    found = None
+    for suffix in ("_h.dat", ".dat", "_t.dat"):
+        candidates = glob.glob(os.path.join(attach, "*", "Img", md5 + suffix))
+        if candidates:
+            found = candidates[0]
+            break
+    if not found:
+        return {}
+    key, mask = image_key(account)
+    with open(found, "rb") as handle:
+        data = decrypt_image(handle.read(), key, mask)
+    os.makedirs(PICTURES, mode=0o700, exist_ok=True)
+    target = os.path.join(PICTURES, md5 + (".jpg" if data[:4] == b"wxgf" else ".img"))
+    if data[:4] == b"wxgf":
+        wxgf_to_jpeg(data, target)
+    else:
+        with open(target, "wb") as handle:
+            handle.write(data)
+    return {"path": target, "size": os.path.getsize(target), "md5": md5}
+
+
 def main(request):
     try:
         if request.get("op") == "keys":
             result = find_keys()
+        elif request.get("op") == "message_picture":
+            result = message_picture(request.get("keys") or {}, int(request.get("id") or 0))
         elif request.get("op") == "avatars":
             result = avatars(request.get("keys") or {}, request.get("users") or [])
         elif request.get("op") == "recent":

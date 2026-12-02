@@ -520,8 +520,6 @@ const canSend = computed(() => {
     && !sendingConversationIds.value.has(selectedId.value)
     && !uploadingConversationIds.value.has(selectedId.value)
     && (hasText || hasFiles)
-    && (!deviceConversation.value || !(hasText && hasFiles))
-    && (!deviceConversation.value || staged.value.length <= 1)
     && (!hasText || (canSendText.value && draft.value.length <= maxTextLength.value))
     && (!replying || Boolean(replyFromAddress.value))
     && (!hasFiles || (canSendFiles.value
@@ -2047,10 +2045,6 @@ async function stageFiles(selectedFiles: File[]) {
   const targetCapabilities = [...(selectedConversation.value?.capabilities ?? [])]
   const targetDeviceConversation = selectedConversationConnector.value?.mode === 'device_relay'
   if (!targetConversationId || uploadingConversationIds.value.has(targetConversationId)) return
-  if (targetDeviceConversation && staged.value.length + selectedFiles.length > 1) {
-    notify('设备接入请每次单独发送一个附件')
-    return
-  }
   uploadingConversationIds.value = new Set([...uploadingConversationIds.value, targetConversationId])
   try {
     for (const file of selectedFiles) {
@@ -2489,6 +2483,13 @@ function onMenuPointer(event: PointerEvent) {
 
 function onMenuKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && avatarMenu.value) avatarMenu.value = null
+}
+
+function onComposerPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files ?? [])
+  if (!files.length || !canSendFiles.value) return
+  event.preventDefault()
+  void stageFiles(files)
 }
 
 function onComposerKeydown(event: KeyboardEvent) {
@@ -3275,6 +3276,7 @@ onUnmounted(() => {
               :aria-label="`回复 ${composerName}`"
               rows="2"
               @keydown="onComposerKeydown"
+              @paste="onComposerPaste"
               @input="updateMentionPicker"
               @click="updateMentionPicker"
               @blur="mentionPicker = null"

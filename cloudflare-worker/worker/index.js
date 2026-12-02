@@ -2701,12 +2701,6 @@ async function queueOutbound(env, input, retryDepth = 0) {
   if (conversation.connector_mode === "device_relay" && body.length > 500) {
     throw new Error("message_too_large");
   }
-  if (conversation.connector_mode === "device_relay" && body && attachmentIds.length) {
-    throw new Error("invalid_device_mixed_payload");
-  }
-  if (conversation.connector_mode === "device_relay" && attachmentIds.length > 1) {
-    throw new Error("invalid_device_attachment_count");
-  }
   const stamp = now();
   // The claim belongs to this execution attempt, not to the public idempotency key. Two
   // concurrent retries must never be able to release or consume each other's attachments.
@@ -3052,11 +3046,13 @@ function exactMessageId(externalId) {
   return /:m\d+$/.test(String(externalId || ""));
 }
 
-// QQ keeps pictures of messages read from its database, and WeChat downloads files below its size limit itself, so
-// these can be fetched from the node without opening the chat.
+// QQ keeps pictures of messages read from its database, WeChat keeps every received picture (a thumbnail at least)
+// and downloads files below its size limit itself, so these can be fetched from the node without opening the chat.
 function nodeLocalMedia(row) {
   if (row.connector_kind === "qq") return exactMessageId(row.external_id) && LOCAL_PICTURE.test(String(row.body || ""));
-  return row.connector_kind === "wechat" && fetchableMedia(row.body)?.kind === "file";
+  if (row.connector_kind !== "wechat") return false;
+  return fetchableMedia(row.body)?.kind === "file"
+    || (exactMessageId(row.external_id) && /\[图片\]/u.test(String(row.body || "")));
 }
 
 function messageMedia(body, externalId) {

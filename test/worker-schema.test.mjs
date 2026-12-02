@@ -883,34 +883,18 @@ const invalidDeviceFileName = await worker.fetch(new Request('https://message.ex
 assert.equal(invalidDeviceFileName.status, 400);
 assert.equal((await invalidDeviceFileName.json()).error, 'invalid_device_attachment_constraints');
 database.prepare('UPDATE attachments SET file_name = ? WHERE id = ?').run('outbound.bin', outboundAttachment.id);
-const mixedDevicePayload = await worker.fetch(new Request('https://message.example.com/api/messages/send', {
-  method: 'POST',
-  headers: { ...auth.headers, 'content-type': 'application/json' },
-  body: JSON.stringify({ conversationId: profileOnlyConversation.id, body: 'caption',
-    attachmentIds: [outboundAttachment.id], clientRequestId: 'web-device-mixed-payload-0001' }),
-}), workerEnv, {});
-assert.equal(mixedDevicePayload.status, 400);
-assert.equal((await mixedDevicePayload.json()).error, 'invalid_device_mixed_payload');
-const secondOutboundForm = new FormData();
-secondOutboundForm.append('file', new File([new Uint8Array([1, 2])], 'outbound-second.bin', {
-  type: 'application/octet-stream',
-}));
-const secondOutboundStage = await worker.fetch(new Request('https://message.example.com/api/files', {
-  method: 'POST', headers: { ...auth.headers }, body: secondOutboundForm,
-}), workerEnv, {});
-assert.equal(secondOutboundStage.status, 201);
-const secondOutboundAttachment = (await secondOutboundStage.json()).attachment;
+const deviceCaptionFile = await stageOutbound('caption-one.bin', new Uint8Array([3]));
+const deviceSecondFile = await stageOutbound('caption-two.bin', new Uint8Array([4, 5]));
 const multipleDeviceAttachments = await worker.fetch(new Request('https://message.example.com/api/messages/send', {
   method: 'POST',
   headers: { ...auth.headers, 'content-type': 'application/json' },
-  body: JSON.stringify({ conversationId: profileOnlyConversation.id, body: '',
-    attachmentIds: [outboundAttachment.id, secondOutboundAttachment.id],
+  body: JSON.stringify({ conversationId: profileOnlyConversation.id, body: 'caption',
+    attachmentIds: [deviceCaptionFile.id, deviceSecondFile.id],
     clientRequestId: 'web-device-multiple-files-0001' }),
 }), workerEnv, {});
-assert.equal(multipleDeviceAttachments.status, 400);
-assert.equal((await multipleDeviceAttachments.json()).error, 'invalid_device_attachment_count');
-assert.equal(database.prepare('SELECT state FROM attachments WHERE id = ?')
-  .get(secondOutboundAttachment.id).state, 'staged');
+assert.equal(multipleDeviceAttachments.status, 202);
+assert.deepEqual(database.prepare('SELECT state FROM attachments WHERE id IN (?, ?)')
+  .all(deviceCaptionFile.id, deviceSecondFile.id).map((row) => row.state), ['queued', 'queued']);
 const outboundSend = await worker.fetch(new Request('https://message.example.com/api/messages/send', {
   method: 'POST',
   headers: { ...auth.headers, 'content-type': 'application/json' },

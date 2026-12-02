@@ -2330,7 +2330,8 @@ def capture_picture(desktop, driver, window_id, tree, target, request, md5=None)
 
 def fetch(request, config):
     """Fetches the last image, sticker or named file of a chat and stages it for upload. A QQ picture already in the
-    client's cache, and a file WeChat already downloaded, are taken from there; otherwise the chat is opened (which
+    client's cache, a WeChat picture on disk, and a file WeChat already downloaded, are taken from there; otherwise
+    the chat is opened (which
     marks it read), images and stickers come from the client's download (QQ) or a screenshot, and files are saved
     through the client's 另存为."""
     driver, kind = request.get("driver"), request.get("kind")
@@ -2363,6 +2364,13 @@ def fetch(request, config):
                 if request.get("open") is False:
                     return {"ok": False, "error": "media_not_on_node"}
                 picture = {"md5": found.get("md5")} if found.get("md5") else {}
+            if driver == "wechat" and listed and state.get("wechatKeys"):
+                # WeChat keeps every received picture's thumbnail, and the original once downloaded, on disk.
+                try:
+                    picture = desktop.store({"op": "message_picture", "keys": state["wechatKeys"], "id": listed.group(1)},
+                                            WECHAT_STORE)
+                except AdapterError:
+                    picture = {}
             if picture.get("path"):
                 return {"ok": True, "attachment": stage_cached_picture(desktop, request, picture)}
             if request.get("open") is False:
