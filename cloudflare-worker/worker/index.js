@@ -2604,6 +2604,20 @@ function isMentionableGroup(conversation) {
   return conversation.conversation_type === "group" && (conversation.connector_kind === "qq" || conversation.connector_kind === "wechat");
 }
 
+const SELF_REPORTING_KINDS = new Set(["qq", "wechat"]);
+
+async function connectorSelf(env, connectorId, conversationId) {
+  // The account's name can differ per group (a group card), so the same conversation comes first, then a direct chat.
+  const latest = (where, ...binds) => env.DB.prepare(`
+    SELECT sender_id, sender_name FROM messages
+    WHERE direction = 'outbound' AND connector_id = ? AND created_by IS NULL AND sender_id IS NOT NULL ${where}
+    ORDER BY occurred_at DESC LIMIT 1
+  `).bind(connectorId, ...binds).first();
+  return await latest("AND conversation_id = ?", conversationId)
+    || await latest("AND json_extract(metadata_json, '$.conversationType') = 'direct'")
+    || await latest("");
+}
+
 async function queueOutbound(env, input, retryDepth = 0) {
   const body = String(input.body || "").replace(/\u0000/g, "").trim();
   const attachmentIds = input.attachmentIds.map(String);
@@ -2790,6 +2804,12 @@ async function queueOutbound(env, input, retryDepth = 0) {
   }
   const messageId = crypto.randomUUID();
   const commandId = crypto.randomUUID();
+  // The owner's sends show as the account the client reports for its own messages, so they match the ones sent
+  // from the phone; the agent keeps its own name.
+  const self = !String(input.userId).startsWith("agent:") && SELF_REPORTING_KINDS.has(conversation.connector_kind)
+    ? await connectorSelf(env, conversation.connector_id, input.conversationId) : null;
+  const senderId = self?.sender_id || input.userId;
+  const senderName = String(self?.sender_name || input.userName).slice(0, 200);
   const messageInsert = input.leaseGuard
     ? env.DB.prepare(`
       INSERT INTO messages (
@@ -2804,16 +2824,16 @@ async function queueOutbound(env, input, retryDepth = 0) {
           AND q.lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
           AND COALESCE(json_extract(source_message.metadata_json, '$.presentation'), '') != 'system'
       )
-    `).bind(messageId, input.conversationId, conversation.connector_id, input.userId,
-      input.userName.slice(0, 200), body, files.length ? "mixed" : "text", stamp, input.userId, stamp,
+    `).bind(messageId, input.conversationId, conversation.connector_id, senderId,
+      senderName, body, files.length ? "mixed" : "text", stamp, input.userId, stamp,
       input.leaseGuard.messageId, input.leaseGuard.leaseToken, input.leaseGuard.consumerId)
     : env.DB.prepare(`
       INSERT INTO messages (
         id, conversation_id, connector_id, external_id, direction, sender_id, sender_name, body,
         content_type, delivery_state, metadata_json, occurred_at, created_by, created_at
       ) VALUES (?, ?, ?, NULL, 'outbound', ?, ?, ?, ?, ?, '{}', ?, ?, ?)
-    `).bind(messageId, input.conversationId, conversation.connector_id, input.userId,
-      input.userName.slice(0, 200), body, files.length ? "mixed" : "text", emailDelivery ? "uncertain" : "queued", stamp, input.userId, stamp);
+    `).bind(messageId, input.conversationId, conversation.connector_id, senderId,
+      senderName, body, files.length ? "mixed" : "text", emailDelivery ? "uncertain" : "queued", stamp, input.userId, stamp);
   const statements = [
     messageInsert,
     env.DB.prepare(`
