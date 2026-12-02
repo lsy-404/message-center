@@ -59,6 +59,7 @@ OUTGOING_KEEP_S = 24 * 3600
 FILE_SEND_WAIT_S = 90
 CONFIG_PATH = os.path.splitext(os.path.abspath(__file__))[0] + ".json"
 QQ_STORE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qq_store.py")
+WECHAT_STORE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wechat_store.py")
 STATE_BASE = os.path.splitext(os.path.abspath(__file__))[0]
 
 APPS = {
@@ -371,10 +372,11 @@ class Desktop:
         width = int.from_bytes(png[16:20], "big")
         return png, (int(match.group(1)), int(match.group(2)), width / max(1, int(match.group(3))))
 
-    def store(self, payload):
-        """Runs qq_store.py inside the container on `payload` and returns its JSON result."""
+    def store(self, payload, script=QQ_STORE):
+        """Runs a store script (qq_store.py or wechat_store.py) inside the container on `payload` and returns its JSON
+        result."""
         try:
-            with open(QQ_STORE, encoding="utf-8") as handle:
+            with open(script, encoding="utf-8") as handle:
                 source = handle.read() + "\nmain(__import__('json').loads({!r}))\n".format(json.dumps(payload))
             result = subprocess.run([self.docker, "exec", "-i", self.name, "python3", "-"], input=source.encode("utf-8"),
                                     capture_output=True, timeout=60, check=True)
@@ -1111,12 +1113,16 @@ def scan(request, config):
         tree = desktop.tree(window_id)
         rows = main_rows(driver, tree) or []
     account = str(request.get("account") or "")
-    # QQ's own database gives every chat's messages in full, with sender and time, folded chats included.
-    feed = qq_store_feed(desktop, state, account, cursor.get("qq"), limit, [
-        r["name"] for r in rows if r["name"] not in AGGREGATES[driver]
-        and now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0) > AVATAR_REFRESH_MS
-    ]) if driver == "qq" else None
-    qq_cursor = (feed.get("start") or cursor.get("qq")) if feed else cursor.get("qq")
+    # The client's own database gives every chat's messages in full, with sender and time, folded chats included.
+    if driver == "qq":
+        feed = qq_store_feed(desktop, state, account, cursor.get(driver), limit, [
+            r["name"] for r in rows if r["name"] not in AGGREGATES[driver]
+            and now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0) > AVATAR_REFRESH_MS
+        ])
+    else:
+        feed = wechat_store_feed(desktop, state, cursor.get(driver), limit,
+                                 [r["name"] for r in rows if r["name"] not in AGGREGATES[driver]])
+    store_cursor = (feed.get("start") or cursor.get(driver)) if feed else cursor.get(driver)
     pictures_due = any(r.get("bounds") and not r["unread"] and r["name"] not in AGGREGATES[driver] and
                        now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0)
                        > AVATAR_REFRESH_MS for r in rows)
@@ -1129,15 +1135,18 @@ def scan(request, config):
         # The list is as last read, so only the database's new messages go out, without re-reading the list.
         messages = []
         if feed and feed["messages"]:
-            messages = qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now)
-            qq_cursor = feed_cursor(qq_cursor, feed["messages"])
-            prefetch_pictures(desktop, state, feed["messages"], now, started)
-        sender_avatars = qq_sender_avatars(state, messages, now, started) if messages else []
+            messages = feed_events(driver, feed, owner, state, {r["name"]: r for r in rows}, now)
+            store_cursor = feed_cursor(store_cursor, feed["messages"])
+            if driver == "qq":
+                prefetch_pictures(desktop, state, feed["messages"], now, started)
+        sender_avatars = qq_sender_avatars(state, messages, now, started) if messages and driver == "qq" else []
         remember_settings(state, feed)
         quiet = settings_profiles(state, APPS[driver]["prefix"], [])
-        quiet += qq_missing_avatars(state, feed, quiet, now, started)
+        if driver == "qq":
+            quiet += qq_missing_avatars(state, feed, quiet, now, started)
         save_state(state)
-        return {"ok": True, "sourceReadStatus": "complete", "health": "online", "cursor": dict(cursor, qq=qq_cursor),
+        return {"ok": True, "sourceReadStatus": "complete", "health": "online",
+                "cursor": dict(cursor, **{driver: store_cursor}),
                 "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "active": True,
                 "more": bool(feed and feed["more"])}
     if driver == "qq":
@@ -1170,13 +1179,14 @@ def scan(request, config):
     messages, profiles, more = [], [], False
     latest_at, avatar_fetches = {}, 0
     if feed:
-        for message in qq_feed_events(feed, account, owner, state, {r["name"]: r for r in rows}, now):
+        for message in feed_events(driver, feed, owner, state, {r["name"]: r for r in rows}, now):
             messages.append(message)
             stamp = int(datetime.datetime.fromisoformat(message["occurredAt"].replace("Z", "+00:00")).timestamp() * 1000)
             latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
-        qq_cursor = feed_cursor(qq_cursor, feed["messages"])
+        store_cursor = feed_cursor(store_cursor, feed["messages"])
         more = bool(feed["more"])
-        prefetch_pictures(desktop, state, feed["messages"], now, started)
+        if driver == "qq":
+            prefetch_pictures(desktop, state, feed["messages"], now, started)
     contacts = (feed or {}).get("chats") or {}
     for row in rows:
         if row["name"] in AGGREGATES[driver] or not row["preview"]:
@@ -1194,7 +1204,7 @@ def scan(request, config):
         traits = row_traits(row)
         changed = previous is None or previous.get("p") != fingerprint or unread > previous.get("u", 0)
         picture = pictures.avatar(row["bounds"]) if pictures and wants_avatar(row) else None
-        if contact and avatar_fetches < 8 and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
+        if driver == "qq" and contact and avatar_fetches < 8 and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
             avatar_fetches += 1
             picture = qq_avatar(contact["kind"], contact["peer"] if group else contact["uin"])
         if not changed and previous.get("s") == traits and picture is None:
@@ -1260,10 +1270,6 @@ def scan(request, config):
         reported[conversation] = count
     # The latest full picture of which chats are muted stays in the state until every change has gone out.
     remember_settings(state, feed)
-    if driver == "wechat":
-        # WeChat's mute state is read from each row as it shows; a chat with new messages comes to the top.
-        state.pop("quiet", None)
-        state.pop("sweptAt", None)
     profiles += settings_profiles(state, prefix, profiles)
     if driver == "qq":
         profiles += qq_missing_avatars(state, feed, profiles, now, started)
@@ -1272,7 +1278,7 @@ def scan(request, config):
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
             "cursor": {"chats": dict(kept), "folder": folder_state, "full": now, "a": aggregate_print if readable else None,
-                       "qq": qq_cursor},
+                       driver: store_cursor},
             "messages": messages, "conversationProfiles": profiles, "senderAvatars": sender_avatars, "active": True,
             "more": more}
 
@@ -2102,18 +2108,42 @@ def qq_store_feed(desktop, state, account, after, limit, names):
         return None
 
 
-def qq_feed_events(feed, account, owner, state, rows_by_name, now):
-    """The event for each message of the feed in a chat the client names, oldest first. A message this adapter sent
-    itself is left out. Pictures stay in the client's cache and on QQ's media server, fetched by message id on
-    request, so scans upload none."""
-    prefix = APPS["qq"]["prefix"]
+def wechat_store_feed(desktop, state, after, limit, names):
+    """WeChat's own databases read through wechat_store.py's "recent" op, with the database keys found in the
+    client's memory once and kept until they stop opening the databases. None when the databases cannot be read; the
+    scan then reads previews only."""
+    try:
+        for _ in range(2):
+            if not state.get("wechatKeys"):
+                found = desktop.store({"op": "keys"}, WECHAT_STORE)
+                if not found.get("keys"):
+                    raise AdapterError(found.get("error") or "key_not_found")
+                state["wechatKeys"] = found["keys"]
+            result = desktop.store({"op": "recent", "keys": state["wechatKeys"], "after": after, "limit": limit,
+                                    "names": names}, WECHAT_STORE)
+            if result.get("error") != "key_rejected":
+                if result.get("error"):
+                    raise AdapterError(result["error"])
+                return result
+            state.pop("wechatKeys", None)
+        raise AdapterError("key_rejected")
+    except AdapterError as error:
+        print("wechat_store_failed {}".format(error), file=sys.stderr)
+        return None
+
+
+def feed_events(driver, feed, owner, state, rows_by_name, now):
+    """The event for each message of a store feed in a chat the client names, oldest first. A message this adapter
+    sent itself is left out. Pictures stay in the client's cache (and on QQ's media server), fetched on request, so
+    scans upload none."""
+    prefix = APPS[driver]["prefix"]
     events = []
     for item in feed["messages"]:
         chat = item["chat"]
         if not chat or not chat["name"] or not (item["text"] or item["pictures"]):
             continue
         conversation = "{}-{}".format(prefix, digest(chat["name"]))
-        own = item["uin"] == account
+        own = item["own"]
         if own and own_echo(state, conversation, [item["text"]], now):
             continue
         row = rows_by_name.get(chat["name"])
@@ -2136,7 +2166,7 @@ def qq_feed_events(feed, account, owner, state, rows_by_name, now):
             "placement": "folded" if folded else (row["placement"] if row else "unknown"),
         }
         if item["uin"] and item["uin"] != "0":
-            message["senderId"] = "qq-" + item["uin"]
+            message["senderId"] = "{}-{}".format(driver, item["uin"])
         if item["reply"]:
             message["reply"] = {"sourceText": item["reply"][:4000], "sourceTextTruncated": len(item["reply"]) > 4000,
                                 "sourceExpired": False}

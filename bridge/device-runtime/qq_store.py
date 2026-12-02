@@ -380,7 +380,8 @@ def recent(key, own_uin, after, names, limit, masks=False):
         contact = by_peer.get((kind, row.get("peer")))
         decoded = decode_message(bytes.fromhex(row["body"]), own_uin) if row.get("body") else None
         listed.append({"id": str(row["id"]), "time": int(row["t"]), "chat": chat(contact) if contact else None,
-                       "uin": str(row.get("uin") or ""), "name": clean_name(row.get("card") or row.get("nick")),
+                       "uin": str(row.get("uin") or ""), "own": str(row.get("uin") or "") == str(own_uin),
+                       "name": clean_name(row.get("card") or row.get("nick")),
                        "notice": bool(decoded and decoded["notice"]) or row.get("mt") == GRAY_TIP_MESSAGE,
                        "text": decoded["text"] if decoded else "", "pictures": decoded["pictures"] if decoded else [],
                        "reply": decoded["reply"] if decoded else None,
