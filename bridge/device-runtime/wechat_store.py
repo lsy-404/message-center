@@ -11,9 +11,13 @@ reads one JSON object from stdout. It needs only the standard library (zstd incl
   ``kind``, ``peer``), whether more follow, and the chat for each of ``names``: ``{"messages": [...], "more",
   "chats": {name: {...}}}``. Without a cursor it returns ``"start"``, a cursor at the newest message, and no
   messages. ``"unread"`` is every chat's unread count, ``"muted"`` whether each group chat is kept quiet, ``"folded"``
-  whether it sits in 折叠的群聊, and ``"everyone"`` every chat by name.
+  whether it sits in 折叠的群聊, and ``"everyone"`` every chat by name;
+- ``{"op": "avatars", "keys": {...}, "users": [...]}`` returns each user's (or group's) profile picture as
+  ``{"avatars": {user: {"data": base64} | {"url": ...}}}``: the client's own copy from ``head_image.db`` when it has
+  one, else the picture's address on WeChat's CDN from ``contact.db``.
 """
 
+import base64
 import compression.zstd
 import glob
 import hashlib
@@ -44,6 +48,8 @@ PLACEHOLDERS = {IMAGE: "[图片]", VOICE: "[语音]", CARD: "[名片]", VIDEO: "
 APP_LABELS = {5: "链接", 6: "文件", 19: "聊天记录", 24: "笔记", 33: "小程序", 36: "小程序", 3: "音乐", 4: "视频",
               51: "视频号", 2000: "转账", 2001: "微信红包"}
 APP_STICKER = 8
+USER_NAME = re.compile(r"^[A-Za-z0-9_@.\-]{3,64}$")
+MAX_AVATARS = 50
 GROUP_SENDER = re.compile(r"^([A-Za-z0-9_@.\-]{3,64}):\n", re.S)
 
 
@@ -388,10 +394,33 @@ def recent(keys, after, names, limit):
             "folded": folded, "everyone": everyone}
 
 
+def avatars(keys, users):
+    folder, _ = storage()
+    users = [user for user in dict.fromkeys(users) if isinstance(user, str) and USER_NAME.match(user)][:MAX_AVATARS]
+    if not users:
+        return {"avatars": {}}
+    listed = ", ".join("'{}'".format(user) for user in users)
+    images = {row["username"]: row["image"] for row in query(
+        folder, keys, "head_image/head_image.db",
+        "SELECT username, hex(image_buffer) AS image FROM head_image WHERE username IN ({});".format(listed))}
+    urls = {row["username"]: row["url"] for row in query(
+        folder, keys, "contact/contact.db",
+        "SELECT username, small_head_url AS url FROM contact WHERE username IN ({});".format(listed))}
+    found = {}
+    for user in users:
+        if images.get(user):
+            found[user] = {"data": base64.b64encode(bytes.fromhex(images[user])).decode("ascii")}
+        elif urls.get(user):
+            found[user] = {"url": urls[user]}
+    return {"avatars": found}
+
+
 def main(request):
     try:
         if request.get("op") == "keys":
             result = find_keys()
+        elif request.get("op") == "avatars":
+            result = avatars(request.get("keys") or {}, request.get("users") or [])
         elif request.get("op") == "recent":
             result = recent(request.get("keys") or {}, request.get("after"), request.get("names") or [],
                             max(1, min(int(request.get("limit") or 20), 100)))

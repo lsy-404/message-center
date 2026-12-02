@@ -39,8 +39,8 @@ AVATAR_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 MAX_PROFILES = 20
 # A picture missing from the client's cache costs opening its chat, so a scan opens a few and leaves the rest to the
 # next one or to 取回.
-QQ_AVATARS_PER_SCAN = 8
-QQ_AVATAR_WINDOW_S = 20
+AVATARS_PER_SCAN = 8
+AVATAR_WINDOW_S = 20
 QQ_LOAD_WAIT_S = 6
 # Pictures start only this many seconds into a scan, inside the runtime's 60-second scan limit.
 PICTURE_CACHE_BYTES = 2 * 1024 ** 3
@@ -127,7 +127,6 @@ WECHAT_MUTED = "消息免打扰"
 WECHAT_UNREAD = re.compile(r"^\[(\d+)条\]\s*")
 QQ_UNREAD = re.compile(r"^(\d+)条未读$")
 QQ_MUTED = "免打扰"
-QQ_MEMBER_COUNT = re.compile(r"\s*\(\d+人\)$")
 TIME_LABEL = re.compile(r"^(\d{1,4}[:/]\d{1,2}(/\d{1,2})?|昨天|前天|星期.)")
 # Row-level markers the client prints in front of a preview; they describe the row, not the message.
 # A muted chat's row counts what it has not shown: [4条] name: text.
@@ -909,21 +908,27 @@ def settings_profiles(state, prefix, profiles):
     return changed
 
 
-def qq_missing_avatars(state, feed, profiles, now, started):
-    """Avatar profiles for known QQ chats off the visible list whose picture is missing or stale, a few per scan."""
+def missing_avatars(driver, desktop, state, feed, profiles, now, started):
+    """Avatar profiles for known chats whose picture is missing or stale, a few per scan: QQ's from its avatar service,
+    WeChat's from its own databases."""
     everyone = (feed or {}).get("everyone") or {}
     covered = {p["conversationExternalId"] for p in profiles if p.get("avatarBase64")}
     budget = 120_000 - sum(len(p.get("avatarBase64", "")) for p in profiles)
-    out = []
+    due = []
     for conversation, known in sorted(state["conversations"].items(), key=lambda item: -item[1].get("at", 0)):
-        if len(out) >= QQ_AVATARS_PER_SCAN or len(profiles) + len(out) >= MAX_PROFILES or budget <= 0 \
-                or time.monotonic() - started > QQ_AVATAR_WINDOW_S:
+        if len(due) >= AVATARS_PER_SCAN or len(profiles) + len(due) >= MAX_PROFILES:
             break
         chat = everyone.get(clean_name(known.get("name")))
-        if not chat or conversation in covered or now - state["avatars"].get(conversation, 0) <= AVATAR_REFRESH_MS:
-            continue
+        if chat and conversation not in covered and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
+            due.append((conversation, chat))
+    pictures = wechat_avatars(desktop, state, [chat["peer"] for _, chat in due]) if driver == "wechat" and due else {}
+    out = []
+    for conversation, chat in due:
+        if budget <= 0 or time.monotonic() - started > AVATAR_WINDOW_S:
+            break
         state["avatars"][conversation] = now
-        picture = qq_avatar(chat["kind"], chat["peer"] if chat["kind"] == "group" else chat["uin"])
+        picture = qq_avatar(chat["kind"], chat["peer"] if chat["kind"] == "group" else chat["uin"]) \
+            if driver == "qq" else pictures.get(chat["peer"])
         if picture is None:
             continue
         encoded = base64.b64encode(picture).decode("ascii")
@@ -1034,60 +1039,6 @@ def rows_known(driver, rows, seen, folder_seen):
     return True
 
 
-class RowPictures:
-    """Chat-list row avatars cut from one screenshot taken while the main chat list is on screen. Every row draws its
-    avatar at the same place, so the place is learned from the rows whose avatar stands out from the row background
-    and used for all of them, including avatars with a light background."""
-
-    def __init__(self, desktop, window_id, rows):
-        right = max((r["bounds"]["x"] + 90 for r in rows if r.get("bounds")), default=0)
-        self.shot, self.box = None, None
-        if right:
-            png, (self.left, self.top, self.scale) = desktop.screenshot(window_id)
-            self.rows, self.bpp = png_left_columns(png, int((right - self.left) * self.scale))
-            self.shot = True
-            boxes = [box for box in (self.ink_box(r.get("bounds")) for r in rows) if box]
-            if boxes:
-                self.box = max(set(boxes), key=boxes.count)
-
-    def origin(self, bounds):
-        return int((bounds["x"] - self.left) * self.scale), int((bounds["y"] - self.top) * self.scale)
-
-    def ink_box(self, bounds):
-        """(dx, dy, size) of a square of ink at the row's left end, relative to the row, or None."""
-        if not self.shot or not bounds:
-            return None
-        bpp, scale = self.bpp, self.scale
-        x0, y0 = self.origin(bounds)
-        x1, y1 = x0 + int(80 * scale), min(len(self.rows), y0 + int(bounds["h"] * scale))
-        if y0 < 0 or y1 - y0 < 16:
-            return None
-        background = self.rows[y0 + 2][(x0 + 2) * bpp:(x0 + 2) * bpp + 3]
-        inked = [(x, y) for y in range(y0, y1) for x in range(x0, x1)
-                 if max(abs(a - b) for a, b in zip(self.rows[y][x * bpp:x * bpp + 3], background)) > 24]
-        if len(inked) < 200:
-            return None
-        # The avatar is the first run of inked columns; the name's text starts after a gap.
-        columns = sorted({x for x, _ in inked})
-        right = next((a for a, b in zip(columns, columns[1:]) if b - a > 3), columns[-1])
-        avatar = [(x, y) for x, y in inked if x <= right]
-        left, top = columns[0], min(y for _, y in avatar)
-        width, height = right - left + 1, max(y for _, y in avatar) - top + 1
-        if abs(width - height) > 2 or not 20 <= width <= 72:
-            return None
-        return left - x0, top - y0, min(width, height)
-
-    def avatar(self, bounds):
-        if not self.shot or not self.box or not bounds:
-            return None
-        dx, dy, size = self.box
-        x0, y0 = self.origin(bounds)
-        left, top, bpp = x0 + dx, y0 + dy, self.bpp
-        if top < 0 or top + size > len(self.rows):
-            return None
-        return png_encode([row[left * bpp:(left + size) * bpp] for row in self.rows[top:top + size]], size, bpp)
-
-
 def scan(request, config):
     started = time.monotonic()
     driver = request.get("driver")
@@ -1123,7 +1074,7 @@ def scan(request, config):
         feed = wechat_store_feed(desktop, state, cursor.get(driver), limit,
                                  [r["name"] for r in rows if r["name"] not in AGGREGATES[driver]])
     store_cursor = (feed.get("start") or cursor.get(driver)) if feed else cursor.get(driver)
-    pictures_due = any(r.get("bounds") and not r["unread"] and r["name"] not in AGGREGATES[driver] and
+    pictures_due = driver == "qq" and any(r.get("bounds") and not r["unread"] and r["name"] not in AGGREGATES[driver] and
                        now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0)
                        > AVATAR_REFRESH_MS for r in rows)
     unread_moved = any(
@@ -1139,11 +1090,10 @@ def scan(request, config):
             store_cursor = feed_cursor(store_cursor, feed["messages"])
             if driver == "qq":
                 prefetch_pictures(desktop, state, feed["messages"], now, started)
-        sender_avatars = qq_sender_avatars(state, messages, now, started) if messages and driver == "qq" else []
+        sender_avatars = sender_pictures(driver, desktop, state, messages, now, started) if messages else []
         remember_settings(state, feed)
         quiet = settings_profiles(state, APPS[driver]["prefix"], [])
-        if driver == "qq":
-            quiet += qq_missing_avatars(state, feed, quiet, now, started)
+        quiet += missing_avatars(driver, desktop, state, feed, quiet, now, started)
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online",
                 "cursor": dict(cursor, **{driver: store_cursor}),
@@ -1153,16 +1103,6 @@ def scan(request, config):
         desktop.activate(window_id)
         tree = qq_scroll_top(desktop, window_id, tree)
         rows = qq_mark_pinned(desktop, window_id, main_rows(driver, tree) or [], qq_open_chat(tree))
-
-    on_screen = {id(r) for r in rows if r.get("bounds")}
-
-    def wants_avatar(row):
-        # An unread badge sits on WeChat's avatars, so pictures are taken from read rows.
-        key = "{}-{}".format(APPS[driver]["prefix"], digest(row["name"]))
-        return (id(row) in on_screen and not row["unread"] and row["name"] not in AGGREGATES[driver]
-                and now - state["avatars"].get(key, 0) > AVATAR_REFRESH_MS)
-    pictures = RowPictures(desktop, window_id, [r for r in rows if wants_avatar(r)]) \
-        if driver != "qq" and any(wants_avatar(r) for r in rows) else None
 
     aggregate = next((r for r in rows if r["name"] == APPS[driver]["folder"]), None)
     aggregate_print = folder_print(aggregate) if aggregate else None
@@ -1203,7 +1143,7 @@ def scan(request, config):
             row["pinned"] = bool(previous and len(previous.get("s") or "") > 1 and previous["s"][1] == "1")
         traits = row_traits(row)
         changed = previous is None or previous.get("p") != fingerprint or unread > previous.get("u", 0)
-        picture = pictures.avatar(row["bounds"]) if pictures and wants_avatar(row) else None
+        picture = None
         if driver == "qq" and contact and avatar_fetches < 8 and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
             avatar_fetches += 1
             picture = qq_avatar(contact["kind"], contact["peer"] if group else contact["uin"])
@@ -1271,9 +1211,8 @@ def scan(request, config):
     # The latest full picture of which chats are muted stays in the state until every change has gone out.
     remember_settings(state, feed)
     profiles += settings_profiles(state, prefix, profiles)
-    if driver == "qq":
-        profiles += qq_missing_avatars(state, feed, profiles, now, started)
-    sender_avatars = qq_sender_avatars(state, messages, now, started) if driver == "qq" else []
+    profiles += missing_avatars(driver, desktop, state, feed, profiles, now, started)
+    sender_avatars = sender_pictures(driver, desktop, state, messages, now, started)
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
@@ -2070,6 +2009,7 @@ def https_get(url, limit, timeout=10):
     return None
 
 
+WECHAT_AVATAR_URL = re.compile(r"^https://wx\.qlogo\.cn/")
 QQ_AVATAR_URLS = {"group": "https://p.qlogo.cn/gh/{0}/{0}/100", "direct": "https://q.qlogo.cn/headimg_dl?dst_uin={0}&spec=100"}
 MAX_SENDER_AVATAR_BATCH = 100_000
 
@@ -2189,23 +2129,50 @@ def feed_cursor(previous, items):
     return [last, sorted(set(earlier) | {item["id"] for item in items if item["time"] == last})[-50:]]
 
 
-def qq_sender_avatars(state, messages, now, started):
-    """Profile pictures for the senders of `messages` not refreshed within a week, from QQ's avatar service, a few per
-    scan and only while the scan has time left."""
+def sender_pictures(driver, desktop, state, messages, now, started):
+    """Profile pictures for the senders of `messages` not refreshed within a week, a few per scan and only while the
+    scan has time left: QQ's from its avatar service, WeChat's from its own databases."""
     refreshed = state.setdefault("senders", {})
+    prefix = driver + "-"
+    due = [sender for sender in dict.fromkeys(m["senderId"] for m in messages if m.get("senderId"))
+           if sender.startswith(prefix) and now - refreshed.get(sender, 0) >= AVATAR_REFRESH_MS][:10]
+    pictures = wechat_avatars(desktop, state, [sender[len(prefix):] for sender in due]) if driver == "wechat" and due else {}
     out, size = [], 0
-    for sender in dict.fromkeys(m["senderId"] for m in messages if m.get("senderId")):
-        if len(out) >= 10 or time.monotonic() - started > 45:
+    for sender in due:
+        if time.monotonic() - started > 45:
             break
-        if now - refreshed.get(sender, 0) < AVATAR_REFRESH_MS:
-            continue
-        data = qq_avatar("direct", sender[len("qq-"):])
+        data = qq_avatar("direct", sender[len(prefix):]) if driver == "qq" else pictures.get(sender[len(prefix):])
+        if driver == "wechat":
+            refreshed[sender] = now
         if data is None or size + len(data) > MAX_SENDER_AVATAR_BATCH:
             continue
         size += len(data)
         refreshed[sender] = now
         out.append({"senderId": sender, "avatarBase64": base64.b64encode(data).decode("ascii")})
     return out
+
+
+def wechat_avatars(desktop, state, users):
+    """Each user's (or group's) profile picture as image bytes: WeChat's own copy in its database, else the picture
+    on WeChat's CDN at the address the database gives."""
+    if not users or not state.get("wechatKeys"):
+        return {}
+    try:
+        result = desktop.store({"op": "avatars", "keys": state["wechatKeys"], "users": users}, WECHAT_STORE)
+    except AdapterError:
+        return {}
+    pictures = {}
+    for user, entry in (result.get("avatars") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("data"):
+            data = base64.b64decode(entry["data"])
+        else:
+            url = re.sub(r"^http://", "https://", str(entry.get("url") or ""))
+            data = https_get(url, 64 * 1024, timeout=5) if WECHAT_AVATAR_URL.match(url) else None
+        if data and data[:3] in (b"\xff\xd8\xff", b"\x89PN"):
+            pictures[user] = data
+    return pictures
 
 
 def stage_cached_picture(desktop, request, picture):
