@@ -1754,7 +1754,7 @@ const fetchingMessageIds = ref(new Set<string>())
 
 function canFetchMedia(message: Message, kind: string) {
   const conversation = selectedConversation.value
-  if (message.direction !== 'inbound' || message.attachments.length || !conversation) return false
+  if ((message.direction !== 'inbound' && !message.localMedia) || message.attachments.length || !conversation) return false
   if (!['image', 'sticker', 'file'].includes(kind)) return false
   if (selectedConversationConnector.value?.mode !== 'device_relay' || !connectorReachable.value) return false
   return conversation.capabilities.includes(kind === 'file' ? 'receive_files' : 'receive_images')

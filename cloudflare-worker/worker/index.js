@@ -2097,7 +2097,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
           : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
         agentRead: row.agent_state ? row.agent_state !== "pending" : null,
         attachments: displayedAttachments,
-        ...(row.direction === "inbound" && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
+        ...(clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
         ...(reply ? { reply } : {}),
         ...(row.connector_kind === "email" && metadata.email ? { email: {
           subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
@@ -3042,6 +3042,12 @@ const LOCAL_PICTURE = /\[(图片|动画表情)\]/u;
 
 // A QQ message read from the client's database (`…:m<id>`) is fetched by its own id, so it need not be the newest,
 // and a picture anywhere in its text qualifies.
+// A message the client itself reported: anything received, and the account's own messages read from the client's
+// database (sent from the phone, so their media is on the node like received media).
+function clientReported(row) {
+  return row.direction === "inbound" || (!row.created_by && exactMessageId(row.external_id));
+}
+
 function exactMessageId(externalId) {
   return /:m\d+$/.test(String(externalId || ""));
 }
@@ -3065,12 +3071,12 @@ function messageMedia(body, externalId) {
 async function requestMediaFetch(env, identity, messageId, open) {
   const row = await env.DB.prepare(`
     SELECT m.id, m.external_id AS message_external_id, m.body, m.conversation_id, m.occurred_at, m.direction,
-      c.external_id, c.connector_id,
+      m.created_by, c.external_id, c.connector_id,
       k.mode, k.state AS connector_state, k.capabilities_json
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
     JOIN connector_instances k ON k.id = c.connector_id WHERE m.id = ?
   `).bind(messageId).first();
-  if (!row || row.direction !== "inbound") return fail("message_not_found", 404);
+  if (!row || !clientReported({ ...row, external_id: row.message_external_id })) return fail("message_not_found", 404);
   const media = messageMedia(row.body, row.message_external_id);
   const capabilities = new Set(safeJson(row.capabilities_json, []));
   if (!media || row.mode !== "device_relay" ||
