@@ -250,6 +250,16 @@ def describe(kind, content, display):
     base = kind & 0xFFFFFFFF
     if base == TEXT:
         return content, None, False
+    if base == VOICE:
+        node = parse_xml(content)
+        node = node.find(".//voicemsg") if node is not None else None
+        length = int(node.get("voicelength") or 0) if node is not None and (node.get("voicelength") or "").isdigit() else 0
+        return '[语音] {}"'.format(max(1, round(length / 1000))) if length else PLACEHOLDERS[VOICE], None, False
+    if base == LOCATION:
+        node = parse_xml(content)
+        node = node.find(".//location") if node is not None else None
+        place = ((node.get("poiname") or node.get("label") or "") if node is not None else "").strip()
+        return "[位置] {}".format(place) if place else PLACEHOLDERS[LOCATION], None, False
     if base in PLACEHOLDERS:
         return PLACEHOLDERS[base], None, False
     if base == CALL:
