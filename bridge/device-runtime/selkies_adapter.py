@@ -865,7 +865,7 @@ def row_locator(driver, list_name, name, placement="normal"):
 
 
 def remember_settings(state, feed):
-    """Keeps the latest full picture of QQ's per-group settings in the state until every change has gone out."""
+    """Keeps the latest full picture of the client's per-group settings in the state until every change has gone out."""
     if isinstance((feed or {}).get("muted"), dict):
         state["quiet"] = feed["muted"]
     if isinstance((feed or {}).get("folded"), dict):
@@ -880,7 +880,7 @@ def placement_of(state, row):
 
 
 def settings_profiles(state, prefix, profiles):
-    """Profiles for chats whose mute state or 群助手 placement differs from the one last reported, within the per-scan
+    """Profiles for chats whose mute state or folder placement differs from the one last reported, within the per-scan
     profile limit; a chat `profiles` already covers gets them on that profile instead, so busy chats are not starved."""
     muted, folders = state.get("quiet") or {}, state.get("folders") or {}
     reported, placed = state.setdefault("muted", {}), state.setdefault("placed", {})
