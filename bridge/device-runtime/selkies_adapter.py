@@ -336,6 +336,17 @@ class Desktop:
         self.xdotool("key", "--clearmodifiers", keys)
 
     def write(self, text):
+        """Types ASCII and pastes anything else: `xdotool type` maps other characters to spare keycodes one at a time,
+        and Chromium-based clients such as QQ drop the characters that land on keycodes they reserve."""
+        if text.isascii():
+            self.type_keys(text)
+            return
+        self.exec("sh", "-c", 'printf %s "$1" | xclip -selection clipboard -i >/dev/null 2>&1', "sh", text)
+        self.key("ctrl+v")
+        time.sleep(0.1)
+
+    def type_keys(self, text):
+        """Key presses for every character, for fields that react to keystrokes such as a mention suggestion list."""
         self.xdotool("type", "--delay", "8", "--", text)
 
     def activate(self, window_id):
@@ -1416,9 +1427,9 @@ def type_text(desktop, driver, window_id, tree, name, body, mentions=()):
     desktop.press_to_type(node)
     for is_mention, text in mention_parts(body, mentions):
         if is_mention:
-            desktop.write("@")
+            desktop.type_keys("@")
             time.sleep(0.3)
-            desktop.write(text)
+            desktop.type_keys(text)
             pick_mention(desktop, driver, window_id, text)
             time.sleep(0.2)
             continue
@@ -1618,10 +1629,40 @@ def valid_attachments(request):
     return attachments
 
 
+def plain_draft(driver, node, draft):
+    """Whether a draft in the chat input is text alone, which can be typed back after the send; WeChat holds mentions,
+    pictures and stickers as U+FFFC objects, and QQ shows them as images inside the input."""
+    if driver == "wechat":
+        return "\ufffc" not in draft
+    return not any(n.get("role") in ("image", "img", "graphic") for n in walk(node))
+
+
+def put_back_draft(desktop, driver, window_id, name, draft):
+    """Types a draft set aside for the send back into the chat input, when the input is still empty."""
+    try:
+        tree = desktop.tree(window_id)
+        node, current = chat_input(driver, tree, name, loose=True)
+        if node is None or collapse(current):
+            return
+        type_text(desktop, driver, window_id, tree, name, draft)
+    except AdapterError as error:
+        print("draft_not_restored: {}".format(error), file=sys.stderr)
+
+
 def send(request, config):
-    """One approved send: each file, then the text. Failures before anything was sent report `dispatched: false`;
-    once something may have gone out, a result that cannot be confirmed reports neither a receipt nor
-    `dispatched: false`, which the runtime treats as uncertain and never retries on its own."""
+    """One approved send: each file, then the text. A text draft already in the chat input is set aside and typed
+    back afterwards. Failures before anything was sent report `dispatched: false`; once something may have gone out,
+    a result that cannot be confirmed reports neither a receipt nor `dispatched: false`, which the runtime treats as
+    uncertain and never retries on its own."""
+    held = []
+    try:
+        return deliver(request, config, held)
+    finally:
+        if held:
+            put_back_draft(*held[0])
+
+
+def deliver(request, config, held):
     driver = request.get("driver")
     body = request.get("body") if isinstance(request.get("body"), str) else ""
     body = body.replace("\r\n", "\n").strip()
@@ -1657,7 +1698,18 @@ def send(request, config):
         tree = open_conversation(desktop, driver, window_id, tree, name, bool(target.get("folder")))
         node, draft = chat_input(driver, tree, name, loose=True)
         if collapse(draft):
-            return refused("draft_present")
+            if not plain_draft(driver, node, draft):
+                return refused("draft_present")
+            desktop.press_to_type(node)
+            clear_input(desktop)
+
+            def emptied():
+                current = desktop.tree(window_id)
+                return None if collapse(chat_input(driver, current, name, loose=True)[1]) else current
+            tree = wait_for(emptied, 2, every=0.1)
+            if not tree:
+                return refused("draft_present")
+            held.append((desktop, driver, window_id, name, draft))
         for attachment, path in staged:
             before, as_image = send_file(desktop, driver, window_id, name, attachment, path)
             dispatched = True

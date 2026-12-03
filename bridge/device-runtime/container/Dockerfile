@@ -6,7 +6,7 @@ RUN grep -qx 'export SELKIES_ENABLE_BASIC_AUTH=true' /wechat-container-start \
  && sed -i 's/^export SELKIES_ENABLE_BASIC_AUTH=true$/export SELKIES_ENABLE_BASIC_AUTH=${SELKIES_ENABLE_BASIC_AUTH:-true}/' /wechat-container-start
 RUN rm -rf /etc/service/pipewire /etc/service/pipewire-pulse /etc/service/wireplumber
 
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm xdotool sqlcipher \
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm xdotool xclip sqlcipher \
  && npm install -g corepack@0.36.0 && corepack enable \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/mc-input
