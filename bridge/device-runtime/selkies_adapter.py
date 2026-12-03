@@ -316,6 +316,13 @@ class Desktop:
     def press(self, control):
         self.click(control["bounds"])
 
+    def press_to_type(self, control):
+        """Clicks a text field and makes sure typed keys reach it: the desktop's window manager can show a window as
+        active while the X keyboard focus stays on its wallpaper, so the window under the pointer is focused directly."""
+        self.press(control)
+        self.exec("sh", "-c", 'eval "$(xdotool getmouselocation --shell)"; '
+                              '[ "$(xdotool getwindowfocus)" = "$WINDOW" ] || xdotool windowfocus --sync "$WINDOW"')
+
     def click(self, bounds, button="left"):
         self.pointer("click", bounds["x"], bounds["y"], max(1, bounds["w"]), max(1, bounds["h"]), button)
 
@@ -456,7 +463,7 @@ def type_into(desktop, text, control=None, replace=False):
     """Types `text` where the keyboard focus is, or into `control` after clicking it, first clearing the field with
     `replace`."""
     if control is not None:
-        desktop.press(control)
+        desktop.press_to_type(control)
     if replace:
         clear_input(desktop)
     desktop.write(text)
@@ -1406,7 +1413,7 @@ def type_text(desktop, driver, window_id, tree, name, body, mentions=()):
     node, _ = chat_input(driver, tree, name, loose=True)
     if node is None or not node.get("bounds"):
         raise AdapterError("input_not_found")
-    desktop.press(node)
+    desktop.press_to_type(node)
     for is_mention, text in mention_parts(body, mentions):
         if is_mention:
             desktop.write("@")
