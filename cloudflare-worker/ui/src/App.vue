@@ -167,6 +167,7 @@ type Message = {
   email?: { subject: string, from: string, to: string, attachmentNames: string[], hasRaw: boolean }
   attachments: Attachment[]
   localMedia?: boolean
+  retryable?: boolean
 }
 
 type MailProvider = 'gmail' | 'outlook'
@@ -1760,6 +1761,24 @@ function canFetchMedia(message: Message, kind: string) {
   return conversation.capabilities.includes(kind === 'file' ? 'receive_files' : 'receive_images')
 }
 
+const retryingMessageIds = ref(new Set<string>())
+
+async function retrySend(message: Message) {
+  if (retryingMessageIds.value.has(message.id)) return
+  retryingMessageIds.value = new Set([...retryingMessageIds.value, message.id])
+  try {
+    await api(`/api/messages/${encodeURIComponent(message.id)}/retry`, { method: 'POST' })
+    notify('已重新加入发送队列')
+    await load(selectedId.value, true)
+  } catch (error) {
+    notify(`重试失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    const next = new Set(retryingMessageIds.value)
+    next.delete(message.id)
+    retryingMessageIds.value = next
+  }
+}
+
 async function fetchMedia(message: Message, quiet = false) {
   fetchingMessageIds.value = new Set([...fetchingMessageIds.value, message.id])
   try {
@@ -3214,6 +3233,13 @@ onUnmounted(() => {
                 </div>
                 <p v-if="entry.delivery || entry.aiRead" class="message-status">
                   <span v-if="entry.delivery" class="message-delivery-state" :class="`tone-${entry.delivery.tone}`"><AppIcon :name="entry.delivery.icon" :size="12" />{{ entry.delivery.label }}</span>
+                  <button
+                    v-if="entry.message.retryable"
+                    type="button"
+                    class="message-retry"
+                    :disabled="retryingMessageIds.has(entry.message.id)"
+                    @click="retrySend(entry.message)"
+                  ><AppIcon name="refresh" :size="12" />重试</button>
                   <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
                 </p>
               </div>

@@ -2099,6 +2099,8 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
         attachments: displayedAttachments,
         ...(clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
         ...(reply ? { reply } : {}),
+        ...(row.direction === "outbound" && row.delivery_state === "failed" && row.created_by &&
+          !String(row.created_by).startsWith("agent:") && row.connector_kind !== "email" ? { retryable: true } : {}),
         ...(row.connector_kind === "email" && metadata.email ? { email: {
           subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
           attachmentNames: Array.isArray(metadata.email.attachmentNames) ? metadata.email.attachmentNames.map(String) : [],
@@ -2905,6 +2907,42 @@ async function sendHumanMessage(request, env, identity) {
     replyToMessageId: body.replyToMessageId, fromAddress: body.fromAddress,
   });
   return json({ ok: true, ...result }, 202);
+}
+
+async function retryHumanSend(env, identity, messageId) {
+  if (!validId(messageId)) throw new Error("invalid_retry_request");
+  // A failed send never left the device, so it goes again under a new key, as the device ledger replays a known key.
+  const failed = await env.DB.prepare(`
+    SELECT c.id, c.connector_id FROM commands c
+    JOIN messages m ON m.id = c.message_id
+    JOIN connector_instances k ON k.id = c.connector_id
+    WHERE c.message_id = ? AND c.kind IN ('send_text', 'send_message_with_files') AND c.state = 'failed'
+      AND c.created_by = ? AND m.direction = 'outbound' AND m.delivery_state = 'failed' AND k.kind != 'email'
+    ORDER BY c.created_at DESC LIMIT 1
+  `).bind(messageId, identity.id).first();
+  if (!failed) throw new Error("message_not_retryable");
+  const commandId = crypto.randomUUID();
+  const stamp = now();
+  const queued = "EXISTS (SELECT 1 FROM commands WHERE id = ?)";
+  const [inserted] = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO commands (
+        id, connector_id, conversation_id, message_id, kind, payload_json, state,
+        idempotency_key, attempts, created_by, created_at
+      )
+      SELECT ?, c.connector_id, c.conversation_id, c.message_id, c.kind, c.payload_json, 'pending', ?, 0, ?, ?
+      FROM commands c JOIN messages m ON m.id = c.message_id
+      WHERE c.id = ? AND c.state = 'failed' AND m.delivery_state = 'failed'
+        AND NOT EXISTS (SELECT 1 FROM commands n WHERE n.message_id = c.message_id AND n.id != c.id
+          AND n.created_at >= c.created_at)
+    `).bind(commandId, `retry-${commandId}`, identity.id, stamp, failed.id),
+    env.DB.prepare(`UPDATE messages SET delivery_state = 'queued' WHERE id = ? AND ${queued}`).bind(messageId, commandId),
+    env.DB.prepare(`UPDATE attachments SET state = 'queued' WHERE message_id = ? AND ${queued}`).bind(messageId, commandId),
+  ]);
+  if (!count(inserted?.meta?.changes)) throw new Error("message_not_retryable");
+  await audit(env, identity.id, "outbound_retried", messageId, { commandId, failedCommandId: failed.id });
+  await signalCommand(env, failed.connector_id);
+  return json({ ok: true, messageId, commandId, state: "pending" }, 202);
 }
 
 async function requestPat(request, env, identity, messageId) {
@@ -3795,7 +3833,8 @@ async function appAssetResponse(request, env, assetPath) {
 function statusForError(message) {
   if (message === "request_too_large") return 413;
   if (message === "idempotency_key_conflict" || message === "idempotency_request_in_progress" ||
-      message === "inbound_file_cleanup_in_progress" || message === "conversation_already_linked") return 409;
+      message === "inbound_file_cleanup_in_progress" || message === "conversation_already_linked" ||
+      message === "message_not_retryable") return 409;
   if (message.endsWith("_not_found") || message === "conversation_not_found") return 404;
   if (message.includes("not_supported") || message.includes("not_allowed") || message === "forbidden") return 403;
   return 400;
@@ -4290,6 +4329,8 @@ export default {
       const stagedFile = url.pathname.match(/^\/api\/files\/([a-zA-Z0-9._:-]+)$/);
       if (stagedFile && request.method === "DELETE") return await discardHumanFile(env, ctx, identity, stagedFile[1]);
       if (url.pathname === "/api/messages/send" && request.method === "POST") return await sendHumanMessage(request, env, identity);
+      const retryRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/retry$/);
+      if (retryRoute && request.method === "POST") return await retryHumanSend(env, identity, retryRoute[1]);
       const patRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/pat$/);
       if (patRoute && request.method === "POST") return await requestPat(request, env, identity, patRoute[1]);
       const emailContent = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/email$/);

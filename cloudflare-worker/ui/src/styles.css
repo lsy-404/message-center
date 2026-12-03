@@ -851,6 +851,8 @@ button { color: inherit; }
 .message-status .tone-success { color: var(--success-text); }
 .message-status .tone-warning { color: var(--warning-text); font-weight: 600; }
 .message-status .tone-danger { color: var(--danger-text); font-weight: 600; }
+.message-retry { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; color: var(--accent-aa-text); background: transparent; cursor: pointer; font: inherit; }
+.message-retry:disabled { color: var(--text-tertiary); cursor: default; }
 
 .message-row.email-message { width: 100%; max-width: min(100%, 780px); }
 .email-message .message-block { flex: 1; max-width: calc(100% - 38px); }
