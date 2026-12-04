@@ -326,58 +326,6 @@ function normalizeNativeDesktop(value) {
   return value;
 }
 
-// NATIVE_DESKTOPS maps a VPC service binding name to the desktop's Selkies session token; only listed bindings are served.
-function nativeDesktops(env) {
-  const desktops = new Map();
-  const parsed = typeof env.NATIVE_DESKTOPS === "string" ? safeJson(env.NATIVE_DESKTOPS, null) : null;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return desktops;
-  for (const [name, token] of Object.entries(parsed)) {
-    if (NATIVE_DESKTOP_NAME.test(name) && typeof token === "string" && /^[A-Za-z0-9._~-]{32,512}$/.test(token) &&
-        typeof env[name]?.fetch === "function") {
-      desktops.set(name, token);
-    }
-  }
-  return desktops;
-}
-
-const NATIVE_REQUEST_HEADERS = ["accept", "accept-language", "content-type", "content-length", "range",
-  "if-none-match", "if-modified-since", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version",
-  "sec-websocket-protocol", "sec-websocket-extensions", "user-agent"];
-
-async function proxyNativeDesktop(request, env, connectorId, rest) {
-  const url = new URL(request.url);
-  if (rest === undefined) {
-    return redirect(`/native/${connectorId}/${url.search}`);
-  }
-  // The automation API stays reachable only to the device adapter, never through the browser.
-  if (/^\/(api\/pelorus|pelorus)(\/|$)/.test(rest)) return fail("native_path_not_allowed", 404);
-  const row = await env.DB.prepare("SELECT native_desktop FROM connector_instances WHERE id = ?").bind(connectorId).first();
-  const name = row?.native_desktop;
-  const token = name ? nativeDesktops(env).get(name) : null;
-  if (!token) return fail("native_desktop_not_found", 404);
-  const upgrade = (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
-  if (upgrade && !sameOrigin(request)) return fail("cross_origin_denied", 403);
-  const target = new URL(rest, "http://localhost");
-  target.search = url.search;
-  target.searchParams.set("token", token);
-  const headers = new Headers();
-  for (const header of NATIVE_REQUEST_HEADERS) {
-    const value = request.headers.get(header);
-    if (value !== null) headers.set(header, value);
-  }
-  const body = request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
-  const upstream = await env[name].fetch(new Request(target, { method: request.method, headers, body, redirect: "manual" }));
-  if (upgrade) return upstream;
-  const responseHeaders = new Headers(upstream.headers);
-  responseHeaders.delete("set-cookie");
-  responseHeaders.set("referrer-policy", "no-referrer");
-  responseHeaders.set("x-content-type-options", "nosniff");
-  responseHeaders.set("x-robots-tag", "noindex, nofollow");
-  const location = responseHeaders.get("location");
-  if (location && location.startsWith("/")) responseHeaders.set("location", `${BASE_PATH}/native/${connectorId}${location}`);
-  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: responseHeaders });
-}
-
 function canSendAttachment(capabilities, mimeType, fileName) {
   if (capabilities.has("send_files")) return true;
   const mime = String(mimeType || "").toLowerCase();
@@ -2003,14 +1951,13 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
       OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
     ORDER BY COALESCE(p.is_pinned, 0) DESC, COALESCE(c.last_message_at, c.created_at) DESC LIMIT 512
   `).all();
-  const desktops = nativeDesktops(env);
   const live = await liveSignals(env);
   const connectors = (connectorsResult.results || []).map((row) => ({
     id: row.id, kind: row.kind, channelLabel: row.channel_label || row.kind,
     accountLabel: row.account_label, displayName: row.display_name,
     note: row.note, mode: row.mode, state: liveState(row, live), capabilities: safeJson(row.capabilities_json, []),
     lastSeenAt: row.last_seen_at,
-    native: Boolean(row.native_desktop && desktops.has(row.native_desktop)),
+    native: Boolean(row.native_desktop),
     nativeDesktop: row.native_desktop || null,
     agentAccess: row.agent_access,
     filter: parseFilterSettings(row.filter_settings_json),
@@ -4278,8 +4225,6 @@ export default {
       if (request.method === "GET" && (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/vendor/fluent/") || url.pathname.startsWith("/qq-faces/"))) {
         return await appAssetResponse(request, env, url.pathname);
       }
-      const nativeDesktop = url.pathname.match(/^\/native\/([a-zA-Z0-9._:-]+)(\/.*)?$/);
-      if (nativeDesktop) return await proxyNativeDesktop(request, env, nativeDesktop[1], nativeDesktop[2]);
       const avatarDownload = url.pathname.match(
         /^\/api\/avatars\/([a-zA-Z0-9._:-]+)\/([a-zA-Z0-9._:-]+)$/,
       );

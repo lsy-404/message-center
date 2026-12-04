@@ -31,7 +31,7 @@ A connector's `id` is its `kind`, a hyphen and the account it reads: the QQ numb
 
 `receiveOnly` is optional. When `true` the connector registers only `receive_text` and `receive_images` and the runtime does not poll for commands; otherwise it also registers `send_text`, `send_files` and `send_images` and runs approved sends through the adapter. For a send with files, the runtime first downloads each file from the Worker (`GET /api/files/<id>` with the connector token) into `<mediaDirectory>/outgoing`, checks its size and SHA-256, passes the local path to the adapter, and removes the copy afterwards. A failed download is retried without anything having been sent.
 
-`nativeDesktop` is optional: the name of the Worker's VPC service binding that reaches this connector's `wechat-selkies` desktop (`^[A-Z][A-Z0-9_]{0,63}$`). The runtime validates it when it loads the configuration and sends it in `POST /api/connectors/register`. The Worker serves the desktop at `/native/<connector id>/` behind the administrator sign-in, reaching the container privately through Cloudflare Tunnel and Workers VPC, so the desktop needs no public hostname. See the Worker README for the binding and the `NATIVE_DESKTOPS` secret.
+`nativeDesktop` is optional: the name of this connector's `wechat-selkies` desktop in the devices console (`^[A-Z][A-Z0-9_]{0,63}$`). The runtime validates it when it loads the configuration and sends it in `POST /api/connectors/register`. Message Center links to the desktop at `/devices/?desktop=<name>`; the devices console serves it behind its own sign-in, reaching the container privately through Cloudflare Tunnel and Workers VPC, so the desktop needs no public hostname.
 
 ## Device adapter
 
@@ -70,24 +70,24 @@ The pointer moves the way a hand moves it. Clicks, scrolls and hovers go through
 
 The adapter reads the desktop through the container's accessibility API. WeChat exposes it by default. QQ exposes its chat list only when started with `--force-renderer-accessibility`. `/usr/bin/qq` in the stock image is a symlink to `/opt/QQ/qq`, so bind-mounting a wrapper over it would overwrite the real binary.
 
-The container runs in Selkies secure mode: a master token protects every API and stream for the adapter, and a controller session token, which the Worker adds to every request it forwards, serves the web UI's native view.
+The container runs in Selkies secure mode: a master token protects every API and stream for the adapter, and a controller session token, which the devices console adds to every request it forwards, serves the desktop view.
 
 The image is built from [`container/Dockerfile`](container/Dockerfile): upstream `ghcr.io/nickrunning/wechat-selkies:latest`, followed on every build with `--pull`, plus our own layer. The layer replaces `/usr/bin/qq` with the accessibility wrapper; lets `SELKIES_ENABLE_BASIC_AUTH` turn off the basic auth the stock start script forces on (the build fails if that line of the upstream script changes); drops the audio services, which nothing here uses; and installs `sqlcipher` (for `qq_store.py`, below), `xdotool` and the `mc-input` executor (`container/mc-input.mjs`, Node with ghost-cursor pinned by `container/pnpm-lock.yaml`): `mc-input move X Y W H`, `mc-input click X Y W H [left|right]` and `mc-input scroll X Y up|down N` on `DISPLAY :20`, exiting 2 on bad arguments and 1 when `xdotool` fails.
 
 [`container/run-container.sh`](container/run-container.sh) `<instance> <port> <wechat|qq>` rebuilds the image and recreates `selkies-<instance>` with the settings below, only when the image or the settings changed: the container carries a `mc.settings` label with a checksum of the image id, the script and the instance's files, and a running container with the same label is left as it is. A container being replaced gets 60 seconds to stop (`docker stop --time 60`, and `--stop-timeout 60` for host shutdowns), so the clients exit cleanly and keep their sessions. Adapter changes never need a new container. `DESKTOP_ROOT` (default `~/.local/share/wechat-selkies`) holds the shared `password` and `frame-ancestors` files and one folder per instance with its config volume, tokens and machine identity.
 
-Generate two random tokens (for example `openssl rand -hex 32`), keep them in mode-`0600` files, and write the session token into a tokens file inside the container's config volume, also mode `0600`: `{"<session-token>": {"role": "controller", "mk_control": true}}`. The same session token goes into the Worker's `NATIVE_DESKTOPS` secret. Then run the container with:
+Generate two random tokens (for example `openssl rand -hex 32`), keep them in mode-`0600` files, and write the session token into a tokens file inside the container's config volume, also mode `0600`: `{"<session-token>": {"role": "controller", "mk_control": true}}`. The same session token is configured in the devices console. Then run the container with:
 
 - `SELKIES_ENABLE_BASIC_AUTH=false`, `SELKIES_MASTER_TOKEN=<master-token>`, `SELKIES_TOKENS_FILE=/config/selkies-tokens.json`
-- `SELKIES_FRAME_ANCESTORS=<Message Center origin>` so only Message Center can frame the desktop
+- `SELKIES_FRAME_ANCESTORS=<devices console origin>` as the container's own framing policy; the forwarding Worker replaces the response header
 - `--cap-add SYS_PTRACE`: lets `qq_store.py` and `wechat_store.py` read the client's memory for its database keys (the kernel's Yama setting allows reading another process's memory only with this capability)
 - `SELKIES_MANUAL_RESOLUTION="true|locked"`, `SELKIES_MANUAL_WIDTH=1280`, `SELKIES_MANUAL_HEIGHT=720`: the desktop stays 1280×720 whether or not a viewer is connected and whatever the viewer's window size, so client windows and the coordinates the adapter reads never shift under a resize
-- `SELKIES_AUDIO_ENABLED=false`, `SELKIES_PRINTING_ENABLED=false` and `SELKIES_ENABLE_DUAL_MODE=false`: the native view streams over WebSockets, so the TURN server, the print queue and audio capture are not started
-- the published port bound to `127.0.0.1` only; the Worker reaches it through a Cloudflare Tunnel (`cloudflared` on the same machine, QUIC transport) and a Workers VPC HTTP service pointing at `127.0.0.1:<port>`
+- `SELKIES_AUDIO_ENABLED=false`, `SELKIES_PRINTING_ENABLED=false` and `SELKIES_ENABLE_DUAL_MODE=false`: the desktop streams over WebSockets, so the TURN server, the print queue and audio capture are not started
+- the published port bound to `127.0.0.1` only; the devices console reaches it through a Cloudflare Tunnel (`cloudflared` on the same machine, QUIC transport) and a Workers VPC HTTP service pointing at `127.0.0.1:<port>`
 - `AUTO_START_WECHAT` / `AUTO_START_QQ` set to `true` for the one client this container runs, and a non-empty `PASSWORD` (the start script still requires one)
 - one machine identity per instance that survives restarts and recreation: `--hostname`, `--mac-address` (a Realtek OUI), and a `machine-id` and DMI `product_uuid` bind-mounted read-only over `/etc/machine-id`, `/var/lib/dbus/machine-id` and `/sys/devices/virtual/dmi/id/product_uuid`. The stock image ships one machine-id for every container and Docker gives each new container a random MAC, so without these a recreated container looks like a new device to QQ and WeChat. `run-container.sh` generates them once per instance
 
-Sign each client in once in Message Center's native view. Tick QQ's 自动登录 so it signs in again after a restart; WeChat asks for a confirmation on the phone after each container restart.
+Sign each client in once in the devices console's desktop view. Tick QQ's 自动登录 so it signs in again after a restart; WeChat asks for a confirmation on the phone after each container restart.
 
 ### What is read
 
