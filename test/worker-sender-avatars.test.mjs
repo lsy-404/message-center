@@ -129,13 +129,13 @@ assert.equal(inbox.messages.length, 2)
 const avatarMessage = inbox.messages.find((message) => message.id === 'message-a')
 assert.equal(avatarMessage.body, 'body-a')
 assert.equal(avatarMessage.senderAvatarPath,
-  `/api/sender-avatars/${connectorA}/sender:shared?v=${rows[0].sha256}`)
+  `/messages/api/sender-avatars/${connectorA}/sender:shared?v=${rows[0].sha256}`)
 assert.equal(inbox.messages.find((message) => message.id === 'message-no-avatar').senderAvatarPath, null)
 const noAvatarInboxResponse = await worker.fetch(new Request(
   'https://message.example.com/api/inbox?conversationId=conversation-b', { headers: adminHeaders },
 ), env, {})
 assert.equal((await noAvatarInboxResponse.json()).messages[0].senderAvatarPath,
-  `/api/sender-avatars/${connectorB}/sender:shared?v=${rows[1].sha256}`)
+  `/messages/api/sender-avatars/${connectorB}/sender:shared?v=${rows[1].sha256}`)
 
 for (const [connectorId, conversationId, senderId, externalId] of [
   [connectorA, 'group-a', 'sender:shared', 'group-backup-a'],
@@ -156,14 +156,14 @@ const groupBackupsAResponse = await worker.fetch(new Request(
 assert.equal(groupBackupsAResponse.status, 200)
 const groupBackupsA = await groupBackupsAResponse.json()
 assert.equal(groupBackupsA.backups.find((backup) => backup.externalId === 'group-backup-a').senderAvatarPath,
-  `/api/sender-avatars/${connectorA}/sender:shared?v=${rows[0].sha256}`)
+  `/messages/api/sender-avatars/${connectorA}/sender:shared?v=${rows[0].sha256}`)
 assert.equal(groupBackupsA.backups.find((backup) => backup.externalId === 'group-backup-no-avatar').senderAvatarPath, null)
 const groupBackupsBResponse = await worker.fetch(new Request(
   `https://message.example.com/api/group-text-backups?connectorId=${encodeURIComponent(connectorB)}`,
   { headers: adminHeaders },
 ), env, {})
 assert.equal((await groupBackupsBResponse.json()).backups[0].senderAvatarPath,
-  `/api/sender-avatars/${connectorB}/sender:shared?v=${rows[1].sha256}`)
+  `/messages/api/sender-avatars/${connectorB}/sender:shared?v=${rows[1].sha256}`)
 
 const download = await worker.fetch(new Request(
   `https://message.example.com/api/sender-avatars/${connectorA}/sender:shared`,

@@ -2,7 +2,13 @@
 const PING_MS = 60_000
 const DEAD_MS = 150_000
 
-export function createLiveSignal(onChanged, url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/live`) {
+function liveUrl() {
+  const url = new URL('api/live', location.href)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.href
+}
+
+export function createLiveSignal(onChanged, url = liveUrl()) {
   let socket
   let pingTimer
   let retryTimer

@@ -31,8 +31,10 @@
 
 ## 鉴权
 
-- 网页与人工 API：`/login` 发起 OIDC Authorization Code + PKCE，身份提供方回调 `/api/auth/callback`。浏览器只保存 opaque、HttpOnly、Secure、SameSite Cookie；D1 `oidc_sessions` 保存服务端会话。会话最长 12 小时并在有效期内刷新，每次受保护请求都通过 token introspection 检查 `active`、`client_id`、`sub` 和 `roles`，仅接受 `roles` 含 `admin` 的账户。ID Token/UserInfo 的普通资料字段不用于管理授权。OIDC 配置或必需 secret 缺失时浏览器认证失败关闭。
-- OIDC 非秘密变量为 `OIDC_ISSUER`、`OIDC_CLIENT_ID` 和 `OIDC_REDIRECT_URI`；本仓库的公开配置只放 `example.com` 占位值。为实际站点在私有 `wrangler.local.jsonc` 填写自己的 issuer、客户端 ID 和精确回调 URI。身份提供方登记的客户端必须是 confidential client，认证方法为 `client_secret_basic`，精确回调 URI 为 `https://message.example.com/api/auth/callback`（生产环境替换域名）；admin-only 应用将 provider 上的 `allow_all` 设为 `false`，并确保没有非管理员账户的显式 allow assignment。`allow_all` 是应用访问策略，与 OAuth 客户端是否 confidential 是不同设置。
+- 网页、人工 API 与 OIDC 回调统一挂在 `/messages/` 下（由上游 Worker 经 service binding 转发，URL 原样保留）；Worker 生成的所有 URL 都带 `/messages`。设备 connector、`/mcp`、`/healthz` 等机器端点在未切换前仍可用不带前缀的路径；旧主机上对 `/`、`/app`、`/index.html`、`/login` 的 GET 以 308 跳转到 `OIDC_REDIRECT_URI` 所在源的 `/messages/`。
+
+- 网页与人工 API：`/login` 发起 OIDC Authorization Code + PKCE，身份提供方回调 `/messages/api/auth/callback`。浏览器只保存 opaque、HttpOnly、Secure、SameSite Cookie；D1 `oidc_sessions` 保存服务端会话。会话最长 12 小时并在有效期内刷新，每次受保护请求都通过 token introspection 检查 `active`、`client_id`、`sub` 和 `roles`，仅接受 `roles` 含 `admin` 的账户。ID Token/UserInfo 的普通资料字段不用于管理授权。OIDC 配置或必需 secret 缺失时浏览器认证失败关闭。
+- OIDC 非秘密变量为 `OIDC_ISSUER`、`OIDC_CLIENT_ID` 和 `OIDC_REDIRECT_URI`；本仓库的公开配置只放 `example.com` 占位值。为实际站点在私有 `wrangler.local.jsonc` 填写自己的 issuer、客户端 ID 和精确回调 URI。身份提供方登记的客户端必须是 confidential client，认证方法为 `client_secret_basic`，精确回调 URI 为 `https://me.example.com/messages/api/auth/callback`（生产环境替换域名）；退出登录后回到 `/messages/signed-out`；admin-only 应用将 provider 上的 `allow_all` 设为 `false`，并确保没有非管理员账户的显式 allow assignment。`allow_all` 是应用访问策略，与 OAuth 客户端是否 confidential 是不同设置。
 - `OIDC_CLIENT_SECRET` 与 `SESSION_SECRET` 是 Worker secrets，不能放入 `vars`、仓库、命令参数或日志。会话密钥独立于 OIDC 客户端密钥。Cloudflare Access 可以作为额外网络边界，但不能替代 Worker 的 OIDC 会话和管理员角色验证。
 - 设备/云 relay：生产环境使用 `CONNECTOR_TOKENS` JSON secret（`connectorId -> token`）。每个请求必须同时携带 `x-connector-id` 和该实例的 bearer，实例之间不能互相冒充。迁移期若确实只接一个实例，可同时设置 `CONNECTOR_TOKEN` 与 `LEGACY_CONNECTOR_ID`；未绑定实例的旧 token 不会被接受。
 - MCP agent：`AGENT_TOKEN` bearer。
@@ -63,7 +65,7 @@
 
 ## 手机通知（PWA + Web Push）
 
-- 网页可安装为 PWA（`manifest.webmanifest`，Service Worker `/sw.js`，仅处理 `push` 与 `notificationclick`，不缓存任何数据）。这几个静态文件与图标无需登录即可读取，其余路径照常要求管理员登录；iPhone 需 iOS 16.4+，并先“添加到主屏幕”后从图标打开。
+- 网页可安装为 PWA（`manifest.webmanifest`，Service Worker `/messages/sw.js`（作用域 `/messages/`），仅处理 `push` 与 `notificationclick`，不缓存任何数据）。这几个静态文件与图标无需登录即可读取，其余路径照常要求管理员登录；iPhone 需 iOS 16.4+，并先“添加到主屏幕”后从图标打开。
 - 在“接入管理”页顶部的“手机通知”中开启、关闭或发送测试通知。订阅保存在 `push_subscriptions`；推送服务返回 404/410 时自动删除。接口：`GET /api/push/public-key`、`GET|POST|DELETE /api/push/subscriptions`、`POST /api/push/test`。
 - 触发：新入库、未被过滤（`queue_class = 'immediate'`）、会话未免打扰的入站消息，且为私聊或触发方式为 `mention` 的群聊；邮件按私聊处理。同一会话 60 秒内至多推送一次（`push_conversation_state`），经 `ctx.waitUntil` 发送，失败只记日志。
 - 发送使用 `@pushforge/builder`（VAPID + aes128gcm，Web Crypto）。生成密钥：`pnpm exec pushforge vapid`；公钥写入 secret `VAPID_PUBLIC_KEY`，私钥 JWK（一行 JSON）写入 secret `VAPID_PRIVATE_KEY`；可选 var `VAPID_SUBJECT`（`mailto:` 或站点 URL，写在私有 `wrangler.local.jsonc`）缺省为站点源。
@@ -82,8 +84,8 @@
 
 管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每五分钟同步新来信。写邮件和回复均可选择该账户允许的发件地址。回复绑定选中的原邮件。出站目前支持纯文本，提交带附件会返回错误。界面的「已提交」表示邮箱服务已接受发信请求。
 
-- Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
-- Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。
+- Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `https://<站点域名>/messages/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
+- Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `https://<站点域名>/messages/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。
 - Worker secrets 使用 `GMAIL_MAIL_CLIENT_ID`、`GMAIL_MAIL_CLIENT_SECRET`、`OUTLOOK_MAIL_CLIENT_ID`、`OUTLOOK_MAIL_CLIENT_SECRET` 和 `MAIL_TOKEN_KEY`（32 随机字节的无填充 base64url）。为 OAuth 平台登记的 URL 需要包含站点的 HTTPS 域名。令牌加密后存入 D1，使用同一 Worker 密钥维持已有连接。
 - Outlook 优先显示 Microsoft Graph 返回的邮箱别名；管理员可以补充属于该邮箱的地址。来信有可识别的别名时，回复默认选该地址。Microsoft 最终是否保留别名取决于邮箱权限与服务行为；首次用别名应从实际收到的邮件检查 From。断开连接后停止同步，已导入邮件保留。
 

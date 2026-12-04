@@ -30,7 +30,7 @@ assert.doesNotMatch(`${workerReadme}\n${bridgeReadme}\n${JSON.stringify(wrangler
 assert.deepEqual(wrangler.vars, {
   OIDC_ISSUER: 'https://identity.example.com',
   OIDC_CLIENT_ID: 'message-center-example',
-  OIDC_REDIRECT_URI: 'https://message.example.com/api/auth/callback',
+  OIDC_REDIRECT_URI: 'https://me.example.com/messages/api/auth/callback',
 });
 
 console.log('OIDC operations configuration checks passed.');

@@ -59,8 +59,8 @@ function stateId() {
   return base64url(crypto.getRandomValues(new Uint8Array(32)));
 }
 
-function callbackUrl(origin, provider) {
-  return new URL("/api/mail/oauth/" + provider + "/callback", origin).href;
+function callbackUrl(base, provider) {
+  return base + "/api/mail/oauth/" + provider + "/callback";
 }
 
 function accountView(account) {
@@ -78,12 +78,12 @@ export async function listMailAccounts(env, ownerId) {
   return { providers, accounts: (rows.results || []).map(accountView) };
 }
 
-export async function startMailOAuth(env, ownerId, provider, origin) {
+export async function startMailOAuth(env, ownerId, provider, base) {
   const { adapter, clientId } = configOrThrow(env, provider);
   const state = stateId();
   const verifier = stateId();
   const challenge = base64url(new Uint8Array(await sha256(verifier)));
-  const url = adapter.authorizationUrl({ clientId, redirectUri: callbackUrl(origin, provider), state, challenge });
+  const url = adapter.authorizationUrl({ clientId, redirectUri: callbackUrl(base, provider), state, challenge });
   await env.DB.prepare(
     "INSERT INTO mail_oauth_states (state, owner_id, provider, verifier, expires_at) VALUES (?, ?, ?, ?, ?)",
   ).bind(state, ownerId, provider, verifier, Date.now() + 10 * 60_000).run();
@@ -131,7 +131,7 @@ export async function finishMailOAuth(env, ownerId, provider, url) {
   const code = url.searchParams.get("code");
   if (!code) throw new Error("mail_oauth_code_missing");
   const token = await adapter.exchangeCode({
-    clientId, clientSecret, redirectUri: callbackUrl(url.origin, provider), code, verifier: proof.verifier,
+    clientId, clientSecret, redirectUri: url.origin + url.pathname, code, verifier: proof.verifier,
   });
   const identity = await adapter.getIdentity(token.accessToken);
   const address = mailAddress(identity.address);

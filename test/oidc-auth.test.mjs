@@ -20,7 +20,7 @@ test("login uses state, nonce, PKCE S256 and creates an opaque encrypted admin s
   await withFixture({}, async (fixture) => {
     const { response, location } = await fixture.login();
     assert.equal(response.status, 302);
-    assert.equal(response.headers.get("location"), "/app");
+    assert.equal(response.headers.get("location"), "/messages/app");
     assert.equal(location.searchParams.get("scope"), "openid profile email offline_access");
     assert.equal(location.searchParams.get("code_challenge_method"), "S256");
     assert.ok(location.searchParams.get("state"));
@@ -321,7 +321,7 @@ test("logout requires same-origin, removes the row, revokes tokens, and clears c
       method: "POST", headers: { cookie, origin: "https://message.example.com" },
     }), fixture.env);
     assert.equal(response.status, 303);
-    assert.equal(response.headers.get("location"), "/signed-out");
+    assert.equal(response.headers.get("location"), "/messages/signed-out");
     assert.match(response.headers.get("set-cookie"), /Max-Age=0/);
     assert.equal(fixture.sqlite.prepare("SELECT count(*) AS count FROM oidc_sessions").get().count, 0);
     assert.deepEqual(new Set(fixture.revocations), new Set(["access-initial", "refresh-initial"]));

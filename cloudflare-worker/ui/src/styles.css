@@ -244,6 +244,7 @@ button { color: inherit; }
   cursor: pointer;
   transition: background .12s ease, color .12s ease;
 }
+a.nav-item { text-decoration: none; }
 .nav-item:hover { color: var(--text-primary); background: var(--row-hover); }
 .nav-item:active { background: var(--subtle-pressed); }
 .nav-item { -webkit-touch-callout: none; }

@@ -14,6 +14,7 @@ import {
   tokenIntrospection,
   tokenRevocation,
 } from "openid-client";
+import { BASE_PATH } from "./base-path.js";
 import { EncryptJWT, createRemoteJWKSet, jwtDecrypt, jwtVerify } from "jose";
 
 const FLOW_COOKIE = "__Host-message_oidc_flow";
@@ -86,7 +87,7 @@ function configuration(env) {
   }
   if (issuer.protocol !== "https:" || issuer.username || issuer.password || issuer.hash || issuer.search ||
       redirectUri.protocol !== "https:" || redirectUri.username || redirectUri.password || redirectUri.hash || redirectUri.search ||
-      redirectUri.pathname !== "/api/auth/callback" || encoder.encode(sessionSecret).length < 32 || !env.DB) {
+      redirectUri.pathname !== `${BASE_PATH}/api/auth/callback` || encoder.encode(sessionSecret).length < 32 || !env.DB) {
     throw new OidcAuthError("auth_unavailable");
   }
   return { issuer, issuerId: issuerValue, clientId, clientSecret, redirectUri, sessionSecret };
@@ -242,7 +243,7 @@ export async function completeOidcLogin(request, env) {
   try {
     cfg = await client(env, request);
     const callbackUrl = new URL(request.url);
-    if (callbackUrl.pathname !== "/api/auth/callback" || callbackUrl.origin !== cfg.redirectUri.origin) {
+    if (callbackUrl.pathname !== cfg.redirectUri.pathname || callbackUrl.origin !== cfg.redirectUri.origin) {
       throw new OidcAuthError("login_failed", 400);
     }
     const sealedFlow = cookieValue(request, FLOW_COOKIE);
@@ -281,7 +282,7 @@ export async function completeOidcLogin(request, env) {
     await env.DB.prepare(`INSERT INTO oidc_sessions (session_hash, subject, token_envelope, expires_at, refresh_owner, refresh_until, created_at)
       VALUES (?, ?, ?, ?, NULL, NULL, ?)`)
       .bind(sessionHash, payload.sub, envelope, new Date(expiresAt).toISOString(), new Date().toISOString()).run();
-    const headers = new Headers({ location: "/app", "cache-control": "no-store" });
+    const headers = new Headers({ location: `${BASE_PATH}/app`, "cache-control": "no-store" });
     headers.append("set-cookie", clearCookie(FLOW_COOKIE));
     headers.append("set-cookie", setCookie(SESSION_COOKIE, opaqueId, SESSION_SECONDS));
     return new Response(null, {
@@ -453,7 +454,7 @@ export async function logoutOidc(request, env) {
         } catch { /* Local deletion is authoritative when the provider is unavailable. */ }
       }
     }
-    const headers = new Headers({ location: "/signed-out", "cache-control": "no-store" });
+    const headers = new Headers({ location: `${BASE_PATH}/signed-out`, "cache-control": "no-store" });
     headers.append("set-cookie", clearCookie(SESSION_COOKIE));
     headers.append("set-cookie", clearCookie(FLOW_COOKIE));
     return new Response(null, { status: 303, headers });

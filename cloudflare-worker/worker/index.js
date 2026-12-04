@@ -4,6 +4,7 @@ import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } f
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
+import { BASE_PATH } from "./base-path.js";
 import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
 import { accountAliases, cleanupMailOAuth, disconnectMailAccount, findMailAccount, finishMailOAuth, listMailAccounts, mailAddress, sendMailThroughAccount, startMailOAuth, syncMailAccounts, updateMailAliases } from "./mail-accounts.js";
 
@@ -346,8 +347,7 @@ const NATIVE_REQUEST_HEADERS = ["accept", "accept-language", "content-type", "co
 async function proxyNativeDesktop(request, env, connectorId, rest) {
   const url = new URL(request.url);
   if (rest === undefined) {
-    url.pathname = `/native/${connectorId}/`;
-    return redirect(url.pathname + url.search);
+    return redirect(`/native/${connectorId}/${url.search}`);
   }
   // The automation API stays reachable only to the device adapter, never through the browser.
   if (/^\/(api\/pelorus|pelorus)(\/|$)/.test(rest)) return fail("native_path_not_allowed", 404);
@@ -374,7 +374,7 @@ async function proxyNativeDesktop(request, env, connectorId, rest) {
   responseHeaders.set("x-content-type-options", "nosniff");
   responseHeaders.set("x-robots-tag", "noindex, nofollow");
   const location = responseHeaders.get("location");
-  if (location && location.startsWith("/")) responseHeaders.set("location", `/native/${connectorId}${location}`);
+  if (location && location.startsWith("/")) responseHeaders.set("location", `${BASE_PATH}/native/${connectorId}${location}`);
   return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: responseHeaders });
 }
 
@@ -1908,12 +1908,12 @@ async function readGroupTextBackups(env, url) {
     conversationExternalId: row.conversation_external_id,
     conversationTitle: row.conversation_title,
     avatarPath: row.avatar_object_key
-      ? `/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.conversation_external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
+      ? `${BASE_PATH}/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.conversation_external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
     externalId: row.external_id,
     senderId: row.sender_id,
     senderName: row.sender_name,
     senderAvatarPath: row.sender_avatar_sha256
-      ? `/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
+      ? `${BASE_PATH}/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
     body: row.body,
     placement: row.placement,
     occurredAt: row.occurred_at,
@@ -2024,7 +2024,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     muted: Boolean(row.is_muted) || parseFilterSettings(row.filter_settings_json).alwaysQuiet, title: row.profile_title,
     avatarLabel: row.avatar_label, trustTier: row.trust_tier, unreadCount: visibleUnread(row.unread_count, row.read_baseline),
     avatarPath: row.avatar_object_key
-      ? `/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
+      ? `${BASE_PATH}/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
     lastMessagePreview: row.last_message_preview, lastMessageAt: row.last_message_at,
     connectorState: liveState({ id: row.connector_id, state: row.connector_state, last_seen_at: row.connector_last_seen }, live),
     capabilities: safeJson(row.capabilities_json, []),
@@ -2091,7 +2091,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
         channelLabel: row.connector_channel_label || row.connector_kind,
         senderName: row.sender_name, body: row.body, contentType: row.content_type,
         senderAvatarPath: row.sender_avatar_sha256
-          ? `/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
+          ? `${BASE_PATH}/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
         deliveryState: row.delivery_state, queueClass: row.queue_class, occurredAt: row.occurred_at,
         authorRole: row.direction !== "outbound" ? "contact"
           : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
@@ -3458,7 +3458,7 @@ async function readClaimedAgentMessage(env, messageId, leaseToken, leaseExpiresA
       ? { reply: normalizedReplyPreview(metadata.reply) } : {}),
     attachments: (files.results || []).map((file) => ({ id: file.id, fileName: file.file_name,
       mimeType: file.mime_type, sizeBytes: file.size_bytes, sha256: file.sha256, state: file.state,
-      downloadPath: file.object_key ? `/api/files/${file.id}` : null })),
+      downloadPath: file.object_key ? `${BASE_PATH}/api/files/${file.id}` : null })),
     scope: agentScope(row),
   };
 }
@@ -3618,7 +3618,7 @@ async function agentTool(env, name, args) {
     `).bind(args.conversationId).all();
     return { conversationId: args.conversationId, files: (rows.results || []).map((row) => ({
       id: row.id, fileName: row.file_name, mimeType: row.mime_type, sizeBytes: row.size_bytes,
-      sha256: row.sha256, state: row.state, downloadPath: row.object_key ? `/api/files/${row.id}` : null,
+      sha256: row.sha256, state: row.state, downloadPath: row.object_key ? `${BASE_PATH}/api/files/${row.id}` : null,
       createdAt: row.created_at,
     })) };
   }
@@ -3718,7 +3718,6 @@ async function pwaFileResponse(request, env, path) {
   headers.set("content-type", PUBLIC_PWA_FILES.get(path));
   headers.set("cache-control", "no-cache");
   headers.delete("expires");
-  if (path === "/sw.js") headers.set("service-worker-allowed", "/");
   return new Response(asset.body, { status: asset.status, headers });
 }
 
@@ -3767,7 +3766,7 @@ async function sendTestPush(env, identity) {
 }
 
 function redirect(location) {
-  return new Response(null, { status: 303, headers: { location, "cache-control": "no-store" } });
+  return new Response(null, { status: 303, headers: { location: BASE_PATH + location, "cache-control": "no-store" } });
 }
 
 function authenticationPage(message, status = 200, extraHeaders) {
@@ -3780,7 +3779,7 @@ function authenticationPage(message, status = 200, extraHeaders) {
   headers.set("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Message Center</title>
 <style>:root{font-family:"Segoe UI",system-ui,sans-serif;color:rgb(36,36,36);background:rgb(250,250,250)}body{margin:0;display:grid;min-height:100vh;place-items:center}main{max-width:28rem;margin:1.5rem;padding:2rem;border:1px solid rgb(224,224,224);border-radius:8px;background:white}h1{font-size:1.5rem}p{line-height:1.6}a{display:inline-block;padding:.55rem 1rem;border-radius:4px;background:rgb(15,108,189);color:white;text-decoration:none}a:focus-visible{outline:3px solid rgb(36,36,36);outline-offset:3px}</style>
-<main><h1>Message Center</h1><p>${message}</p><a href="/login">通过统一身份登录</a></main></html>`, { status, headers });
+<main><h1>Message Center</h1><p>${message}</p><a href="${BASE_PATH}/login">通过统一身份登录</a></main></html>`, { status, headers });
 }
 
 function authenticationResult(response) {
@@ -4150,6 +4149,8 @@ async function readEmailContent(env, messageId) {
 
 export { CommandSignal } from "./command-signal.js";
 
+const LEGACY_PAGES = new Set(["/", "/app", "/index.html", "/login"]);
+
 export default {
   async email(message, env, ctx) {
     await receiveEmail(message, env, ctx);
@@ -4170,8 +4171,16 @@ export default {
     ]));
   },
   async fetch(request, env, ctx) {
-    const url = new URL(request.url);
+    const publicUrl = new URL(request.url);
+    const url = new URL(publicUrl);
     try {
+      if (url.pathname === BASE_PATH) return redirect("/");
+      if (url.pathname.startsWith(BASE_PATH + "/")) {
+        url.pathname = url.pathname.slice(BASE_PATH.length);
+      } else if (request.method === "GET" && LEGACY_PAGES.has(url.pathname)) {
+        // Browser pages moved under the base; unprefixed machine routes stay until clients are switched.
+        return Response.redirect(new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + "/" + url.search, 308);
+      }
       if (url.pathname === "/healthz" && request.method === "GET") {
         return json({ ok: true, service: "message-center", architecture: "cloudflare-worker", storage: ["D1", "R2"] });
       }
@@ -4232,12 +4241,12 @@ export default {
       if (url.pathname === "/api/mail/accounts" && request.method === "GET") return json(await listMailAccounts(env, identity.id));
       if (url.pathname === "/api/mail/oauth/start" && request.method === "POST") {
         const { provider } = await readJson(request, 4096);
-        return json({ url: await startMailOAuth(env, identity.id, String(provider || ""), url.origin) });
+        return json({ url: await startMailOAuth(env, identity.id, String(provider || ""), publicUrl.origin + BASE_PATH) });
       }
       const mailCallback = url.pathname.match(/^\/api\/mail\/oauth\/(gmail|outlook)\/callback$/);
       if (mailCallback && request.method === "GET") {
         try {
-          const accountId = await finishMailOAuth(env, identity.id, mailCallback[1], url);
+          const accountId = await finishMailOAuth(env, identity.id, mailCallback[1], publicUrl);
           runInBackground(ctx, syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw), accountId));
           return redirect("/?mail=connected");
         } catch (error) {
@@ -4351,7 +4360,7 @@ export default {
         if (caught.clearSessionCookie) headers.set("set-cookie", clearOidcSessionCookie());
         if (isHtmlNavigation(request, url.pathname)) {
           if (caught.status < 500) {
-            headers.set("location", "/login");
+            headers.set("location", BASE_PATH + "/login");
             headers.set("cache-control", "no-store");
             return new Response(null, { status: 303, headers });
           }

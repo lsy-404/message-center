@@ -27,7 +27,7 @@ test('removing the admin role blocks all human routes before accessing business 
         const { cookie } = await fixture.authenticated();
         assert.ok(cookie);
         fixture.roles = [];
-        const response = await worker.fetch(new Request(`${origin}${path}`, {
+        const response = await worker.fetch(new Request(`${origin}/messages${path}`, {
           method, headers: { cookie, origin },
         }), fixture.env, {});
         assert.equal(response.status, 403);
@@ -47,7 +47,7 @@ test('human mutations require a same-origin request even with a valid admin sess
     const { cookie } = await fixture.authenticated();
     for (const requestOrigin of [undefined, 'null', 'https://attacker.example']) {
       for (const [method, path] of humanRoutes.filter(([method]) => method !== 'GET')) {
-        const response = await worker.fetch(new Request(`${origin}${path}`, {
+        const response = await worker.fetch(new Request(`${origin}/messages${path}`, {
           method,
           headers: { cookie, ...(requestOrigin === undefined ? {} : { origin: requestOrigin }) },
         }), fixture.env, {});

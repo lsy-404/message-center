@@ -166,11 +166,11 @@ assert.equal(health.status, 200);
 assert.equal(health.headers.get('cache-control'), 'no-store');
 assert.deepEqual((await health.json()).storage, ['D1', 'R2']);
 
-const denied = await worker.fetch(new Request('https://message.example.com/'), env, ctx);
+const denied = await worker.fetch(new Request('https://message.example.com/messages/'), env, ctx);
 assert.equal(denied.status, 303);
-assert.equal(denied.headers.get('location'), '/login');
+assert.equal(denied.headers.get('location'), '/messages/login');
 
-const loginPage = await worker.fetch(new Request('https://message.example.com/login'), env, ctx);
+const loginPage = await worker.fetch(new Request('https://message.example.com/messages/login'), env, ctx);
 assert.equal(loginPage.status, 302);
 const authorizeUrl = new URL(loginPage.headers.get('location'));
 assert.equal(authorizeUrl.origin, env.OIDC_ISSUER);
@@ -195,7 +195,7 @@ for (const path of ['/api/inbox', '/api/files/private-file', '/api/sender-avatar
   assert.equal(legacyBearer.status, 401);
 }
 
-const sessionPage = await worker.fetch(new Request('https://message.example.com/app', {
+const sessionPage = await worker.fetch(new Request('https://message.example.com/messages/app', {
   headers: { cookie: sessionCookie },
 }), env, ctx);
 assert.equal(sessionPage.status, 200);
@@ -205,13 +205,13 @@ const sessionHtml = await sessionPage.text();
 assert.match(sessionHtml, /<div id="app"><\/div>/);
 assert.doesNotMatch(sessionHtml, /密码会话|Cloudflare Worker|Unified messaging workspace/);
 
-const forgedSession = await worker.fetch(new Request('https://message.example.com/app', {
+const forgedSession = await worker.fetch(new Request('https://message.example.com/messages/app', {
   headers: { cookie: `${sessionCookie}tampered` },
 }), env, ctx);
 assert.equal(forgedSession.status, 303);
-assert.equal(forgedSession.headers.get('location'), '/login');
+assert.equal(forgedSession.headers.get('location'), '/messages/login');
 
-const page = await worker.fetch(new Request('https://message.example.com/', {
+const page = await worker.fetch(new Request('https://message.example.com/messages/', {
   headers: auth.headers,
 }), env, ctx);
 assert.equal(page.status, 200);
@@ -268,9 +268,9 @@ const logout = await worker.fetch(new Request('https://message.example.com/api/a
   method: 'POST', headers: { cookie: sessionCookie, origin: 'https://message.example.com' },
 }), env, ctx);
 assert.equal(logout.status, 303);
-assert.equal(logout.headers.get('location'), '/signed-out');
+assert.equal(logout.headers.get('location'), '/messages/signed-out');
 assert.match(logout.headers.get('set-cookie'), /Max-Age=0/);
-const afterLogout = await worker.fetch(new Request('https://message.example.com/app', {
+const afterLogout = await worker.fetch(new Request('https://message.example.com/messages/app', {
   headers: { cookie: sessionCookie },
 }), env, ctx);
 assert.equal(afterLogout.status, 303);

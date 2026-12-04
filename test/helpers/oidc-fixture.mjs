@@ -8,7 +8,7 @@ const { exportJWK, generateKeyPair, SignJWT } = require("jose");
 
 const ISSUER = "https://issuer.example.com";
 const ENDPOINT_ROOT = `${ISSUER}/`;
-const REDIRECT_URI = "https://message.example.com/api/auth/callback";
+const REDIRECT_URI = "https://message.example.com/messages/api/auth/callback";
 const APP_URL = "https://message.example.com";
 const CLIENT_ID = "message-center-test";
 const CLIENT_SECRET = "test-client-secret";

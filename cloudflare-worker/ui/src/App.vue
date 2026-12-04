@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue'
 import AppIcon from './AppIcon.vue'
+import { appPath } from './base'
 import EmailCard from './EmailCard.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
@@ -295,7 +296,7 @@ const nativeDesktops = computed(() => {
       account: group.connectors.map((connector) => connector.accountLabel).join(' · '),
       unread: unreadTotal(snapshot.value.conversations.filter((item) => ids.has(item.connectorId))),
       connector: group.connectors[0],
-      src: `/native/${encodeURIComponent(group.connectors[0].id)}/`,
+      src: appPath(`/native/${encodeURIComponent(group.connectors[0].id)}/`),
     }
   })
   return desktops.map((desktop) => ({
@@ -750,7 +751,7 @@ function setAttachmentImageLoaded(message: Message, file: Attachment, loaded: bo
 }
 
 function filePath(file: Attachment) {
-  return `/api/files/${encodeURIComponent(file.id)}`
+  return appPath(`/api/files/${encodeURIComponent(file.id)}`)
 }
 
 function avatarRevision(path?: string | null) {
@@ -854,7 +855,7 @@ function notify(message: string) {
 }
 
 async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Promise<T> {
-  const response = await fetch(path, { cache: 'no-store', credentials: 'same-origin', ...options })
+  const response = await fetch(appPath(path), { cache: 'no-store', credentials: 'same-origin', ...options })
   const type = response.headers.get('content-type') || ''
   const body = type.includes('json') ? await response.json() : null
   // Requests that arrive while another one is refreshing the session wait for it and try again.
@@ -864,7 +865,7 @@ async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Pro
     return api<T>(path, options, attempt + 1)
   }
   if (response.status === 401) {
-    window.location.replace('/login')
+    window.location.replace(appPath('/login'))
     throw new Error('access_required')
   }
   if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`)
@@ -2126,7 +2127,7 @@ function withPath(sticker: Omit<Sticker, 'path'>, base: string): Sticker {
 async function loadStickerPacks() {
   const { packs } = await api<{ packs: StickerPack[] }>('/api/sticker-packs')
   stickerPacks.value = packs.map((pack) => ({
-    ...pack, images: pack.images.map((image) => withPath(image, '/api/sticker-images')),
+    ...pack, images: pack.images.map((image) => withPath(image, appPath('/api/sticker-images'))),
   }))
   if (stickerTab.value !== 'recent' && !stickerPacks.value.some((pack) => pack.id === stickerTab.value)) {
     stickerTab.value = 'recent'
@@ -2138,7 +2139,7 @@ async function loadStickers() {
   stickersFailed.value = false
   try {
     const [recent] = await Promise.all([api<{ stickers: Omit<Sticker, 'path'>[] }>('/api/stickers'), loadStickerPacks()])
-    stickers.value = recent.stickers.map((sticker) => withPath(sticker, '/api/files'))
+    stickers.value = recent.stickers.map((sticker) => withPath(sticker, appPath('/api/files')))
   } catch {
     stickersFailed.value = true
   } finally {
@@ -2580,11 +2581,11 @@ onMounted(() => {
     notify('邮箱连接未完成，请重试')
     window.history.replaceState({}, '', window.location.pathname)
   }
-  fetch('/qq-faces/index.json').then((response) => (response.ok ? response.json() : null)).then((table) => {
+  fetch(appPath('/qq-faces/index.json')).then((response) => (response.ok ? response.json() : null)).then((table) => {
     if (table && typeof table === 'object') qqFaceTable.value = table
   }, () => {})
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(refreshPush, () => {})
+    navigator.serviceWorker.register(appPath('/sw.js'), { scope: appPath('/') }).then(refreshPush, () => {})
   }
   let firstLoad = true
   // With the live socket open, changes arrive as wake-ups; the slow poll only refreshes connector presence.
@@ -2741,12 +2742,16 @@ onUnmounted(() => {
               aria-hidden="true"
             >{{ reachableConnectorCount }}/{{ snapshot.connectors.length }}</span>
           </button>
+          <a class="nav-item" href="/devices/" title="设备">
+            <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="plugConnected" :size="16" /></span>
+            <span class="nav-copy">设备</span>
+          </a>
         </div>
       </nav>
 
       <div class="nav-footer">
-        <a class="license-link" href="/vendor/fluent/NOTICE" target="_blank" rel="noreferrer">许可</a>
-        <form method="post" action="/api/auth/logout">
+        <a class="license-link" :href="appPath('/vendor/fluent/NOTICE')" target="_blank" rel="noreferrer">许可</a>
+        <form method="post" :action="appPath('/api/auth/logout')">
           <button class="quiet-button logout-button" type="submit" aria-label="退出登录" title="退出登录">
             <AppIcon name="signOut" :size="18" />
           </button>
@@ -3166,7 +3171,7 @@ onUnmounted(() => {
                     :email="entry.message.email"
                   />
                   <template v-for="(block, blockIndex) in entry.message.email ? [] : entry.blocks" :key="blockIndex">
-                    <p v-if="block.type === 'text'" class="block-text"><template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex"><img v-if="part.type === 'face'" class="qq-face" :src="`/qq-faces/s${part.id}.png`" :alt="`[${part.name}]`" :title="part.name" draggable="false"><template v-else>{{ part.text }}</template></template></p>
+                    <p v-if="block.type === 'text'" class="block-text"><template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex"><img v-if="part.type === 'face'" class="qq-face" :src="appPath(`/qq-faces/s${part.id}.png`)" :alt="`[${part.name}]`" :title="part.name" draggable="false"><template v-else>{{ part.text }}</template></template></p>
                     <blockquote v-else-if="block.type === 'quote'" class="block-quote" data-block="quote">
                       <AppIcon class="quote-icon" name="quote" :size="14" />
                       <span class="quote-copy">

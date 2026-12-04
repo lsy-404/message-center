@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { appPath } from './base'
 
 type EmailInfo = { subject: string, from: string, to: string, attachmentNames: string[], hasRaw: boolean }
 type EmailContent = { html: string, text: string, cc: string[], hasRemoteImages: boolean }
@@ -66,7 +67,7 @@ const frameDocument = computed(() => {
 async function load() {
   if (content.value || !props.email.hasRaw) return
   try {
-    const response = await fetch(`/api/messages/${encodeURIComponent(props.messageId)}/email`, { credentials: 'same-origin' })
+    const response = await fetch(appPath(`/api/messages/${encodeURIComponent(props.messageId)}/email`), { credentials: 'same-origin' })
     if (!response.ok) return
     const value = await response.json() as EmailContent
     contentCache.set(props.messageId, value)
