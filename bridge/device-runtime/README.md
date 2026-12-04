@@ -8,7 +8,7 @@ Store a UTF-8 JSON configuration at a private local path with mode `0600`. Relat
 
 ```json
 {
-  "serviceUrl": "https://messages.example.invalid",
+  "serviceUrl": "https://me.example.invalid/messages",
   "database": "./message-center.sqlite3",
   "adapter": "./selkies_adapter.py",
   "mediaDirectory": "./message-center-media",

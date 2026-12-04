@@ -818,7 +818,7 @@ class Relay:
         path = os.path.join(self.media_directory_for(self.connector), attachment["stagingKey"])
         if not os.path.isfile(path):
             raise StagedFileMissing(path)
-        target = "/api/connectors/files/" + urllib.parse.quote(file_id, safe="")
+        target = parsed.path + "/api/connectors/files/" + urllib.parse.quote(file_id, safe="")
         connection = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=30)
         deadline = time.monotonic() + MEDIA_UPLOAD_TIMEOUT
         headers = dict(self.headers())
