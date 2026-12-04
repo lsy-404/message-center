@@ -1052,7 +1052,7 @@ function vapidKeyBytes(key: string) {
 }
 
 async function currentPushSubscription() {
-  const registration = await navigator.serviceWorker.getRegistration('/')
+  const registration = await navigator.serviceWorker.getRegistration(appPath('/'))
   return registration ? registration.pushManager.getSubscription() : null
 }
 
@@ -1990,16 +1990,20 @@ function onNavClick(item: NavItem) {
   else selectFilter(item.id, item.connectorId)
 }
 
+function onNavWheel(event: WheelEvent) {
+  (event.currentTarget as HTMLElement).scrollLeft += event.deltaY
+}
+
 function onNavContextMenu(event: Event) {
   if (navPress || navTouching.value) event.preventDefault()
 }
 
 function onNavKeydown(event: KeyboardEvent, item: NavItem) {
   if (!event.altKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || !item.members.length) return
+  event.preventDefault()
   const items = navItems.value
   const target = items[items.indexOf(item) + (event.key === 'ArrowRight' ? 1 : -1)]
   if (!target?.members.length) return
-  event.preventDefault()
   moveNavItem(item, target, event.key === 'ArrowRight')
 }
 
@@ -2535,6 +2539,8 @@ function onComposerKeydown(event: KeyboardEvent) {
   }
 }
 
+const displayed = () => !window.frameElement || window.frameElement.getClientRects().length > 0
+
 function refreshAllowed() {
   return !document.hidden && navigator.onLine
 }
@@ -2568,6 +2574,7 @@ function textParts(text: string) {
 }
 
 onMounted(() => {
+  if (initialConversationId && window.parent !== window) window.parent.postMessage({ type: 'open-messages' }, window.location.origin)
   void loadMailAccounts(true)
   const mailResult = new URLSearchParams(window.location.search).get('mail')
   if (mailResult === 'connected') {
@@ -2588,7 +2595,7 @@ onMounted(() => {
   let firstLoad = true
   // With the live socket open, changes arrive as wake-ups; the slow poll only refreshes connector presence.
   refreshLoop = createInboxRefreshLoop(async () => {
-    if (inboxReads.isBusy()) return
+    if (!displayed() || inboxReads.isBusy()) return
     try {
       await load(selectedId.value, true)
       firstLoad = false
@@ -2599,7 +2606,7 @@ onMounted(() => {
       }
       throw error
     }
-  }, refreshAllowed, window, () => (liveSignal.connected() ? 60_000 : 5_000))
+  }, refreshAllowed, window, () => (!displayed() ? 1_000 : liveSignal.connected() ? 60_000 : 5_000))
   refreshLoop.start(true)
   liveSignal.start()
   clockTimer = window.setInterval(() => { nowTick.value = Date.now() }, 60_000)
@@ -2646,7 +2653,7 @@ onUnmounted(() => {
         <button type="button" :class="{ active: viewMode === 'native' }" :aria-pressed="viewMode === 'native'" @click="showNativeView()">远程视图</button>
       </div>
 
-      <nav class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类">
+      <nav class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类" @wheel="onNavWheel">
         <button
           v-for="filter in navItems"
           :key="`${filter.id}:${filter.connectorId}`"
@@ -2679,7 +2686,6 @@ onUnmounted(() => {
           <span
             class="nav-glyph"
             :class="filter.channel ? `channel-tone tone-${channelTone(filter.channel)}` : 'is-all'"
-            :data-unread="filter.unread > 0 || undefined"
             aria-hidden="true"
           >
             <AppIcon v-if="!filter.channel" name="inbox" :size="16" />

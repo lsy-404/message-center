@@ -129,7 +129,7 @@ async function main() {
     const stamp = await page.locator('.message-row[data-message-id="text-message"] .message-meta time').getAttribute('datetime')
     assert.ok(!Number.isNaN(Date.parse(stamp)), 'message time exposes a machine-readable timestamp')
 
-    assert.equal(await page.locator('.nav-scroll .nav-item').count(), 3, 'all + two channel entries')
+    assert.equal(await page.locator('.nav-scroll .nav-item[data-unread-count]').count(), 4, 'all + one entry per account')
     assert.equal(await page.locator('.top-bar > .nav-item').count(), 1, 'one management entry')
     assert.equal(await page.locator('.top-bar').evaluate((element) => element.textContent.includes('qq-account-1')), false, 'connector IDs stay out of navigation')
 

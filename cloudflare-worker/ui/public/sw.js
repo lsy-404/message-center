@@ -24,8 +24,13 @@ self.addEventListener('notificationclick', (event) => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
     const frame = windows.find((client) => client.frameType === 'nested' && new URL(client.url).pathname === new URL(self.registration.scope).pathname + 'index.html')
     if (frame) {
-      const top = windows.find((client) => client.frameType === 'top-level' && new URL(client.url).origin === self.location.origin)
-      if (top) await top.focus()
+      const ready = !conversationId || await fetch(panel, { redirect: 'manual', cache: 'no-store' }).then((response) => response.ok, () => false)
+      if (!ready) {
+        await self.clients.openWindow(shell)
+        return
+      }
+      const tops = windows.filter((client) => client.frameType === 'top-level')
+      await (tops.length === 1 ? tops[0] : frame).focus()
       if (conversationId && 'navigate' in frame) await frame.navigate(panel)
       return
     }
