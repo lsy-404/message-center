@@ -375,8 +375,6 @@ const connectorCounts = computed(() => {
   return counts
 })
 const reachableConnectorCount = computed(() => connectorCounts.value.online + connectorCounts.value.busy)
-const brandState = computed<ConnectorState>(() => connectorCounts.value.fault ? 'fault'
-  : connectorCounts.value.offline ? 'offline' : connectorCounts.value.busy ? 'busy' : 'online')
 const activeFilterLabel = computed(() => {
   const entry = filters.value.find((item) => item.id === activeFilter.value && item.connectorId === activeConnectorId.value)
   if (entry && entry.id !== 'all') return entry.label
@@ -865,7 +863,7 @@ async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Pro
     return api<T>(path, options, attempt + 1)
   }
   if (response.status === 401) {
-    window.location.replace(appPath('/login'))
+    window.top!.location.replace(appPath('/login'))
     throw new Error('access_required')
   }
   if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`)
@@ -989,7 +987,7 @@ async function startMailConnection(provider: MailProvider) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ provider }),
     })
-    window.location.assign(result.url)
+    window.top!.location.assign(result.url)
   } catch (error) {
     notify(`连接失败：${error instanceof Error ? error.message : String(error)}`)
   }
@@ -1914,7 +1912,7 @@ function onNavDragOver(event: DragEvent, item: NavItem) {
   if (!navDrag.value || !item.members.length) return
   event.preventDefault()
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  navDrop.value = { key: navKey(item), after: event.clientY > rect.top + rect.height / 2 }
+  navDrop.value = { key: navKey(item), after: event.clientX > rect.left + rect.width / 2 }
 }
 
 function onNavDrop(event: DragEvent, item: NavItem) {
@@ -1971,7 +1969,7 @@ function onNavPointerMove(event: PointerEvent) {
     return
   }
   const rect = over.getBoundingClientRect()
-  navDrop.value = { key: navKey(target), after: event.clientY > rect.top + rect.height / 2 }
+  navDrop.value = { key: navKey(target), after: event.clientX > rect.left + rect.width / 2 }
 }
 
 function onNavPointerUp() {
@@ -1997,12 +1995,12 @@ function onNavContextMenu(event: Event) {
 }
 
 function onNavKeydown(event: KeyboardEvent, item: NavItem) {
-  if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') || !item.members.length) return
+  if (!event.altKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || !item.members.length) return
   const items = navItems.value
-  const target = items[items.indexOf(item) + (event.key === 'ArrowDown' ? 1 : -1)]
+  const target = items[items.indexOf(item) + (event.key === 'ArrowRight' ? 1 : -1)]
   if (!target?.members.length) return
   event.preventDefault()
-  moveNavItem(item, target, event.key === 'ArrowDown')
+  moveNavItem(item, target, event.key === 'ArrowRight')
 }
 
 function storeDesktopKey(key: string) {
@@ -2642,122 +2640,88 @@ onUnmounted(() => {
 <template>
   <FluentTheme mode="system">
   <main class="mc-shell" :class="{ 'is-thread-open': mobileThread, 'is-instances-open': overlayPane }">
-    <aside class="nav-pane" aria-label="导航">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"><AppIcon name="brand" :size="18" /></span>
-        <span class="brand-copy">
-          <strong>Message Center</strong>
-          <small><span class="presence-dot" :class="brandState" />{{ connectorCounts.online }} 在线<span v-if="connectorCounts.busy"> · {{ connectorCounts.busy }} 忙</span><span v-if="connectorCounts.fault"> · {{ connectorCounts.fault }} 故障</span><span v-if="snapshot.connectors.length"> / {{ snapshot.connectors.length }} 接入</span></small>
-        </span>
-      </div>
-
+    <header class="top-bar" aria-label="导航">
       <div v-if="nativeDesktops.length" class="view-switch" role="group" aria-label="视图">
         <button type="button" :class="{ active: viewMode === 'info' }" :aria-pressed="viewMode === 'info'" @click="showInfoView()">解析</button>
         <button type="button" :class="{ active: viewMode === 'native' }" :aria-pressed="viewMode === 'native'" @click="showNativeView()">远程视图</button>
       </div>
 
-      <nav class="nav-scroll" aria-label="收件箱分类">
-        <div class="nav-section" :class="{ 'is-touch-dragging': navTouching }">
-          <p class="nav-label">收件箱</p>
-          <button
-            v-for="filter in navItems"
-            :key="`${filter.id}:${filter.connectorId}`"
-            class="nav-item"
-            :class="{
-              active: isNavItemActive(filter),
-              'is-dragging': navDrag === filter,
-              'drop-before': navDrop?.key === navKey(filter) && !navDrop.after,
-              'drop-after': navDrop?.key === navKey(filter) && navDrop.after,
-            }"
-            type="button"
-            :draggable="filter.members.length > 0"
-            :data-nav-key="filter.members.length ? navKey(filter) : undefined"
-            :title="filter.label"
-            :aria-current="isNavItemActive(filter) ? 'page' : undefined"
-            :data-channel="filter.channel || undefined"
-            :data-unread-count="filter.unread"
-            @dragstart="onNavDragStart($event, filter)"
-            @dragover="onNavDragOver($event, filter)"
-            @drop="onNavDrop($event, filter)"
-            @dragend="onNavDragEnd"
-            @keydown="onNavKeydown($event, filter)"
-            @pointerdown="onNavPointerDown($event, filter)"
-            @pointermove="onNavPointerMove"
-            @pointerup="onNavPointerUp"
-            @pointercancel="endNavTouch"
-            @contextmenu="onNavContextMenu"
-            @click="onNavClick(filter)"
+      <nav class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类">
+        <button
+          v-for="filter in navItems"
+          :key="`${filter.id}:${filter.connectorId}`"
+          class="nav-item"
+          :class="{
+            active: isNavItemActive(filter),
+            'is-dragging': navDrag === filter,
+            'drop-before': navDrop?.key === navKey(filter) && !navDrop.after,
+            'drop-after': navDrop?.key === navKey(filter) && navDrop.after,
+          }"
+          type="button"
+          :draggable="filter.members.length > 0"
+          :data-nav-key="filter.members.length ? navKey(filter) : undefined"
+          :title="filter.label"
+          :aria-current="isNavItemActive(filter) ? 'page' : undefined"
+          :data-channel="filter.channel || undefined"
+          :data-unread-count="filter.unread"
+          @dragstart="onNavDragStart($event, filter)"
+          @dragover="onNavDragOver($event, filter)"
+          @drop="onNavDrop($event, filter)"
+          @dragend="onNavDragEnd"
+          @keydown="onNavKeydown($event, filter)"
+          @pointerdown="onNavPointerDown($event, filter)"
+          @pointermove="onNavPointerMove"
+          @pointerup="onNavPointerUp"
+          @pointercancel="endNavTouch"
+          @contextmenu="onNavContextMenu"
+          @click="onNavClick(filter)"
+        >
+          <span
+            class="nav-glyph"
+            :class="filter.channel ? `channel-tone tone-${channelTone(filter.channel)}` : 'is-all'"
+            :data-unread="filter.unread > 0 || undefined"
+            aria-hidden="true"
           >
-            <span
-              class="nav-glyph"
-              :class="filter.channel ? `channel-tone tone-${channelTone(filter.channel)}` : 'is-all'"
-              :data-unread="filter.unread > 0 || undefined"
-              aria-hidden="true"
-            >
-              <AppIcon v-if="!filter.channel" name="inbox" :size="16" />
-              <AppIcon v-else-if="channelIcon(filter.channel)" :name="channelIcon(filter.channel)!" :size="16" />
-              <template v-else>{{ channelGlyph(filter.channel) }}</template>
-              <span v-if="filter.state" class="presence-dot nav-presence" :class="filter.state" />
-            </span>
-            <span class="nav-copy">{{ filter.label }}</span>
-            <span v-if="filter.state" class="sr-only">，{{ statusLabel(filter.state) }}</span>
-            <span v-if="filter.unread" class="nav-count is-unread" aria-hidden="true">{{ filter.unread > 99 ? '99+' : filter.unread }}</span>
-            <span v-else-if="!filter.desktopKey" class="nav-count" aria-hidden="true">{{ filter.count }}</span>
-            <span v-if="filter.desktopKey && filter.unread" class="sr-only">，{{ filter.unread }} 条未读</span>
-            <span v-else-if="!filter.desktopKey" class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
-          </button>
-          <button
-            class="nav-item"
-            :class="{ active: showFiltered }"
-            type="button"
-            title="已过滤"
-            :aria-current="showFiltered ? 'page' : undefined"
-            @click="showFilteredView"
-          >
-            <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="filter" :size="16" /></span>
-            <span class="nav-copy">已过滤</span>
-            <span class="nav-count" aria-hidden="true">{{ snapshot.filteredCount }}</span>
-            <span class="sr-only">，{{ snapshot.filteredCount }} 条</span>
-          </button>
-        </div>
-
-        <div class="nav-section management-nav">
-          <p class="nav-label">管理</p>
-          <button
-            class="nav-item"
-            :class="{ active: showInstances }"
-            type="button"
-            aria-label="接入管理"
-            title="接入管理"
-            :aria-current="showInstances ? 'page' : undefined"
-            @click="showConnectorManagement"
-          >
-            <span class="nav-glyph is-system" :data-alert="reachableConnectorCount < snapshot.connectors.length || undefined" aria-hidden="true">
-              <AppIcon name="settings" :size="16" />
-            </span>
-            <span class="nav-copy">接入管理</span>
-            <span
-              class="nav-count"
-              :class="{ 'is-alert': reachableConnectorCount < snapshot.connectors.length }"
-              aria-hidden="true"
-            >{{ reachableConnectorCount }}/{{ snapshot.connectors.length }}</span>
-          </button>
-          <a class="nav-item" href="/devices/" title="设备">
-            <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="plugConnected" :size="16" /></span>
-            <span class="nav-copy">设备</span>
-          </a>
-        </div>
+            <AppIcon v-if="!filter.channel" name="inbox" :size="16" />
+            <AppIcon v-else-if="channelIcon(filter.channel)" :name="channelIcon(filter.channel)!" :size="16" />
+            <template v-else>{{ channelGlyph(filter.channel) }}</template>
+            <span v-if="filter.state" class="presence-dot nav-presence" :class="filter.state" />
+          </span>
+          <span class="nav-copy">{{ filter.label }}</span>
+          <span v-if="filter.state" class="sr-only">，{{ statusLabel(filter.state) }}</span>
+          <span v-if="filter.unread" class="nav-count is-unread" aria-hidden="true">{{ filter.unread > 99 ? '99+' : filter.unread }}</span>
+          <span v-else-if="!filter.desktopKey" class="nav-count" aria-hidden="true">{{ filter.count }}</span>
+          <span v-if="filter.desktopKey && filter.unread" class="sr-only">，{{ filter.unread }} 条未读</span>
+          <span v-else-if="!filter.desktopKey" class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
+        </button>
+        <button
+          class="nav-item"
+          :class="{ active: showFiltered }"
+          type="button"
+          title="已过滤"
+          :aria-current="showFiltered ? 'page' : undefined"
+          @click="showFilteredView"
+        >
+          <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="filter" :size="16" /></span>
+          <span class="nav-copy">已过滤</span>
+          <span class="nav-count" aria-hidden="true">{{ snapshot.filteredCount }}</span>
+          <span class="sr-only">，{{ snapshot.filteredCount }} 条</span>
+        </button>
       </nav>
-
-      <div class="nav-footer">
-        <a class="license-link" :href="appPath('/vendor/fluent/NOTICE')" target="_blank" rel="noreferrer">许可</a>
-        <form method="post" :action="appPath('/api/auth/logout')">
-          <button class="quiet-button logout-button" type="submit" aria-label="退出登录" title="退出登录">
-            <AppIcon name="signOut" :size="18" />
-          </button>
-        </form>
-      </div>
-    </aside>
+      <button
+        class="nav-item icon-only"
+        :class="{ active: showInstances }"
+        type="button"
+        aria-label="接入管理"
+        title="接入管理"
+        :aria-current="showInstances ? 'page' : undefined"
+        @click="showConnectorManagement"
+      >
+        <span class="nav-glyph is-system" :data-alert="reachableConnectorCount < snapshot.connectors.length || undefined" aria-hidden="true">
+          <AppIcon name="settings" :size="16" />
+        </span>
+      </button>
+    </header>
 
     <iframe
       v-if="activeNativeDesktop && !overlayPane"
@@ -3504,6 +3468,7 @@ onUnmounted(() => {
           <h1>接入管理</h1>
           <p>{{ snapshot.connectors.length }} 个账号 · {{ connectorCounts.online }} 个在线<span v-if="connectorCounts.busy"> · {{ connectorCounts.busy }} 个忙</span><span v-if="connectorCounts.fault"> · {{ connectorCounts.fault }} 个故障</span><span v-if="connectorCounts.offline"> · {{ connectorCounts.offline }} 个离线</span></p>
         </div>
+        <a class="license-link" :href="appPath('/vendor/fluent/NOTICE')" target="_blank" rel="noreferrer">许可</a>
       </header>
       <section class="push-panel" aria-label="手机通知">
         <h2>手机通知</h2>

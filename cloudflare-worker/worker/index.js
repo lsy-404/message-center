@@ -3763,7 +3763,7 @@ async function appAssetResponse(request, env, assetPath) {
   headers.set("referrer-policy", "no-referrer");
   headers.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
   headers.set("x-content-type-options", "nosniff");
-  headers.set("x-frame-options", "DENY");
+  headers.set("x-frame-options", assetPath === "/index.html" ? "SAMEORIGIN" : "DENY");
   headers.set("x-robots-tag", "noindex, nofollow");
   headers.set("cross-origin-resource-policy", "same-origin");
   if (assetPath === "/index.html") {
@@ -3771,7 +3771,7 @@ async function appAssetResponse(request, env, assetPath) {
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
       "media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; " +
       "frame-src 'self'; manifest-src 'self'; " +
-      "base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+      "base-uri 'none'; form-action 'self'; frame-ancestors 'self'");
   }
   return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
 }

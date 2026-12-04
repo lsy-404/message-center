@@ -129,9 +129,9 @@ async function main() {
     const stamp = await page.locator('.message-row[data-message-id="text-message"] .message-meta time').getAttribute('datetime')
     assert.ok(!Number.isNaN(Date.parse(stamp)), 'message time exposes a machine-readable timestamp')
 
-    assert.equal(await page.locator('.nav-section:first-child .nav-item').count(), 3, 'all + two channel entries')
-    assert.equal(await page.locator('.management-nav .nav-item').count(), 1, 'one management entry')
-    assert.equal(await page.locator('.nav-pane').evaluate((element) => element.textContent.includes('qq-account-1')), false, 'connector IDs stay out of navigation')
+    assert.equal(await page.locator('.nav-scroll .nav-item').count(), 3, 'all + two channel entries')
+    assert.equal(await page.locator('.top-bar > .nav-item').count(), 1, 'one management entry')
+    assert.equal(await page.locator('.top-bar').evaluate((element) => element.textContent.includes('qq-account-1')), false, 'connector IDs stay out of navigation')
 
     await page.getByRole('button', { name: '刷新' }).click()
     await page.waitForFunction(() => document.querySelector('.message-row[data-message-id="pending-message"] .message-delivery-state')?.textContent === '已发送')
@@ -208,7 +208,7 @@ async function main() {
     await page.locator('.instance-card').filter({ hasText: 'QQ 工作账号' }).getByRole('button', { name: '查看此账号会话' }).click()
     assert.equal(await page.locator('.conversation-row').count(), 1, 'account selection filters conversations')
     assert.equal(await page.locator('.conversation-row').textContent().then((text) => text.includes('会话 2')), true)
-    assert.equal(await page.locator('.nav-pane').evaluate((element) => element.textContent.includes('qq-account-2')), false, 'connector IDs stay out of navigation after account selection')
+    assert.equal(await page.locator('.top-bar').evaluate((element) => element.textContent.includes('qq-account-2')), false, 'connector IDs stay out of navigation after account selection')
     console.log('UI navigation and image placeholder checks passed (synthetic fixture).')
   } finally {
     await browser.close()

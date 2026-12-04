@@ -3,7 +3,7 @@
   "short_name": "Message Center",
   "id": "./",
   "start_url": "./app",
-  "scope": "./",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#f3f3f3",
   "theme_color": "#0067c0",
