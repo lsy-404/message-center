@@ -1,0 +1,14 @@
+#!/bin/sh
+# The desktop has no document viewers: a file a client opens goes to the downloads folder, which the remote view hands
+# to the browser. Folders and links go to the stock xdg-open.
+case "$1" in
+  file://*) FILE="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlsplit(sys.argv[1]).path))' "$1")" ;;
+  *) FILE="$1" ;;
+esac
+[ -f "$FILE" ] || exec /usr/bin/xdg-open "$@"
+DIR="$(xdg-user-dir DOWNLOAD)"
+NAME="$(basename -- "$FILE")"
+if [ "$FILE" -ef "$DIR/$NAME" ]; then
+  exec touch -- "$FILE"
+fi
+cp -- "$FILE" "$DIR/.$NAME" && chmod u+w -- "$DIR/.$NAME" && mv -f -- "$DIR/.$NAME" "$DIR/$NAME"

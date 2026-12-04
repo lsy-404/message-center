@@ -27,6 +27,9 @@ fi
 [ -f "$I/product-uuid" ] || hex 16 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/' > "$I/product-uuid"
 # Realtek's OUI, the NIC most desktops ship with.
 [ -f "$I/mac-address" ] || hex 3 | sed -E 's/(..)(..)(..)/00:e0:4c:\1:\2:\3/' > "$I/mac-address"
+# The remote view hands new files in this folder to the browser.
+mkdir -p "$I/config/.config" "$I/config/Desktop/下载"
+printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\nXDG_DOWNLOAD_DIR="$HOME/Desktop/下载"\n' > "$I/config/.config/user-dirs.dirs"
 HOST="$(cat "$I/hostname")"
 # Without provenance attestations an unchanged build keeps the same image id, so all instances share one image.
 docker build --pull --provenance=false -q -t "$IMAGE" "$SRC" >/dev/null

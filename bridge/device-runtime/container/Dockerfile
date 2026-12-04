@@ -9,6 +9,7 @@ RUN rm -rf /etc/service/pipewire /etc/service/pipewire-pulse /etc/service/wirepl
 RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm xdotool xclip sqlcipher \
  && npm install -g corepack@0.36.0 && corepack enable \
  && rm -rf /var/lib/apt/lists/*
+COPY --chmod=755 xdg-open /usr/local/bin/xdg-open
 WORKDIR /opt/mc-input
 COPY package.json pnpm-lock.yaml mc-input.mjs ./
 RUN corepack pnpm install --prod --frozen-lockfile \

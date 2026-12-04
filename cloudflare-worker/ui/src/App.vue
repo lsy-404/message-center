@@ -278,13 +278,42 @@ const selectionKey = computed(() => selectedContactId.value
 const listItems = computed<Conversation[]>(() =>
   aggregateContacts(snapshot.value.conversations, snapshot.value.contacts) as Conversation[],
 )
-const desktopHref = (name: string) => `/devices/?desktop=${encodeURIComponent(name)}`
+const nativeDesktops = computed(() => {
+  const groups = new Map<string, { key: string, connectors: Connector[] }>()
+  for (const connector of snapshot.value.connectors) {
+    if (!connector.native) continue
+    const key = connector.nativeDesktop || connector.id
+    const group = groups.get(key)
+    if (group) group.connectors.push(connector)
+    else groups.set(key, { key, connectors: [connector] })
+  }
+  const desktops = [...groups.values()].map((group) => {
+    const ids = new Set(group.connectors.map((connector) => connector.id))
+    return {
+      key: group.key,
+      state: worstState(group.connectors),
+      channel: [...new Set(group.connectors.map((connector) => channelLabel(connector)))].join(' · '),
+      account: group.connectors.map((connector) => connector.accountLabel).join(' · '),
+      unread: unreadTotal(snapshot.value.conversations.filter((item) => ids.has(item.connectorId))),
+      connector: group.connectors[0],
+      src: `/devices/desktop?desktop=${encodeURIComponent(group.key)}`,
+    }
+  })
+  return desktops.map((desktop) => ({
+    ...desktop,
+    label: desktops.filter((item) => item.channel === desktop.channel).length > 1
+      ? `${desktop.channel} · ${desktop.account}` : desktop.channel,
+  }))
+})
+const activeNativeDesktop = computed(() => viewMode.value === 'native'
+  ? nativeDesktops.value.find((item) => item.key === nativeDesktopKey.value) ?? null : null)
+const nativeViewActive = computed(() => !!activeNativeDesktop.value)
 const filters = computed(() => {
   const summarize = (items: Conversation[]) => ({
     count: items.length,
     unread: unreadTotal(items),
   })
-  // One entry per source and account.
+  // One entry per source and account, as each desktop is its own entry in the native view.
   const sources = new Map<string, Connector[]>()
   for (const connector of snapshot.value.connectors) {
     if (!snapshot.value.conversations.some((item) => item.connectorId === connector.id)) continue
@@ -315,8 +344,29 @@ const orderedFilters = computed(() => {
 })
 const navItems = computed(() => {
   const [all, ...rest] = orderedFilters.value
-  const items = [{ ...all, members: [] as string[] }]
-  for (const filter of rest) items.push({ ...filter, members: [filter.connectorId] })
+  const items = [{ ...all, desktopKey: '', members: [] as string[] }]
+  const desktopOf = new Map<string, string>()
+  if (viewMode.value === 'native') {
+    for (const connector of snapshot.value.connectors) {
+      const key = connector.nativeDesktop || connector.id
+      if (connector.native) desktopOf.set(connector.id, key)
+    }
+  }
+  const placed = new Set<string>()
+  for (const filter of rest) {
+    const key = desktopOf.get(filter.connectorId)
+    const desktop = key === undefined ? undefined : nativeDesktops.value.find((item) => item.key === key)
+    if (!desktop) {
+      items.push({ ...filter, desktopKey: '', members: [filter.connectorId] })
+    } else if (!placed.has(desktop.key)) {
+      placed.add(desktop.key)
+      items.push({
+        id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
+        count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '', state: desktop.state as ConnectorState | null,
+        members: rest.filter((item) => desktopOf.get(item.connectorId) === desktop.key).map((item) => item.connectorId),
+      })
+    }
+  }
   return items
 })
 const connectorCounts = computed(() => {
@@ -480,6 +530,15 @@ const canSend = computed(() => {
       ))))
 })
 
+function filterConnectors(filterId: string, connectorId = '') {
+  return snapshot.value.connectors.filter((connector) => {
+    if (connectorId) return connector.id === connectorId
+    if (filterId === 'protocol:qq') return connector.kind === 'qq'
+    if (filterId.startsWith('channel:')) return channelLabel(connector) === filterId.slice('channel:'.length)
+    return false
+  })
+}
+
 function channelLabel(item: Connector | Conversation | null | undefined) {
   if (!item) return '未知'
   if ('channelLabel' in item && item.channelLabel) return normalizeChannelLabel(item.channelLabel)
@@ -537,9 +596,15 @@ function initials(value?: string | null) {
 }
 
 const STATE_LABELS: Record<ConnectorState, string> = { online: '在线', busy: '忙', fault: '故障', offline: '离线' }
+const STATE_SEVERITY: ConnectorState[] = ['online', 'busy', 'offline', 'fault']
 
 function statusLabel(state?: string | null) {
   return STATE_LABELS[state as ConnectorState] ?? STATE_LABELS.offline
+}
+
+function worstState(connectors: Connector[]): ConnectorState {
+  return connectors.reduce<ConnectorState>((worst, connector) =>
+    STATE_SEVERITY.indexOf(connector.state) > STATE_SEVERITY.indexOf(worst) ? connector.state : worst, 'online')
 }
 
 function statusIcon(state: ConnectorState) {
@@ -1786,6 +1851,8 @@ watch(() => snapshot.value.filteredCount, () => {
   if (showFiltered.value) void loadFiltered()
 })
 
+const VIEW_MODE_KEY = 'message-center:view-mode'
+const NATIVE_DESKTOP_KEY = 'message-center:native-desktop'
 const NAV_ORDER_KEY = 'message-center:nav-order'
 
 function readStored(key: string) {
@@ -1802,6 +1869,8 @@ function writeStored(key: string, value: string) {
   } catch { /* storage unavailable */ }
 }
 
+const viewMode = ref<'info' | 'native'>(readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
+const nativeDesktopKey = ref(readStored(NATIVE_DESKTOP_KEY))
 
 function readNavOrder() {
   try {
@@ -1919,7 +1988,8 @@ function onNavPointerUp() {
 
 function onNavClick(item: NavItem) {
   if (navSuppressClick) return
-  selectFilter(item.id, item.connectorId)
+  if (item.desktopKey) selectNativeDesktop(item.desktopKey)
+  else selectFilter(item.id, item.connectorId)
 }
 
 function onNavContextMenu(event: Event) {
@@ -1935,13 +2005,53 @@ function onNavKeydown(event: KeyboardEvent, item: NavItem) {
   moveNavItem(item, target, event.key === 'ArrowDown')
 }
 
-function showInfoStream() {
-  showFiltered.value = false
+function storeDesktopKey(key: string) {
+  nativeDesktopKey.value = key
+  writeStored(NATIVE_DESKTOP_KEY, key)
 }
 
-function isNavItemActive(item: { id: string, connectorId: string }) {
+function showInfoStream() {
+  showFiltered.value = false
+  if (viewMode.value === 'native' && nativeDesktopKey.value) storeDesktopKey('')
+}
+
+function showInfoView() {
+  const connector = activeNativeDesktop.value?.connector
+  viewMode.value = 'info'
+  writeStored(VIEW_MODE_KEY, 'info')
+  showFiltered.value = false
+  showInstances.value = false
+  if (!connector) return
+  selectFilter(connector.kind === 'qq' ? 'protocol:qq' : `channel:${channelLabel(connector)}`, connector.id)
+}
+
+function showNativeView(connector?: Connector | null) {
+  if (connector) {
+    storeDesktopKey(connector.nativeDesktop || connector.id)
+  } else {
+    const keys = new Set(filterConnectors(activeFilter.value, activeConnectorId.value)
+      .map((item) => item.nativeDesktop || item.id))
+    const inScope = nativeDesktops.value.filter((desktop) => keys.has(desktop.key))
+    storeDesktopKey(inScope.find((desktop) => desktop.key === nativeDesktopKey.value)?.key ?? inScope[0]?.key ?? '')
+  }
+  viewMode.value = 'native'
+  writeStored(VIEW_MODE_KEY, 'native')
+  showInstances.value = false
+  showFiltered.value = false
+  mobileThread.value = false
+}
+
+function isNavItemActive(item: { id: string, desktopKey: string, connectorId: string }) {
+  if (item.desktopKey) return item.desktopKey === activeNativeDesktop.value?.key
   return activeFilter.value === item.id && (!item.connectorId || activeConnectorId.value === item.connectorId)
-    && !overlayPane.value
+    && !overlayPane.value && !nativeViewActive.value
+}
+
+function selectNativeDesktop(key: string) {
+  storeDesktopKey(key)
+  showInstances.value = false
+  showFiltered.value = false
+  mobileThread.value = false
 }
 
 async function uploadFiles(event: Event) {
@@ -2541,6 +2651,11 @@ onUnmounted(() => {
         </span>
       </div>
 
+      <div v-if="nativeDesktops.length" class="view-switch" role="group" aria-label="视图">
+        <button type="button" :class="{ active: viewMode === 'info' }" :aria-pressed="viewMode === 'info'" @click="showInfoView()">解析</button>
+        <button type="button" :class="{ active: viewMode === 'native' }" :aria-pressed="viewMode === 'native'" @click="showNativeView()">远程视图</button>
+      </div>
+
       <nav class="nav-scroll" aria-label="收件箱分类">
         <div class="nav-section" :class="{ 'is-touch-dragging': navTouching }">
           <p class="nav-label">收件箱</p>
@@ -2587,8 +2702,9 @@ onUnmounted(() => {
             <span class="nav-copy">{{ filter.label }}</span>
             <span v-if="filter.state" class="sr-only">，{{ statusLabel(filter.state) }}</span>
             <span v-if="filter.unread" class="nav-count is-unread" aria-hidden="true">{{ filter.unread > 99 ? '99+' : filter.unread }}</span>
-            <span v-else class="nav-count" aria-hidden="true">{{ filter.count }}</span>
-            <span class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
+            <span v-else-if="!filter.desktopKey" class="nav-count" aria-hidden="true">{{ filter.count }}</span>
+            <span v-if="filter.desktopKey && filter.unread" class="sr-only">，{{ filter.unread }} 条未读</span>
+            <span v-else-if="!filter.desktopKey" class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
           </button>
           <button
             class="nav-item"
@@ -2643,7 +2759,16 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <section v-if="!overlayPane" class="conversation-pane" aria-label="会话列表">
+    <iframe
+      v-if="activeNativeDesktop && !overlayPane"
+      :key="activeNativeDesktop.key"
+      class="native-frame"
+      :src="activeNativeDesktop.src"
+      :title="activeNativeDesktop.label"
+      allow="clipboard-read; clipboard-write; autoplay; fullscreen"
+    />
+
+    <section v-if="!overlayPane && !nativeViewActive" class="conversation-pane" aria-label="会话列表">
       <header class="pane-header">
         <div class="pane-title">
           <h1>{{ conversationListTitle }}</h1>
@@ -2844,7 +2969,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <section v-if="!overlayPane" class="content-pane" aria-label="会话详情">
+    <section v-if="!overlayPane && !nativeViewActive" class="content-pane" aria-label="会话详情">
       <template v-if="selectedConversation && threadIdentity">
         <header class="thread-header">
           <button class="quiet-button mobile-back" type="button" aria-label="返回收件箱" title="返回收件箱" @click="mobileThread = false">
@@ -2890,7 +3015,10 @@ onUnmounted(() => {
             :aria-expanded="contactPanel !== ''"
             @click="openContactPanel"
           >{{ selectedContact ? '管理联系人' : '关联联系人' }}</button>
-          <a v-if="selectedConversationConnector?.native" class="header-text-button" :href="desktopHref(selectedConversationConnector.nativeDesktop ?? '')">聊天桌面</a>
+          <div v-if="selectedConversationConnector?.native" class="segmented" role="group" aria-label="显示模式">
+            <button type="button" class="active" aria-pressed="true">解析</button>
+            <button type="button" aria-pressed="false" @click="showNativeView(selectedConversationConnector)">远程视图</button>
+          </div>
         </header>
 
         <section v-if="contactPanel" class="contact-panel" aria-label="联系人">
@@ -3528,11 +3656,13 @@ onUnmounted(() => {
               :disabled="!snapshot.conversations.some((conversation) => conversation.connectorId === connector.id)"
               @click="selectFilter(connector.kind === 'qq' ? 'protocol:qq' : `channel:${channelLabel(connector)}`, connector.id)"
             ><span>查看此账号会话</span><AppIcon name="arrowRight" :size="14" /></FluentButton>
-            <a
+            <FluentButton
               v-if="connector.native"
-              class="fluent-button fluent-button--subtle instance-open-button"
-              :href="desktopHref(connector.nativeDesktop ?? '')"
-            ><span>聊天桌面</span><AppIcon name="arrowRight" :size="14" /></a>
+              class="instance-open-button"
+              tone="subtle"
+              type="button"
+              @click="showNativeView(connector)"
+            ><span>远程视图</span><AppIcon name="arrowRight" :size="14" /></FluentButton>
           </footer>
         </article>
         <div v-if="!snapshot.connectors.length && !loading" class="empty-state">

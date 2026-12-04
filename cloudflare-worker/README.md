@@ -8,7 +8,7 @@
 - `ui/`：Vue 3 + Vite 前端。Worker 在认证后通过静态资产绑定返回带哈希的构建产物；页面与 API 均显式禁用缓存。图标为内联的 Fluent UI System Icons；会话行与消息带 `data-*` 状态属性、`<time datetime>` 时间与 ARIA 语义，供浏览器中的 AI agent 直接读取。收件箱在页面可见且联网时轮询，请求结束后才安排下一次刷新；失败时指数退避至最多 60 秒，页面隐藏或离线时暂停，恢复后立即刷新。
 - `worker/schema.sql`：D1 schema。`connector_instances` 是连接实例表，不对渠道类型设置唯一约束。
 - `connector_instances.native_desktop`：实例所在原生客户端远程桌面的名称，由 `POST /api/connectors/register` 的 `nativeDesktop` 写入。`/api/inbox` 的 `connectors[]` 返回 `nativeDesktop` 与 `native`（已设置桌面名称）。
-- 网页是会话列表、消息线程与输入框。实例设置了原生桌面时，导航栏、会话标题栏和“接入管理”卡片提供“原生”链接，整页跳转到设备控制台 `/devices/?desktop=<nativeDesktop>`；远程桌面由设备控制台提供并鉴权，本 Worker 不转发。
+- 网页是会话列表、消息线程与输入框。实例设置了远程桌面时，可在“解析”与“远程视图”之间切换；远程视图嵌入设备控制台的 `/devices/desktop?desktop=<nativeDesktop>`，由设备控制台提供并鉴权，本 Worker 不转发。
 - `wrangler.jsonc`：本地开发与 Wrangler 生产部署配置。
 - 客户端登录态和供应商凭据只保留在设备 relay 或对应云 relay 中。
 - relay 只向 `message.example.com` 发起出站 HTTPS。

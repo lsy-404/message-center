@@ -422,9 +422,6 @@ a.nav-item { text-decoration: none; }
 }
 .segmented button {
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   min-width: 44px;
   height: 28px;
   padding: 0 10px;
@@ -571,6 +568,11 @@ a.nav-item { text-decoration: none; }
 .thread-header { gap: 12px; padding: 10px 20px; }
 .nav-item.is-disabled, .nav-item.is-disabled:hover { color: var(--text-disabled); background: transparent; cursor: not-allowed; }
 .nav-item.is-disabled .nav-glyph { opacity: .5; }
+.view-switch { display: flex; margin: 4px 12px 8px; padding: 2px; border: 1px solid var(--ctrl-border); border-radius: 7px; background: var(--subtle-tertiary); }
+.view-switch button { flex: 1; height: 28px; border: 0; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 13px; cursor: pointer; }
+.view-switch button:hover { color: var(--text-primary); }
+.view-switch button.active { color: var(--text-primary); background: var(--ctrl-fill-secondary); box-shadow: var(--shadow-soft); font-weight: 600; }
+.native-frame { grid-column: 2 / -1; width: 100%; height: 100%; min-width: 0; min-height: 0; border: 0; background: var(--thread-bg); }
 .thread-avatar { width: 40px; height: 40px; font-size: 14px; }
 .thread-title { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 4px; }
 .thread-header h2 { margin: 0; overflow: hidden; font-size: 16px; font-weight: 600; line-height: 1.25; text-overflow: ellipsis; white-space: nowrap; }
@@ -587,7 +589,7 @@ a.nav-item { text-decoration: none; }
 .contact-channels { display: inline-flex; flex: 0 0 auto; gap: 2px; }
 .contact-channel { display: grid; min-width: 15px; height: 15px; padding: 0 2px; place-items: center; border-radius: 4px; font-size: 9px; font-weight: 700; line-height: 1; }
 .message-channel { padding: 0 6px; border-radius: 8px; font-size: 11px; font-weight: 600; line-height: 16px; }
-.header-text-button { flex: 0 0 auto; padding: 5px 10px; border: 1px solid var(--ctrl-border); border-radius: 6px; color: var(--text-primary); background: var(--ctrl-fill-secondary); font: inherit; font-size: 13px; text-decoration: none; cursor: pointer; }
+.header-text-button { flex: 0 0 auto; padding: 5px 10px; border: 1px solid var(--ctrl-border); border-radius: 6px; color: var(--text-primary); background: var(--ctrl-fill-secondary); font: inherit; font-size: 13px; cursor: pointer; }
 .header-text-button:hover { background: var(--row-hover); }
 .contact-panel {
   position: absolute;
@@ -1143,7 +1145,6 @@ a.nav-item { text-decoration: none; }
 .capability-group.is-send .capability-chip { border-color: var(--bubble-owner-border); color: var(--accent-soft-text); background: var(--accent-soft); }
 .instance-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: auto; padding: 8px 10px 10px; border-top: 1px solid var(--stroke-divider); }
 .instance-open-button.fluent-button { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--accent-base); font-size: 13px; }
-.instance-open-button.fluent-button { text-decoration: none; }
 .instance-open-button.fluent-button:hover:not(:disabled) { background: var(--row-hover); }
 
 .instance-settings { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--stroke-divider); font-size: 13px; }
@@ -1241,7 +1242,9 @@ button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px sol
   .content-pane { display: none; grid-row: 1; grid-column: 2; }
   .mc-shell.is-thread-open .conversation-pane { display: none; }
   .mc-shell.is-thread-open .content-pane { display: grid; }
-  .instances-pane { grid-row: 1; grid-column: 2; }
+  .instances-pane, .native-frame { grid-row: 1; grid-column: 2; }
+  .view-switch { margin-inline: 0; flex-direction: column; }
+  .view-switch button { font-size: 12px; padding: 0; }
   .mobile-back { display: inline-grid; }
   .thread-header { flex-wrap: wrap; gap: 6px 10px; padding-inline: 10px 14px; }
   .thread-title { flex-basis: 120px; }
