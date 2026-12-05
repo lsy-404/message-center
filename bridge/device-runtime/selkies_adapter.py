@@ -1072,6 +1072,8 @@ def scan(request, config):
     folder_state = dict(cursor.get("folder") or {})
     limit = max(1, min(int(request.get("limit") or 100), 100))
     now = int(time.time() * 1000)
+    # Senders whose picture went out in the last committed scan count as refreshed only now.
+    state.setdefault("senders", {}).update({k: v for k, v in (cursor.get("sa") or {}).items() if isinstance(v, int)})
     full_at = cursor.get("full") if isinstance(cursor.get("full"), int) else 0
 
     rows = main_rows(driver, tree) or []
@@ -1114,7 +1116,7 @@ def scan(request, config):
         quiet += missing_avatars(driver, desktop, state, feed, quiet, now, started)
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online",
-                "cursor": dict(cursor, **{driver: store_cursor}),
+                "cursor": dict(cursor, sa=sent_senders(sender_avatars, now), **{driver: store_cursor}),
                 "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "active": True,
                 "more": bool(feed and feed["more"])}
     if driver == "qq":
@@ -1235,7 +1237,7 @@ def scan(request, config):
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
             "cursor": {"chats": dict(kept), "folder": folder_state, "full": now, "a": aggregate_print if readable else None,
-                       driver: store_cursor},
+                       "sa": sent_senders(sender_avatars, now), driver: store_cursor},
             "messages": messages, "conversationProfiles": profiles, "senderAvatars": sender_avatars, "active": True,
             "more": more}
 
@@ -2189,9 +2191,14 @@ def feed_cursor(previous, items):
     return [last, sorted(set(earlier) | {item["id"] for item in items if item["time"] == last})[-50:]]
 
 
+def sent_senders(avatars, now):
+    return {item["senderId"]: now for item in avatars}
+
+
 def sender_pictures(driver, desktop, state, messages, now, started):
     """Profile pictures for the senders of `messages` not refreshed within a week, a few per scan and only while the
-    scan has time left: QQ's from its avatar service, WeChat's from its own databases."""
+    scan has time left: QQ's from its avatar service, WeChat's from its own databases. A sender is refreshed once the
+    scan that carried its picture is committed (see the cursor's "sa"), so a rejected upload is tried again."""
     refreshed = state.setdefault("senders", {})
     prefix = driver + "-"
     due = [sender for sender in dict.fromkeys(m["senderId"] for m in messages if m.get("senderId"))
@@ -2202,12 +2209,11 @@ def sender_pictures(driver, desktop, state, messages, now, started):
         if time.monotonic() - started > 45:
             break
         data = qq_avatar("direct", sender[len(prefix):]) if driver == "qq" else pictures.get(sender[len(prefix):])
-        if driver == "wechat":
+        if data is None and driver == "wechat":
             refreshed[sender] = now
         if data is None or size + len(data) > MAX_SENDER_AVATAR_BATCH:
             continue
         size += len(data)
-        refreshed[sender] = now
         out.append({"senderId": sender, "avatarBase64": base64.b64encode(data).decode("ascii")})
     return out
 

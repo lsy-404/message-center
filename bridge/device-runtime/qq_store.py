@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ElementTree
 
 ROOT = "/config/.config/QQ"
 HEADER = 1024
@@ -220,8 +221,8 @@ def text(value):
 
 
 def gray_tip_text(parts):
-    """A grey notice as the client renders it: its JSON items, members named from the element's own name table; a pat
-    carries its parts as key/value pairs instead."""
+    """A grey notice as the client renders it: its JSON items or XML tip, members named from the element's own name
+    table; a pat carries its parts as key/value pairs instead."""
     names = []
     for number, value in parts:
         if number == 48210 and isinstance(value, bytes):
@@ -244,6 +245,14 @@ def gray_tip_text(parts):
                 return ""
             return "".join(item.get("nm") or by_uid.get(item.get("uid") or "", "") if item.get("type") == "qq"
                            else item.get("txt") or "" for item in items).strip()
+    for number, value in parts:
+        if number == 48214 and isinstance(value, bytes):
+            try:
+                tree = ElementTree.fromstring(text(value))
+            except ElementTree.ParseError:
+                return ""
+            return "".join(by_uid.get(item.get("uin") or "") or item.get("jp") or "" if item.tag == "qq"
+                           else item.get("txt") or "" for item in tree).strip()
     return ""
 
 
