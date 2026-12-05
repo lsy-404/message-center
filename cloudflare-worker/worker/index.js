@@ -1870,27 +1870,6 @@ async function readGroupTextBackups(env, url) {
   return json({ ok: true, backups, retentionDays: 30 });
 }
 
-async function readStickers(env) {
-  // GIFs count as stickers too: chat clients deliver them that way, and older imports carry no presentation mark.
-  const rows = await env.DB.prepare(`
-    SELECT a.id, a.file_name, a.mime_type, a.size_bytes, a.sha256, MAX(a.created_at) AS newest, COUNT(*) AS uses
-    FROM attachments a JOIN messages m ON m.id = a.message_id
-    WHERE a.state = 'received' AND a.object_key IS NOT NULL AND a.mime_type LIKE 'image/%'
-      AND a.size_bytes <= 3145728
-      AND (a.mime_type = 'image/gif' OR EXISTS (
-        SELECT 1 FROM json_each(
-          CASE WHEN json_valid(m.metadata_json) THEN m.metadata_json ELSE '{}' END, '$.attachments') j
-        WHERE json_extract(j.value, '$.externalId') = a.external_id
-          AND json_extract(j.value, '$.presentation') = 'sticker'))
-    GROUP BY a.sha256
-    ORDER BY uses DESC, newest DESC
-    LIMIT 60
-  `).all();
-  return (rows.results || []).map((row) => ({
-    id: row.id, fileName: row.file_name, mimeType: row.mime_type, sizeBytes: row.size_bytes, sha256: row.sha256,
-  }));
-}
-
 // Unread counts mirror the client's, which clears only when the chat is opened there. Opening the chat here sets a
 // baseline that hides the count seen so far; a count below the baseline means the chat was read in the client.
 function visibleUnread(unread, baseline) {
@@ -4273,9 +4252,6 @@ export default {
       const stickerPackResponse = await handleStickerPackRoute(request, env, identity, url,
         { json, readJson, audit, imageMime, cleanName });
       if (stickerPackResponse) return stickerPackResponse;
-      if (url.pathname === "/api/stickers" && request.method === "GET") {
-        return json({ ok: true, stickers: await readStickers(env) });
-      }
       if (url.pathname === "/api/group-text-backups" && request.method === "GET") {
         return await readGroupTextBackups(env, url);
       }

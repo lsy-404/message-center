@@ -2108,31 +2108,33 @@ async function stageFiles(selectedFiles: File[]) {
 
 type Sticker = { id: string, fileName: string, mimeType: string, sizeBytes: number, sha256: string, path: string }
 type StickerPack = { id: string, name: string, images: Sticker[] }
+const FAVORITES = 'favorites'
 const stickerOpen = ref(false)
-const stickers = ref<Sticker[] | null>(null)
+const stickerFavorites = ref<Sticker[]>([])
 const stickerPacks = ref<StickerPack[]>([])
-const stickerTab = ref('recent')
+const stickerTab = ref(FAVORITES)
+const stickersLoaded = ref(false)
 const stickersLoading = ref(false)
 const stickersFailed = ref(false)
 const stickerPicker = ref<HTMLElement | null>(null)
 const canSendImages = computed(() => canSendFiles.value && supportsAttachment(
   selectedConversation.value?.capabilities ?? [], 'image/gif', 'sticker.gif',
 ))
-const visibleStickers = computed(() => stickerTab.value === 'recent'
-  ? stickers.value ?? []
+const visibleStickers = computed(() => stickerTab.value === FAVORITES
+  ? stickerFavorites.value
   : stickerPacks.value.find((pack) => pack.id === stickerTab.value)?.images ?? [])
 
-function withPath(sticker: Omit<Sticker, 'path'>, base: string): Sticker {
-  return { ...sticker, path: `${base}/${encodeURIComponent(sticker.id)}` }
+function withPath(sticker: Omit<Sticker, 'path'>): Sticker {
+  return { ...sticker, path: `${appPath('/api/sticker-images')}/${encodeURIComponent(sticker.id)}` }
 }
 
 async function loadStickerPacks() {
-  const { packs } = await api<{ packs: StickerPack[] }>('/api/sticker-packs')
-  stickerPacks.value = packs.map((pack) => ({
-    ...pack, images: pack.images.map((image) => withPath(image, appPath('/api/sticker-images'))),
-  }))
-  if (stickerTab.value !== 'recent' && !stickerPacks.value.some((pack) => pack.id === stickerTab.value)) {
-    stickerTab.value = 'recent'
+  const data = await api<{ packs: StickerPack[], favorites: Omit<Sticker, 'path'>[] }>('/api/sticker-packs')
+  stickerPacks.value = data.packs.map((pack) => ({ ...pack, images: pack.images.map(withPath) }))
+  stickerFavorites.value = data.favorites.map(withPath)
+  stickersLoaded.value = true
+  if (stickerTab.value !== FAVORITES && !stickerPacks.value.some((pack) => pack.id === stickerTab.value)) {
+    stickerTab.value = FAVORITES
   }
 }
 
@@ -2140,8 +2142,7 @@ async function loadStickers() {
   stickersLoading.value = true
   stickersFailed.value = false
   try {
-    const [recent] = await Promise.all([api<{ stickers: Omit<Sticker, 'path'>[] }>('/api/stickers'), loadStickerPacks()])
-    stickers.value = recent.stickers.map((sticker) => withPath(sticker, appPath('/api/files')))
+    await loadStickerPacks()
   } catch {
     stickersFailed.value = true
   } finally {
@@ -2151,37 +2152,75 @@ async function loadStickers() {
 
 function toggleStickers() {
   stickerOpen.value = !stickerOpen.value
-  if (stickerOpen.value && (stickers.value === null || stickersFailed.value) && !stickersLoading.value) void loadStickers()
+  if (stickerOpen.value && !stickersLoading.value) void loadStickers()
 }
 
 async function pickSticker(sticker: Sticker) {
   stickerOpen.value = false
+  const conversation = selectedConversation.value
+  if (!conversation || sendingConversationIds.value.has(conversation.id)
+      || uploadingConversationIds.value.has(conversation.id)) return
+  const targetConversationId = conversation.id
+  sendingConversationIds.value = new Set([...sendingConversationIds.value, targetConversationId])
   try {
     const response = await fetch(sticker.path, { credentials: 'same-origin' })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const blob = await response.blob()
-    await stageFiles([new File([blob], sticker.fileName, { type: sticker.mimeType })])
+    const form = new FormData()
+    form.append('file', new File([await response.blob()], sticker.fileName, { type: sticker.mimeType }))
+    const { attachment } = await api<{ attachment: StagedAttachment }>('/api/files', { method: 'POST', body: form })
+    try {
+      await api('/api/messages/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: targetConversationId,
+          body: '',
+          attachmentIds: [attachment.id],
+          clientRequestId: `web-${crypto.randomUUID()}`,
+        }),
+      })
+    } catch (error) {
+      await api(`/api/files/${encodeURIComponent(attachment.id)}`, { method: 'DELETE' }).catch(() => {})
+      throw error
+    }
   } catch (error) {
-    notify(`表情加载失败：${error instanceof Error ? error.message : String(error)}`)
+    notify(`表情发送失败：${error instanceof Error ? error.message : String(error)}`)
+    return
+  } finally {
+    const remaining = new Set(sendingConversationIds.value)
+    remaining.delete(targetConversationId)
+    sendingConversationIds.value = remaining
+  }
+  notify('已加入发送队列')
+  if (selectedId.value === targetConversationId) pendingScrollToBottomId = targetConversationId
+  try {
+    await load(selectedId.value, true, selectedId.value === targetConversationId)
+  } catch {
+    notify('已加入发送队列，列表稍后自动刷新')
   }
 }
 
 const packManageOpen = ref(false)
 const packBusy = ref(false)
-const managedPackId = ref('')
+const managedPackId = ref(FAVORITES)
+const selectedImageId = ref('')
 const newPackName = ref('')
 const renamedPackName = ref('')
 const managedPack = computed(() => stickerPacks.value.find((pack) => pack.id === managedPackId.value) ?? null)
+const managedImages = computed(() => managedPackId.value === FAVORITES
+  ? stickerFavorites.value : managedPack.value?.images ?? [])
+const selectedImage = computed(() => managedImages.value.find((image) => image.id === selectedImageId.value) ?? null)
+const moveTargets = computed(() => stickerPacks.value.filter((pack) => pack.id !== managedPackId.value))
 
 function openPackManager() {
   stickerOpen.value = false
   packManageOpen.value = true
-  if (!managedPack.value) managedPackId.value = stickerPacks.value[0]?.id ?? ''
-  renamedPackName.value = managedPack.value?.name ?? ''
+  selectManagedPack(stickerTab.value)
 }
 
 function selectManagedPack(id: string) {
   managedPackId.value = id
+  selectedImageId.value = ''
   renamedPackName.value = managedPack.value?.name ?? ''
 }
 
@@ -2208,6 +2247,7 @@ async function createStickerPack() {
     const { pack } = await api<{ pack: StickerPack }>('/api/sticker-packs', packJson('POST', { name }))
     newPackName.value = ''
     managedPackId.value = pack.id
+    selectedImageId.value = ''
     renamedPackName.value = pack.name
   }, '新建失败')
 }
@@ -2223,11 +2263,10 @@ async function renameStickerPack() {
 
 async function deleteStickerPack() {
   const pack = managedPack.value
-  if (!pack || !window.confirm(`删除表情包“${pack.name}”及其中 ${pack.images.length} 张图片？删除后无法恢复。`)) return
+  if (!pack || !window.confirm(`删除系列“${pack.name}”及其中 ${pack.images.length} 张图片？删除后无法恢复。`)) return
   await runPackAction(async () => {
     await api(`/api/sticker-packs/${pack.id}`, { method: 'DELETE' })
-    managedPackId.value = stickerPacks.value.find((item) => item.id !== pack.id)?.id ?? ''
-    renamedPackName.value = stickerPacks.value.find((item) => item.id === managedPackId.value)?.name ?? ''
+    selectManagedPack(FAVORITES)
   }, '删除失败')
 }
 
@@ -2246,31 +2285,78 @@ async function addPackImages(event: Event) {
   const input = event.target as HTMLInputElement
   const files = [...(input.files ?? [])]
   input.value = ''
-  const pack = managedPack.value
-  if (!pack || !files.length) return
+  if (!files.length) return
+  const url = managedPackId.value === FAVORITES ? '/api/sticker-favorites' : `/api/sticker-packs/${managedPackId.value}/images`
   await runPackAction(async () => {
     for (const file of files) {
       const form = new FormData()
       form.append('file', file)
-      await api(`/api/sticker-packs/${pack.id}/images`, { method: 'POST', body: form })
+      await api(url, { method: 'POST', body: form })
     }
   }, '添加失败')
 }
 
-async function collectSticker(sticker: Sticker) {
+async function shiftPackImage(offset: number) {
   const pack = managedPack.value
-  if (!pack) return
+  const image = selectedImage.value
+  if (!pack || !image) return
+  const ids = pack.images.map((item) => item.id)
+  const from = ids.indexOf(image.id)
+  const to = from + offset
+  if (to < 0 || to >= ids.length) return
+  ids.splice(to, 0, ...ids.splice(from, 1))
   await runPackAction(async () => {
-    await api(`/api/sticker-packs/${pack.id}/images/from-attachment`, packJson('POST', { attachmentId: sticker.id }))
-  }, '添加失败')
+    await api(`/api/sticker-packs/${pack.id}/images/order`, packJson('PUT', { ids }))
+  }, '排序失败')
 }
 
-async function removePackImage(image: Sticker) {
-  const pack = managedPack.value
-  if (!pack) return
+async function favoritePackImage() {
+  const image = selectedImage.value
+  if (!image) return
   await runPackAction(async () => {
-    await api(`/api/sticker-packs/${pack.id}/images/${image.id}`, { method: 'DELETE' })
+    await api('/api/sticker-favorites', packJson('POST', { imageId: image.id }))
+    notify('已收藏')
+  }, '收藏失败')
+}
+
+async function movePackImage(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const target = select.value
+  select.value = ''
+  const pack = managedPack.value
+  const image = selectedImage.value
+  if (!pack || !image || !target) return
+  await runPackAction(async () => {
+    await api(`/api/sticker-packs/${pack.id}/images/${image.id}`, packJson('PUT', { packId: target }))
+    selectedImageId.value = ''
+  }, '移动失败')
+}
+
+async function removePackImage() {
+  const image = selectedImage.value
+  if (!image) return
+  await runPackAction(async () => {
+    await api(managedPack.value
+      ? `/api/sticker-packs/${managedPack.value.id}/images/${image.id}`
+      : `/api/sticker-favorites/${image.id}`, { method: 'DELETE' })
+    selectedImageId.value = ''
   }, '移除失败')
+}
+
+const favoritedAttachmentIds = ref(new Set<string>())
+
+function canFavorite(file: Attachment) {
+  return /^image\/(png|jpeg|gif|webp)$/.test(file.mimeType ?? '') && Number(file.sizeBytes ?? 0) <= 3 * 1024 * 1024
+}
+
+async function favoriteAttachment(file: Attachment) {
+  try {
+    await api('/api/sticker-favorites', packJson('POST', { attachmentId: file.id }))
+    favoritedAttachmentIds.value = new Set([...favoritedAttachmentIds.value, file.id])
+    notify('已收藏')
+  } catch (error) {
+    notify(`收藏失败：${error instanceof Error ? error.message : String(error)}`)
+  }
 }
 
 function onStickerPointer(event: PointerEvent) {
@@ -3192,6 +3278,13 @@ onUnmounted(() => {
                       <span class="file-icon"><AppIcon name="document" :size="18" /></span>
                       <span class="file-copy"><strong>{{ file.presentation === 'sticker' ? 'QQ 表情' : file.fileName }}</strong><small>等待上传</small></span>
                     </span>
+                    <button
+                      v-if="isImage(file) && canFavorite(file) && loadedAttachmentImages.has(`${entry.message.id}:${file.id}`)"
+                      type="button"
+                      class="attachment-favorite"
+                      :disabled="favoritedAttachmentIds.has(file.id)"
+                      @click="favoriteAttachment(file)"
+                    >{{ favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏' }}</button>
                   </div>
                 </div>
                 <div v-if="entry.message.email" class="message-status">
@@ -3315,10 +3408,10 @@ onUnmounted(() => {
                     <button
                       type="button"
                       role="tab"
-                      :aria-selected="stickerTab === 'recent'"
-                      :class="{ active: stickerTab === 'recent' }"
-                      @click="stickerTab = 'recent'"
-                    >最近</button>
+                      :aria-selected="stickerTab === FAVORITES"
+                      :class="{ active: stickerTab === FAVORITES }"
+                      @click="stickerTab = FAVORITES"
+                    >收藏</button>
                     <button
                       v-for="pack in stickerPacks"
                       :key="pack.id"
@@ -3330,12 +3423,12 @@ onUnmounted(() => {
                     >{{ pack.name }}</button>
                     <button type="button" class="sticker-manage" @click="openPackManager">管理</button>
                   </div>
-                  <span v-if="stickersLoading" class="sticker-state"><span class="spinner small" />正在加载</span>
-                  <span v-else-if="stickersFailed" class="sticker-state">
+                  <span v-if="stickersLoading && !stickersLoaded" class="sticker-state"><span class="spinner small" />正在加载</span>
+                  <span v-else-if="stickersFailed && !stickersLoaded" class="sticker-state">
                     加载失败 <button type="button" class="sticker-retry" @click="loadStickers">重试</button>
                   </span>
                   <span v-else-if="!visibleStickers.length" class="sticker-state">
-                    {{ stickerTab === 'recent' ? '还没有收到过表情' : '这个表情包还没有图片' }}
+                    {{ stickerTab === FAVORITES ? '还没有收藏' : '这个系列还没有图片' }}
                   </span>
                   <div v-else class="sticker-grid">
                     <button
@@ -3352,18 +3445,23 @@ onUnmounted(() => {
                 </div>
               </div>
               <div v-if="packManageOpen" class="pack-dialog-backdrop" @pointerdown.self="packManageOpen = false">
-                <div class="pack-dialog" role="dialog" aria-modal="true" aria-label="表情包">
+                <div class="pack-dialog" role="dialog" aria-modal="true" aria-label="系列管理">
                   <header>
-                    <strong>表情包</strong>
+                    <strong>系列管理</strong>
                     <button type="button" class="quiet-button" aria-label="关闭" @click="packManageOpen = false">
                       <AppIcon name="dismiss" :size="12" />
                     </button>
                   </header>
                   <form class="pack-create" @submit.prevent="createStickerPack">
-                    <input v-model="newPackName" maxlength="20" placeholder="新表情包名称" aria-label="新表情包名称">
+                    <input v-model="newPackName" maxlength="20" placeholder="新系列名称" aria-label="新系列名称">
                     <button type="submit" :disabled="packBusy || !newPackName.trim()">新建</button>
                   </form>
-                  <ul v-if="stickerPacks.length" class="pack-list">
+                  <ul class="pack-list">
+                    <li :class="{ active: managedPackId === FAVORITES }">
+                      <button type="button" class="pack-name" @click="selectManagedPack(FAVORITES)">
+                        收藏 <small>{{ stickerFavorites.length }}</small>
+                      </button>
+                    </li>
                     <li v-for="pack in stickerPacks" :key="pack.id" :class="{ active: pack.id === managedPackId }">
                       <button type="button" class="pack-name" @click="selectManagedPack(pack.id)">
                         {{ pack.name }} <small>{{ pack.images.length }}</small>
@@ -3372,42 +3470,43 @@ onUnmounted(() => {
                       <button type="button" :disabled="packBusy" :aria-label="`下移 ${pack.name}`" @click="moveStickerPack(pack.id, 1)">下移</button>
                     </li>
                   </ul>
-                  <p v-else class="sticker-state">还没有表情包。输入名称新建一个。</p>
-                  <section v-if="managedPack" class="pack-detail">
-                    <form class="pack-create" @submit.prevent="renameStickerPack">
-                      <input v-model="renamedPackName" maxlength="20" aria-label="表情包名称">
+                  <section class="pack-detail">
+                    <form v-if="managedPack" class="pack-create" @submit.prevent="renameStickerPack">
+                      <input v-model="renamedPackName" maxlength="20" aria-label="系列名称">
                       <button type="submit" :disabled="packBusy || !renamedPackName.trim() || renamedPackName.trim() === managedPack.name">重命名</button>
                       <button type="button" class="danger" :disabled="packBusy" @click="deleteStickerPack">删除</button>
                     </form>
-                    <div v-if="managedPack.images.length" class="sticker-grid">
-                      <div v-for="image in managedPack.images" :key="image.id" class="pack-image">
+                    <div v-if="managedImages.length" class="sticker-grid">
+                      <button
+                        v-for="image in managedImages"
+                        :key="image.id"
+                        type="button"
+                        class="pack-image"
+                        :class="{ selected: image.id === selectedImageId }"
+                        :aria-pressed="image.id === selectedImageId"
+                        :aria-label="image.fileName"
+                        @click="selectedImageId = image.id === selectedImageId ? '' : image.id"
+                      >
                         <img :src="image.path" :alt="image.fileName" loading="lazy">
-                        <button type="button" :disabled="packBusy" :aria-label="`移除 ${image.fileName}`" @click="removePackImage(image)">
-                          <AppIcon name="dismiss" :size="12" />
-                        </button>
-                      </div>
+                      </button>
                     </div>
-                    <p v-else class="sticker-state">这个表情包还没有图片。</p>
+                    <p v-else class="sticker-state">{{ managedPack ? '这个系列还没有图片' : '还没有收藏' }}</p>
+                    <div v-if="selectedImage" class="pack-image-actions">
+                      <template v-if="managedPack">
+                        <button type="button" :disabled="packBusy" @click="shiftPackImage(-1)">前移</button>
+                        <button type="button" :disabled="packBusy" @click="shiftPackImage(1)">后移</button>
+                        <button type="button" :disabled="packBusy" @click="favoritePackImage">收藏</button>
+                        <select v-if="moveTargets.length" :disabled="packBusy" aria-label="移到系列" @change="movePackImage">
+                          <option value="">移到…</option>
+                          <option v-for="pack in moveTargets" :key="pack.id" :value="pack.id">{{ pack.name }}</option>
+                        </select>
+                      </template>
+                      <button type="button" class="danger" :disabled="packBusy" @click="removePackImage">{{ managedPack ? '移除' : '取消收藏' }}</button>
+                    </div>
                     <label class="pack-add">
                       添加图片
                       <input type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp" :disabled="packBusy" @change="addPackImages">
                     </label>
-                    <template v-if="stickers?.length">
-                      <h4>从最近添加</h4>
-                      <div class="sticker-grid">
-                        <button
-                          v-for="sticker in stickers"
-                          :key="sticker.id"
-                          type="button"
-                          class="sticker-item"
-                          :disabled="packBusy"
-                          :aria-label="`添加 ${sticker.fileName}`"
-                          @click="collectSticker(sticker)"
-                        >
-                          <img :src="sticker.path" :alt="sticker.fileName" loading="lazy">
-                        </button>
-                      </div>
-                    </template>
                   </section>
                 </div>
               </div>
@@ -3418,7 +3517,6 @@ onUnmounted(() => {
                 class="char-count"
                 aria-live="polite"
               >{{ draft.length }}/{{ maxTextLength }}</span>
-              <span v-if="canSendText" class="compose-hint">Enter 发送 · Shift+Enter 换行</span>
               <FluentButton class="accent-button" tone="primary" type="button" :disabled="!canSend" @click="send">
                 <AppIcon name="send" :size="16" /><span>发送</span>
               </FluentButton>

@@ -274,6 +274,17 @@ CREATE TABLE IF NOT EXISTS sticker_pack_images (
 );
 CREATE INDEX IF NOT EXISTS idx_sticker_pack_images_pack ON sticker_pack_images(pack_id, position);
 
+CREATE TABLE IF NOT EXISTS sticker_favorites (
+  id TEXT PRIMARY KEY,
+  object_key TEXT NOT NULL UNIQUE,
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL UNIQUE,
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 PRAGMA optimize;
 
 CREATE TABLE IF NOT EXISTS mail_accounts (

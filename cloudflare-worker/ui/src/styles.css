@@ -832,6 +832,9 @@ button { color: inherit; }
 .attachment { padding: 0; }
 .attachment-image, .attachment-video { display: block; width: min(100%, 440px); max-height: 420px; border-radius: 8px; object-fit: contain; background: rgba(0, 0, 0, .08); }
 .attachment-image-sticker { width: min(100%, 160px); max-height: 160px; }
+.attachment-favorite { margin-top: 2px; padding: 0 2px; border: 0; color: var(--text-tertiary); background: transparent; font: inherit; font-size: 11.5px; cursor: pointer; }
+.attachment-favorite:hover:not(:disabled) { color: var(--accent-aa-text); }
+.attachment-favorite:disabled { cursor: default; }
 .attachment-link {
   display: flex;
   min-width: min(280px, 64vw);
@@ -977,9 +980,12 @@ button { color: inherit; }
 .pack-list .pack-name { flex: 1; padding: 4px 6px; border: 0; color: var(--text-primary); background: transparent; text-align: left; }
 .pack-list small { color: var(--text-tertiary); }
 .pack-detail { display: flex; flex-direction: column; gap: 10px; }
-.pack-image { position: relative; display: grid; place-items: center; height: 64px; }
+.pack-image { display: grid; height: 64px; padding: 4px; place-items: center; border: 1px solid transparent; border-radius: 6px; background: transparent; }
 .pack-image img { max-width: 100%; max-height: 100%; object-fit: contain; }
-.pack-image button { position: absolute; top: 0; right: 0; display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; color: var(--text-primary); background: var(--flyout-bg); box-shadow: var(--shadow-card); }
+.pack-image.selected { border-color: var(--accent-base); background: var(--row-hover); }
+.pack-image-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pack-image-actions button, .pack-image-actions select { padding: 4px 8px; border: 1px solid var(--stroke-surface-flyout); border-radius: 4px; color: var(--text-primary); background: transparent; font: inherit; font-size: 12px; }
+.pack-image-actions .danger { color: var(--danger-text); }
 .pack-add { position: relative; align-self: flex-start; }
 .pack-add input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 4px; }
@@ -1000,8 +1006,8 @@ button { color: inherit; }
 .sticker-retry { border: 0; color: var(--accent-aa-text); background: transparent; cursor: pointer; font: inherit; }
 .capability-hint { display: inline-flex; align-items: center; gap: 6px; color: var(--text-tertiary); font-size: 12px; }
 .char-count { color: var(--warning-text); font-size: 12px; font-variant-numeric: tabular-nums; }
-.compose-hint { margin-left: auto; color: var(--text-tertiary); font-size: 11.5px; white-space: nowrap; }
 .accent-button.fluent-button {
+  margin-left: auto;
   display: inline-flex;
   min-width: 76px;
   height: 32px;
@@ -1019,7 +1025,6 @@ button { color: inherit; }
   font-weight: 600;
   cursor: pointer;
 }
-.compose-hint + .accent-button.fluent-button { margin-left: 4px; }
 .accent-button.fluent-button:hover:not(:disabled) { background: var(--accent-hover); }
 .accent-button.fluent-button:active:not(:disabled) { background: var(--accent-pressed); }
 .accent-button.fluent-button:disabled { border-color: transparent; color: var(--text-disabled); background: var(--accent-fill-disabled); opacity: 1; cursor: not-allowed; }
@@ -1170,11 +1175,6 @@ button { color: inherit; }
 button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent-base); outline-offset: 1px; }
 @supports selector(label:has(input:focus-visible)) {
   label:has(input:focus-visible) { outline: 2px solid var(--accent-base); outline-offset: 1px; }
-}
-
-@media (max-width: 1180px) {
-  .compose-hint { display: none; }
-  .compose-hint + .accent-button.fluent-button { margin-left: auto; }
 }
 
 @media (max-width: 1100px) {
