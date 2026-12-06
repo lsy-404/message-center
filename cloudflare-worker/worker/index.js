@@ -2937,6 +2937,35 @@ async function requestPat(request, env, identity, messageId) {
   return json({ ok: true, messageId: newMessageId, commandId, state: "pending" }, 202);
 }
 
+async function directConversationOf(env, messageId) {
+  const row = await env.DB.prepare(`
+    SELECT m.sender_id, m.sender_name, m.direction, c.connector_id, k.kind AS connector_kind,
+      COALESCE(p.conversation_type, 'unknown') AS conversation_type
+    FROM messages m JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = c.connector_id
+    LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id
+      AND p.conversation_external_id = c.external_id
+    WHERE m.id = ?
+  `).bind(messageId).first();
+  if (!row || row.direction !== "inbound") throw new Error("message_not_found");
+  if (!isMentionableGroup(row)) throw new Error("direct_chat_not_available");
+  const senderId = String(row.sender_id || "");
+  const senderName = String(row.sender_name || "").trim();
+  const direct = `
+    SELECT c.id FROM conversations c JOIN conversation_profiles p ON p.connector_id = c.connector_id
+      AND p.conversation_external_id = c.external_id
+    WHERE c.connector_id = ? AND p.conversation_type = 'direct'`;
+  // A member's id is the same in the group and in the private chat, where only the other side sends inbound.
+  const bySender = senderId ? await env.DB.prepare(`${direct} AND EXISTS (
+      SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.sender_id = ?
+    ) ORDER BY c.last_message_at DESC LIMIT 1`).bind(row.connector_id, senderId).first() : null;
+  const byName = bySender || !senderName ? null : await env.DB.prepare(`${direct} AND c.title = ?
+    ORDER BY c.last_message_at DESC LIMIT 1`).bind(row.connector_id, senderName).first();
+  const found = bySender || byName;
+  if (!found) throw new Error("direct_conversation_not_found");
+  return json({ ok: true, conversationId: found.id });
+}
+
 async function leaseCommands(request, env, url) {
   const authenticatedConnectorId = request.headers.get("x-connector-id") || "";
   if (!await hasConnectorRole(request, env, authenticatedConnectorId)) return fail("unauthorized", 401);
@@ -4263,6 +4292,8 @@ export default {
       if (retryRoute && request.method === "POST") return await retryHumanSend(env, identity, retryRoute[1]);
       const patRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/pat$/);
       if (patRoute && request.method === "POST") return await requestPat(request, env, identity, patRoute[1]);
+      const directRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/direct$/);
+      if (directRoute && request.method === "GET") return await directConversationOf(env, directRoute[1]);
       const emailContent = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/email$/);
       if (emailContent && request.method === "GET") return json(await readEmailContent(env, emailContent[1]));
       const mediaFetch = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/fetch-media$/);

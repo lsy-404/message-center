@@ -2533,7 +2533,7 @@ function canActOnSender(message: Message) {
 function openAvatarMenu(event: { clientX: number, clientY: number }, message: Message) {
   avatarMenu.value = {
     x: Math.min(event.clientX, window.innerWidth - 140),
-    y: Math.min(event.clientY, window.innerHeight - 90),
+    y: Math.min(event.clientY, window.innerHeight - 130),
     message,
   }
 }
@@ -2562,6 +2562,20 @@ function mentionSender() {
   const message = avatarMenu.value?.message
   avatarMenu.value = null
   if (message) insertMention(message.senderName)
+}
+
+async function directChatSender() {
+  const message = avatarMenu.value?.message
+  avatarMenu.value = null
+  if (!message) return
+  try {
+    const result = await api<{ conversationId: string }>(`/api/messages/${encodeURIComponent(message.id)}/direct`)
+    if (listItems.value.some((entry) => entry.id === result.conversationId)) selectConversationById(result.conversationId)
+    else notify('私聊会话还没同步到列表，稍后再试')
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    notify(reason.includes('direct_conversation_not_found') ? `还没有与「${message.senderName}」的私聊会话` : `打开私聊失败：${reason}`)
+  }
 }
 
 async function patSender() {
@@ -3750,6 +3764,7 @@ onUnmounted(() => {
   >
     <button type="button" role="menuitem" @click="mentionSender">@TA</button>
     <button type="button" role="menuitem" @click="patSender">拍一拍</button>
+    <button type="button" role="menuitem" @click="directChatSender">私聊</button>
   </div>
   <Transition name="toast">
     <div v-if="toast" class="toast" role="status">{{ toast }}</div>
