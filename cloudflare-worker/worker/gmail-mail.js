@@ -31,7 +31,9 @@ function base64UrlEncode(bytes) {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-function base64UrlDecode(value) {
+function base64UrlDecode(input) {
+  // Gmail pads `raw` with "=" even though it is base64url.
+  const value = typeof input === "string" ? input.replace(/=+$/, "") : input;
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]*$/.test(value)) throw new GmailMailError("gmail_invalid_response");
   const padded = value.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - value.length % 4) % 4);
   try {

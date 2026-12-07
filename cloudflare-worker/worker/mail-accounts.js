@@ -335,6 +335,7 @@ export async function syncMailAccounts(env, ingest, accountId) {
           .bind(stamp, stamp, account.id).run();
       }
     } catch (error) {
+      console.error("mail sync failed", account.provider, error?.code || error?.message, error?.status ?? "");
       const code = mailProviderError(error);
       const state = needsConsent(error) ? "reauthorize" : "fault";
       const updated = await env.DB.prepare(
