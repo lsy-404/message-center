@@ -161,7 +161,8 @@ export const outlookMail = {
     const aliases = Array.isArray(user.proxyAddresses) ? user.proxyAddresses
       .filter((item) => typeof item === "string" && /^smtp:/i.test(item))
       .map((item) => item.slice(5)).filter((item) => item && item.toLowerCase() !== address.toLowerCase()) : [];
-    return { id: user.id, address, aliases: [...new Set(aliases.map((item) => item.toLowerCase()))] };
+    // Graph sendMail in MIME form sends from the primary address, so no alias is offered for sending.
+    return { id: user.id, address, aliases: [...new Set(aliases.map((item) => item.toLowerCase()))], sendAliases: [] };
   },
 
   async syncInbox(accessToken, cursor) {

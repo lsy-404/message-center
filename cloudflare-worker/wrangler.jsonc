@@ -50,6 +50,7 @@
 			"new_sqlite_classes": ["CommandSignal"]
 		}
 	],
+	"ai": { "binding": "AI" },
 	"send_email": [{ "name": "EMAIL" }],
 	"r2_buckets": [
 		{

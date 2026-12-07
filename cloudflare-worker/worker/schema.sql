@@ -54,12 +54,18 @@ CREATE TABLE IF NOT EXISTS messages (
   occurred_at TEXT NOT NULL,
   created_by TEXT,
   created_at TEXT NOT NULL,
+  merge_key TEXT,
+  mail_read INTEGER NOT NULL DEFAULT 0,
+  mail_starred INTEGER NOT NULL DEFAULT 0,
+  mail_box TEXT,
   FOREIGN KEY (conversation_id) REFERENCES conversations(id),
   FOREIGN KEY (connector_id) REFERENCES connector_instances(id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external ON messages(connector_id, external_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_time ON messages(conversation_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_messages_queue_class ON messages(queue_class, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_messages_merge_key ON messages(merge_key) WHERE merge_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_mail_box ON messages(mail_box) WHERE mail_box IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_owner_outbound ON messages(occurred_at) WHERE direction = 'outbound';
 CREATE INDEX IF NOT EXISTS idx_messages_owner_outbound_conversation ON messages(conversation_id, occurred_at) WHERE direction = 'outbound';
 
@@ -293,7 +299,8 @@ CREATE TABLE IF NOT EXISTS mail_accounts (
   provider TEXT NOT NULL CHECK (provider IN ('gmail', 'outlook')),
   address TEXT NOT NULL,
   discovered_aliases TEXT NOT NULL DEFAULT '[]',
-  aliases TEXT NOT NULL DEFAULT '[]',
+  send_aliases TEXT NOT NULL DEFAULT '[]',
+  identity_after INTEGER NOT NULL DEFAULT 0,
   credential TEXT,
   access_expires_at INTEGER NOT NULL DEFAULT 0,
   token_lease TEXT,

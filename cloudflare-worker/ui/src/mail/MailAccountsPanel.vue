@@ -1,14 +1,7 @@
 <script setup lang="ts">
 import { FluentButton, FluentDialog, FluentNotice } from '@platform-kit/fluent/vue'
-import {
-  MailAvatar,
-  MailRecipientInput,
-  provideMailLocale,
-  provideMailMessages,
-  zhCN,
-  type Mailbox,
-} from '@platform-kit/mail'
-import { ref, watch } from 'vue'
+import { MailAvatar, provideMailLocale, provideMailMessages, zhCN } from '@platform-kit/mail'
+import { ref } from 'vue'
 import { MAIL_PROVIDERS, type MailAccount, type MailAccounts, type MailProvider } from './accounts'
 import { mailErrorText } from './errors'
 
@@ -25,24 +18,11 @@ const STATE_LABELS: Record<string, string> = {
   disconnected: '已断开',
 }
 
-const aliasDrafts = ref<Record<string, Mailbox[]>>({})
-const saving = ref(new Set<string>())
 const disconnecting = ref<MailAccount | null>(null)
 const busy = ref(false)
 
-watch(props.accounts.accounts, (accounts) => {
-  aliasDrafts.value = Object.fromEntries(accounts.map((account) => [
-    account.id, account.aliases.map((address) => ({ name: '', address })),
-  ]))
-}, { immediate: true })
-
 function providerLabel(provider: MailProvider) {
   return MAIL_PROVIDERS.find((item) => item.id === provider)?.label ?? provider
-}
-
-function changed(account: MailAccount) {
-  const draft = (aliasDrafts.value[account.id] ?? []).map((box) => box.address.toLowerCase())
-  return draft.join('\n') !== account.aliases.join('\n')
 }
 
 async function run(action: () => Promise<void>, done = '') {
@@ -60,14 +40,6 @@ function connect(provider: MailProvider) {
 
 function refresh() {
   return run(() => props.accounts.load())
-}
-
-async function saveAliases(account: MailAccount) {
-  saving.value = new Set(saving.value).add(account.id)
-  await run(() => props.accounts.saveAliases(account, (aliasDrafts.value[account.id] ?? []).map((box) => box.address)), '发件地址已保存')
-  const next = new Set(saving.value)
-  next.delete(account.id)
-  saving.value = next
 }
 
 async function confirmDisconnect() {
@@ -111,16 +83,15 @@ async function confirmDisconnect() {
         </header>
         <FluentNotice v-if="account.state === 'reauthorize'" tone="warning">授权已失效，点“重新授权”恢复同步和发信。</FluentNotice>
         <FluentNotice v-else-if="account.lastError" tone="danger">{{ mailErrorText(account.lastError) }}</FluentNotice>
-        <template v-if="account.provider === 'outlook'">
-          <MailRecipientInput v-model="aliasDrafts[account.id]" label="其他发件地址" />
-          <p class="mail-account-hint">主地址始终可用；微软最终是否以别名发出取决于邮箱权限，首次使用请从收到的邮件核对发件人。</p>
-          <div class="push-actions">
-            <FluentButton type="button" :disabled="!changed(account)" :busy="saving.has(account.id)" @click="saveAliases(account)">保存发件地址</FluentButton>
-          </div>
-        </template>
-        <p v-else-if="account.aliases.length" class="mail-account-hint">其他发件地址：{{ account.aliases.join('、') }}（在 Gmail 设置中管理）</p>
+        <p v-if="account.detectedAliases.length" class="mail-account-hint">
+          已识别的收件地址：{{ account.detectedAliases.join('、') }}
+          <template v-if="account.aliases.length">；可作发件地址：{{ account.aliases.join('、') }}</template>
+        </p>
       </li>
     </ul>
+    <p v-if="accounts.routingAddresses.value.length" class="mail-account-hint">
+      Email Routing 已收到邮件的地址（可作发件地址，回复时使用）：{{ accounts.routingAddresses.value.join('、') }}
+    </p>
     <FluentDialog :open="Boolean(disconnecting)" label="断开邮箱" @close="disconnecting = null">
       <template #title>断开 {{ disconnecting?.address }}？</template>
       <p>断开后停止同步和发信，已导入的邮件会保留。</p>

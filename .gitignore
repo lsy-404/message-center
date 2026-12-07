@@ -20,6 +20,7 @@
 id_*
 bridge/local-adapters/
 cloudflare-worker/wrangler.local.jsonc
+cloudflare-worker/image-proxy/wrangler.local.jsonc
 /agents
 
 cloudflare-worker/ui/public/qq-faces/

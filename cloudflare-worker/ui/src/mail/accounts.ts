@@ -8,7 +8,10 @@ export type MailAccount = {
   id: string
   provider: MailProvider
   address: string
+  /** Addresses the mailbox can send from. */
   aliases: string[]
+  /** Addresses mail for this mailbox has arrived at. */
+  detectedAliases: string[]
   state: 'connected' | 'fault' | 'reauthorize' | 'disconnected' | string
   lastError?: string | null
 }
@@ -27,15 +30,17 @@ export function accountAddresses(account: MailAccount) {
 export function createMailAccounts(api: Api) {
   const providers = ref<Record<MailProvider, boolean>>({ gmail: false, outlook: false })
   const accounts = ref<MailAccount[]>([])
+  const routingAddresses = ref<string[]>([])
   const loading = ref(false)
   const sendable = computed(() => accounts.value.filter((account) => account.state === 'connected' || account.state === 'fault'))
 
   async function load() {
     loading.value = true
     try {
-      const result = await api<{ providers: Record<MailProvider, boolean>, accounts: MailAccount[] }>('/api/mail/accounts')
+      const result = await api<{ providers: Record<MailProvider, boolean>, accounts: MailAccount[], routingAddresses: string[] }>('/api/mail/accounts')
       providers.value = { gmail: Boolean(result.providers.gmail), outlook: Boolean(result.providers.outlook) }
       accounts.value = result.accounts
+      routingAddresses.value = result.routingAddresses
     } finally {
       loading.value = false
     }
@@ -53,14 +58,7 @@ export function createMailAccounts(api: Api) {
     await load()
   }
 
-  async function saveAliases(account: MailAccount, aliases: string[]) {
-    await api(`/api/mail/accounts/${encodeURIComponent(account.id)}`, {
-      method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ aliases: [account.address, ...aliases] }),
-    })
-    await load()
-  }
-
-  return { providers, accounts, loading, sendable, load, connect, disconnect, saveAliases }
+  return { providers, accounts, routingAddresses, loading, sendable, load, connect, disconnect }
 }
 
 export type MailAccounts = ReturnType<typeof createMailAccounts>

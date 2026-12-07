@@ -42,7 +42,7 @@
 
 ## Agent 消息触发
 
-- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；回复由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以原邮件的收件地址为发件人发出，收件人只能是原邮件的 Reply-To（没有时用 From），主题默认加 `Re:` 且可修改，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；邮件不出现在聊天列表，统一在网页的“邮件”视图（`@platform-kit/mail` 的列表、阅读窗格和写信窗口）中按收件箱、已发送、草稿、已过滤浏览，数据来自 `GET /api/mail/messages`（`folder`、`q`、`cursor`、`limit`）、`GET /api/mail/messages/:id` 与 `GET /api/mail/messages/:id/attachments/:index`；已读按收件地址会话标记，草稿只保存在当前浏览器；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
+- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；回复由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以原邮件的收件地址为发件人发出，收件人只能是原邮件的 Reply-To（没有时用 From），主题默认加 `Re:` 且可修改，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；邮件不出现在聊天列表，统一在网页的“邮件”视图（`@platform-kit/mail` 的列表、阅读窗格和写信窗口）中按收件箱、已加星标、已发送、草稿、归档、已过滤、已删除浏览，数据来自 `GET /api/mail/messages`（`folder`、`q`、`cursor`、`limit`）、`GET /api/mail/messages/:id` 与 `GET /api/mail/messages/:id/attachments/:index`；已读、星标、归档和删除按单封邮件记录并作用于同一 Message-ID 的所有副本（`POST /api/mail/messages/state`，删除只移入“已删除”可还原，不永久删除），仅保存在本应用、不回写 Gmail/Outlook；草稿只保存在当前浏览器；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
 - 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新实例默认 `read`；迁移时已有已登记（trusted 且策略启用）会话的实例升为 `send`。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
 - 私聊默认进入 Agent 队列。
@@ -53,6 +53,10 @@
 - 远程 MCP 使用 `listen_messages` 非破坏性查看即时候选、`claim_message` 原子领取、`consume_message` 完成或释放租约，并通过 `reply_message` 形成双向回复（会话策略须含 `send_text`），`owner_activity` 只读返回主人最近的出站时间；旧工具名保留为兼容别名。
 - inbox 消息附带只读的 `authorRole`（`contact`、`owner` 或 `agent`）与 `agentRead`（Agent 是否已领取该消息；未进入即时队列为 `null`），不返回 Agent consumer ID 或队列内部状态。网页据此区分 AI 代发与本人发送，并在 Agent 已领取的入站消息下标注“AI 已读”，不标注未读。
 - 网页把 QQ/微信正文中的行首标签渲染为富内容：`[引用] 作者：内容`、`[reply:type-7]` 与微信复制格式 `「作者：内容」` + 虚线分隔显示为引用块；`[小程序]`、`[QQ小程序]`、`[链接]`、`[分享]`、`[卡片]`、`[聊天记录]`、`[视频号]`、`[音乐]`、`[位置]`、`[名片]`、`[公众号]` 后接 `标题 · 摘要 · 来源` 显示为卡片；`[转账]`、`[红包]` 显示为金额卡片，`[拍一拍]` 显示为居中提示；`[picture:…]`、`[file:…]`、`[voice:…]`、`[video:…]`、`[sticker:…]`、`[图片]` 等显示为媒体标签，`[kind:type-N]` 显示为可读名称。标签只在行首生效，其余文字原样显示；会话列表摘要使用同一规则压缩为一行。
+
+## 邮件翻译
+
+阅读窗格工具栏的“翻译”调用 `POST /api/mail/messages/:id/translate`（管理员），把主题与正文译成简体中文；已是中文的邮件返回 `skipped`。HTML 邮件只替换文本节点（HTMLRewriter），标签与属性保持原样；纯文本按段落翻译。模型为 Workers AI `@cf/zai-org/glm-4.7-flash`（绑定名 `AI`，需在 wrangler 配置中声明 `"ai": { "binding": "AI" }`），译文以 JSON 数组分批请求。结果缓存在 R2 `mail-translations/<邮件 ID>/zh-Hans/<模型>.json`，重复查看不再调用模型；超过 6 万字的邮件不翻译。
 
 ## 联系人聚合
 
@@ -86,7 +90,26 @@
 - Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `https://<站点域名>/messages/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
 - Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `https://<站点域名>/messages/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。
 - Worker secrets 使用 `GMAIL_MAIL_CLIENT_ID`、`GMAIL_MAIL_CLIENT_SECRET`、`OUTLOOK_MAIL_CLIENT_ID`、`OUTLOOK_MAIL_CLIENT_SECRET` 和 `MAIL_TOKEN_KEY`（32 随机字节的无填充 base64url）。为 OAuth 平台登记的 URL 需要包含站点的 HTTPS 域名。令牌加密后存入 D1，使用同一 Worker 密钥维持已有连接。
-- Outlook 优先显示 Microsoft Graph 返回的邮箱别名；管理员可以补充属于该邮箱的地址。来信有可识别的别名时，回复默认选该地址。Microsoft 最终是否保留别名取决于邮箱权限与服务行为；首次用别名应从实际收到的邮件检查 From。断开连接后停止同步，已导入邮件保留。
+- 别名自动识别：同步时每天重新读取一次服务商的身份信息（Gmail 的已验证 `sendAs`，Outlook 的 Graph `proxyAddresses`），并从来信头推断收件别名（Gmail 取 `X-Original-To` / 最上面的 `Delivered-To`，Outlook 取 `X-Original-To` / 转发邮件的 `X-Forwarded-To`），写入 `mail_accounts.discovered_aliases`；属于其他已连接邮箱的地址视为转发而非别名，不会记录。Email Routing 收到过邮件的每个域名地址就是该渠道的别名。只有 Gmail 已验证的 `sendAs` 地址可作发件地址；Outlook 经 Graph 发送 MIME 时发件人会被改为主地址，因此只用主地址发信。设置页只读显示识别到的地址。
+- 合并转发副本：同一封邮件（按规范化的 Message-ID，存于 `messages.merge_key`）投递到多个邮箱时，邮件列表和详情只显示一项并标注收到它的邮箱数，所有副本仍保留；已读按所有副本合并（任一未读即未读，各项操作覆盖全部副本）；回复通过发件人实际写给的那个可发信邮箱的副本发出。断开连接后停止同步，已导入邮件保留。
+
+## 邮件图片代理
+
+用户点击“显示图片”后，邮件里的远程图片经独立的 `image-proxy` Worker 匿名拉取，浏览器不再直连发件方的图片服务器，发件方看不到用户的 IP 和 Cookie。主 Worker 在返回邮件 HTML 时把远程图片地址（`src`、`srcset`、`background`、`poster` 以及 `style` 属性和 `<style>` 中的 CSS `url(...)`）改写为 `https://<代理域名>/i?u=<原地址>&s=<签名>`，签名是用共享密钥 `MAIL_IMAGE_KEY` 对原地址计算的 HMAC-SHA256；代理只处理签名有效的请求，只放行 http/https 的 80/443 端口、非内网地址和 png/jpeg/gif/webp/avif/bmp/ico 响应（不含 SVG），上限 10 MB，最多跟随 3 次重定向，不带 Cookie 和 Referer。
+
+- 代理的放置区域由 `image-proxy/wrangler.jsonc` 的 `placement.region` 指定（默认 `aws:us-east-1`，格式 `aws|gcp|azure:<区域>`）。
+- 复制 `image-proxy/wrangler.jsonc` 为被 Git 忽略的 `image-proxy/wrangler.local.jsonc`，把 `routes` 的域名换成自己的代理域名后部署：
+
+```sh
+KEY=$(openssl rand -base64 32)
+cd image-proxy
+printf '%s' "$KEY" | pnpm dlx wrangler secret put MAIL_IMAGE_KEY --config wrangler.local.jsonc
+pnpm dlx wrangler deploy --config wrangler.local.jsonc
+cd ..
+printf '%s' "$KEY" | pnpm dlx wrangler secret put MAIL_IMAGE_KEY --config wrangler.local.jsonc
+```
+
+- 在私有 `wrangler.local.jsonc` 的 `vars` 里设置 `"MAIL_IMAGE_PROXY_URL": "https://images.example.com"`，再部署主 Worker。`MAIL_IMAGE_PROXY_URL` 或 `MAIL_IMAGE_KEY` 未设置时，邮件 HTML 保持原样。
 
 ## 构建与部署
 

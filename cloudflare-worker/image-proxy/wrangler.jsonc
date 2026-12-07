@@ -1,0 +1,18 @@
+{
+	"$schema": "../node_modules/wrangler/config-schema.json",
+	"name": "message-center-image-proxy",
+	"main": "index.js",
+	"compatibility_date": "2026-08-27",
+	"observability": {
+		"enabled": true
+	},
+	"placement": {
+		"region": "aws:us-east-1"
+	},
+	"routes": [
+		{
+			"pattern": "images.example.com",
+			"custom_domain": true
+		}
+	]
+}

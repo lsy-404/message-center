@@ -202,7 +202,7 @@ export const gmailMail = {
     const aliases = [...new Set((Array.isArray(sendAs.sendAs) ? sendAs.sendAs : [])
       .filter((entry) => entry?.verificationStatus === "accepted").map((entry) => entry.sendAsEmail)
       .filter((address) => typeof address === "string" && address && address !== profile.emailAddress))];
-    return { id: profile.emailAddress, address: profile.emailAddress, aliases };
+    return { id: profile.emailAddress, address: profile.emailAddress, aliases, sendAliases: aliases };
   },
 
   async syncInbox(accessToken, cursor) {

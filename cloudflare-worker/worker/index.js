@@ -5,8 +5,10 @@ import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
 import { BASE_PATH } from "./base-path.js";
+import { proxyMailImages, proxyBase } from "./mail-images.js";
+import { translateMailMessage } from "./mail-translate.js";
 import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
-import { accountAliases, cleanupMailOAuth, disconnectMailAccount, findMailAccount, finishMailOAuth, listMailAccounts, mailAddress, sendMailThroughAccount, startMailOAuth, syncMailAccounts, updateMailAliases } from "./mail-accounts.js";
+import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findMailAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, recordDiscoveredAlias, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -1920,6 +1922,8 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
       COALESCE(p.is_pinned, 0) AS is_pinned,
       COALESCE(p.is_muted, 0) AS is_muted,
       p.avatar_object_key, p.avatar_sha256,
+      (SELECT COUNT(*) FROM messages u WHERE k.kind = 'email' AND u.conversation_id = c.id AND u.direction = 'inbound'
+        AND u.queue_class = 'immediate' AND u.mail_read = 0 AND u.mail_box IS NULL) AS mail_unread,
       k.kind AS connector_kind, k.channel_label AS connector_channel_label,
       k.account_label, k.display_name AS connector_name,
       k.state AS connector_state, k.last_seen_at AS connector_last_seen, k.capabilities_json, k.filter_settings_json
@@ -1948,7 +1952,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     conversationType: row.conversation_type, placement: row.placement,
     pinned: Boolean(row.is_pinned),
     muted: Boolean(row.is_muted) || parseFilterSettings(row.filter_settings_json).alwaysQuiet, title: row.profile_title,
-    avatarLabel: row.avatar_label, trustTier: row.trust_tier, unreadCount: visibleUnread(row.unread_count, row.read_baseline),
+    avatarLabel: row.avatar_label, trustTier: row.trust_tier, unreadCount: row.connector_kind === "email" ? count(row.mail_unread) : visibleUnread(row.unread_count, row.read_baseline),
     avatarPath: row.avatar_object_key
       ? `${BASE_PATH}/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
     lastMessagePreview: row.last_message_preview, lastMessageAt: row.last_message_at,
@@ -2072,6 +2076,10 @@ async function readFilteredMessages(env) {
 async function restoreFilteredMessage(request, env, identity, messageId) {
   if (!validId(messageId)) throw new Error("invalid_message_id");
   const body = await readJson(request, 4 * 1024);
+  return json(await releaseFilteredMessage(env, identity, messageId, body.allowlist === true));
+}
+
+async function releaseFilteredMessage(env, identity, messageId, allowlist) {
   const row = await env.DB.prepare(`
     SELECT m.id, m.connector_id, m.conversation_id, m.sender_id, m.sender_name, m.metadata_json,
       c.external_id AS conversation_external_id
@@ -2086,7 +2094,7 @@ async function restoreFilteredMessage(request, env, identity, messageId) {
     UPDATE messages SET queue_class = ?, metadata_json = ? WHERE id = ? AND queue_class = 'filtered'
   `).bind(queueClass, JSON.stringify(metadata), messageId)];
   let allowlisted = null;
-  if (body.allowlist === true) {
+  if (allowlist) {
     allowlisted = row.sender_id || row.conversation_external_id;
     const connector = await connectorRow(env, row.connector_id);
     const settings = parseFilterSettings(connector?.filter_settings_json);
@@ -2100,7 +2108,7 @@ async function restoreFilteredMessage(request, env, identity, messageId) {
   await reconcileConnectorSummaries(env, row.connector_id, stamp);
   await reconcileConversationUnread(env, row.conversation_id);
   await audit(env, identity.id, "filtered_message_restored", messageId, { allowlisted });
-  return json({ ok: true, messageId, allowlisted });
+  return { ok: true, messageId, allowlisted };
 }
 
 const AGENT_ACCESS_LEVELS = new Set(["none", "read", "send"]);
@@ -3772,8 +3780,9 @@ async function appAssetResponse(request, env, assetPath) {
   headers.set("x-robots-tag", "noindex, nofollow");
   headers.set("cross-origin-resource-policy", "same-origin");
   if (assetPath === "/index.html") {
+    const mailImageOrigin = proxyBase(env.MAIL_IMAGE_PROXY_URL);
     headers.set("content-security-policy",
-      "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
+      `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:${mailImageOrigin ? ` ${mailImageOrigin}` : ""}; ` +
       "media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; " +
       "frame-src 'self'; manifest-src 'self'; " +
       "base-uri 'none'; form-action 'self'; frame-ancestors 'self'");
@@ -3836,12 +3845,11 @@ async function emailConversation(env, connectorId, recipient, stamp) {
   return { ...conversation, externalId };
 }
 
-function deliveredMailAlias(account, item, parsed) {
-  const allowed = new Set([account.address, ...accountAliases(account)]);
-  const headerValues = (parsed?.headers || [])
-    .filter(({ key }) => key === "delivered-to" || key === "x-original-to")
-    .map(({ value }) => value.match(/<([`>]+)>/)?.[1] || value);
-  const recipientValues = [...headerValues, ...(parsed?.to || []).map(({ address }) => address),
+async function deliveredMailAlias(env, account, item, parsed) {
+  const delivered = deliveredAlias(account, parsed?.headers);
+  await recordDiscoveredAlias(env, account, delivered);
+  const allowed = new Set(knownAddresses(account));
+  const recipientValues = [delivered, ...(parsed?.to || []).map(({ address }) => address),
     ...(parsed?.cc || []).map(({ address }) => address), ...(item.recipients || [])];
   return recipientValues.map(mailAddress).find((address) => allowed.has(address)) || account.address;
 }
@@ -3866,7 +3874,7 @@ async function receiveEmail(message, env, ctx, source) {
   } else parseFailed = true;
 
   const recipient = source
-    ? deliveredMailAlias(source.account, source.item, parsed)
+    ? await deliveredMailAlias(env, source.account, source.item, parsed)
     : String(message.to || "unknown").trim().toLowerCase().slice(0, 320) || "unknown";
   const subject = String(parsed?.subject || "").trim();
   const plain = String(parsed?.text || "").trim() || emailHtmlToText(parsed?.html);
@@ -3882,6 +3890,7 @@ async function receiveEmail(message, env, ctx, source) {
   const dateMs = Date.parse(String(parsed?.date || ""));
   const occurredAt = Number.isFinite(dateMs) && dateMs <= Date.now() ? new Date(dateMs).toISOString() : stamp;
   const rawMessageId = String(parsed?.messageId || "").trim();
+  const mergeKey = mailMergeKey(rawMessageId.slice(0, 500));
   const externalId = source ? "provider:" + await sha256Hex(ENCODER.encode(source.item.id)) : rawMessageId
     ? `${recipient}|${rawMessageId}`.length <= 190 ? `${recipient}|${rawMessageId}`
       : `${recipient}|${await sha256Hex(ENCODER.encode(rawMessageId))}`
@@ -3927,11 +3936,11 @@ async function receiveEmail(message, env, ctx, source) {
   const messageStatement = env.DB.prepare(`
     INSERT OR IGNORE INTO messages (
       id, conversation_id, connector_id, external_id, direction, sender_id, sender_name, body,
-      content_type, delivery_state, queue_class, metadata_json, occurred_at, created_by, created_at
-    ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, 'text', 'received', ?, ?, ?, NULL, ?)
+      content_type, delivery_state, queue_class, metadata_json, occurred_at, created_by, created_at, merge_key
+    ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, 'text', 'received', ?, ?, ?, NULL, ?, ?)
   `).bind(messageId, conversation.id, connectorId, externalId, fromAddress,
     fromName.slice(0, 200), body, filterVerdict ? "filtered" : "immediate",
-    metadata, occurredAt, stamp);
+    metadata, occurredAt, stamp, mergeKey);
   const statements = [messageStatement];
   if (raw) {
     const digest = await sha256Hex(raw);
@@ -4069,15 +4078,16 @@ async function deliverEmail(env, email, { messageId, commandId, body }) {
   return { messageId, commandId, state: result.ok ? "sent" : state, ...(result.ok ? {} : { error: result.error }) };
 }
 
+// mail_box is NULL for mail in its natural folder, otherwise 'archive' or 'trash'.
 const MAIL_FOLDERS = {
-  inbox: "m.direction = 'inbound' AND m.queue_class != 'filtered'",
-  sent: "m.direction = 'outbound'",
-  junk: "m.direction = 'inbound' AND m.queue_class = 'filtered'",
+  inbox: (a) => `${a}.direction = 'inbound' AND ${a}.queue_class != 'filtered' AND ${a}.mail_box IS NULL`,
+  sent: (a) => `${a}.direction = 'outbound' AND ${a}.mail_box IS NULL`,
+  junk: (a) => `${a}.direction = 'inbound' AND ${a}.queue_class = 'filtered' AND ${a}.mail_box IS NULL`,
+  archive: (a) => `${a}.mail_box = 'archive'`,
+  trash: (a) => `${a}.mail_box = 'trash'`,
+  starred: (a) => `${a}.mail_starred = 1 AND (${a}.mail_box IS NULL OR ${a}.mail_box = 'archive')`,
 };
-const MAIL_UNREAD_RANK = "CASE WHEN m.direction = 'inbound' AND m.queue_class = 'immediate' AND c.unread_count > 0 THEN "
-  + "(SELECT COUNT(*) FROM messages n WHERE n.conversation_id = m.conversation_id AND n.direction = 'inbound' "
-  + "AND n.queue_class = 'immediate' AND (n.created_at > m.created_at OR (n.created_at = m.created_at AND n.id > m.id))) "
-  + "ELSE 0 END AS newer";
+const MAIL_STATE_FOLDERS = new Set(["inbox", "sent", "junk", "archive", "trash"]);
 
 function mailInboundText(row, subject) {
   const body = String(row.body || "");
@@ -4094,24 +4104,71 @@ function mailSummary(row) {
   const senderName = text(row.sender_name).trim();
   return {
     id: row.id, conversationId: row.conversation_id, connectorId: row.connector_id,
-    folder: inbound ? (row.queue_class === "filtered" ? "junk" : "inbox") : "sent",
+    folder: row.mail_box || (inbound ? (row.queue_class === "filtered" ? "junk" : "inbox") : "sent"),
     from: { name: inbound && senderName !== fromAddress ? senderName : "", address: fromAddress },
     to: text(email.to) ? [{ name: "", address: text(email.to) }] : [],
     subject,
     snippet: (inbound ? mailInboundText(row, subject) : String(row.body || "")).replace(/\s+/g, " ").trim().slice(0, 200),
     date: row.occurred_at,
-    // Unread is kept per conversation, so the newest unread-count inbound messages of a conversation are the unread ones.
-    isRead: !inbound || row.queue_class !== "immediate" || count(row.newer) >= visibleUnread(row.unread_count, row.read_baseline),
+    isRead: !inbound || row.queue_class !== "immediate" || Boolean(row.mail_read),
+    isStarred: Boolean(row.mail_starred),
     hasAttachments: Array.isArray(email.attachmentNames) && email.attachmentNames.length > 0,
     deliveryState: inbound ? null : row.delivery_state,
   };
+}
+
+const MAIL_COPY_COLUMNS = "m.id, m.conversation_id, m.connector_id, m.direction, m.sender_id, m.sender_name, m.body, m.queue_class, "
+  + "m.metadata_json, m.occurred_at, m.created_at, m.delivery_state, m.merge_key, m.mail_read, m.mail_starred, m.mail_box";
+
+// Every mailbox's copy of the same Message-ID, oldest ingest first.
+async function mailCopies(env, keys) {
+  const copies = new Map();
+  if (!keys.length) return copies;
+  const rows = await env.DB.prepare(
+    "SELECT " + MAIL_COPY_COLUMNS + ", a.state AS account_state, a.address AS account_address, a.send_aliases AS account_send_aliases "
+    + "FROM messages m JOIN connector_instances k ON k.id = m.connector_id "
+    + "LEFT JOIN mail_accounts a ON a.id = m.connector_id "
+    + "WHERE m.direction = 'inbound' AND k.kind = 'email' AND m.merge_key IN (SELECT value FROM json_each(?)) "
+    + "ORDER BY m.created_at, m.id",
+  ).bind(JSON.stringify(keys)).all();
+  for (const row of rows.results || []) copies.set(row.merge_key, [...(copies.get(row.merge_key) || []), row]);
+  return copies;
+}
+
+function mergedMailSummary(row, copies) {
+  const summary = mailSummary(row);
+  const receivedBy = [...new Set(copies.map((copy) => text(safeJson(copy.metadata_json, {}).email?.to)).filter(Boolean))];
+  return {
+    ...summary,
+    ...(copies.length ? { isRead: copies.every((copy) => mailSummary(copy).isRead), isStarred: copies.some((copy) => copy.mail_starred), to: receivedBy.map((address) => ({ name: "", address })) } : {}),
+    receivedBy,
+  };
+}
+
+// Replies leave from the copy whose mailbox the sender actually wrote to, when that mailbox can send.
+function mailReplyCopy(row, copies, parsed) {
+  const original = new Set([...emailMailboxes(parsed?.to), ...emailMailboxes(parsed?.cc)].map((item) => item.address));
+  const sendable = (copy) => copy.connector_id === EMAIL_CONNECTOR_ID || ["connected", "fault"].includes(copy.account_state);
+  const candidates = [row, ...copies.filter((copy) => copy.id !== row.id)];
+  const recipient = (copy) => text(safeJson(copy.metadata_json, {}).email?.to);
+  return candidates.find((copy) => sendable(copy) && original.has(recipient(copy)))
+    || candidates.find(sendable) || row;
+}
+
+function mailReplyFrom(copy) {
+  const recipient = text(safeJson(copy.metadata_json, {}).email?.to);
+  if (copy.connector_id === EMAIL_CONNECTOR_ID || !copy.account_address) return recipient;
+  const allowed = [copy.account_address, ...safeJson(copy.account_send_aliases, [])];
+  return allowed.includes(recipient) ? recipient : copy.account_address;
 }
 
 async function readMailList(env, params) {
   const folder = params.get("folder") || "inbox";
   if (!Object.hasOwn(MAIL_FOLDERS, folder)) throw new Error("invalid_mail_folder");
   const limit = Math.min(Math.max(Math.floor(Number(params.get("limit")) || 50), 1), 100);
-  const where = ["k.kind = 'email'", MAIL_FOLDERS[folder]];
+  const where = ["k.kind = 'email'", MAIL_FOLDERS[folder]("m"),
+    "(m.merge_key IS NULL OR NOT EXISTS (SELECT 1 FROM messages s WHERE s.merge_key = m.merge_key AND s.id != m.id AND "
+    + MAIL_FOLDERS[folder]("s") + " AND (s.created_at < m.created_at OR (s.created_at = m.created_at AND s.id < m.id))))"];
   const values = [];
   const query = String(params.get("q") || "").trim().slice(0, 200);
   if (query) {
@@ -4131,27 +4188,56 @@ async function readMailList(env, params) {
     values.push(occurredAt, occurredAt, id);
   }
   const rows = await env.DB.prepare(
-    "SELECT m.id, m.conversation_id, m.connector_id, m.direction, m.sender_id, m.sender_name, m.body, m.queue_class, "
-    + "m.metadata_json, m.occurred_at, m.created_at, m.delivery_state, c.unread_count, c.read_baseline, " + MAIL_UNREAD_RANK + " "
-    + "FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id "
+    "SELECT " + MAIL_COPY_COLUMNS + " "
+    + "FROM messages m JOIN connector_instances k ON k.id = m.connector_id "
     + "WHERE " + where.join(" AND ") + " ORDER BY m.occurred_at DESC, m.id DESC LIMIT ?",
   ).bind(...values, limit + 1).all();
   const page = (rows.results || []).slice(0, limit);
   const last = page.at(-1);
+  const copies = await mailCopies(env, [...new Set(page.map((row) => row.merge_key).filter(Boolean))]);
   return {
     ok: true,
-    items: page.map(mailSummary),
+    items: page.map((row) => mergedMailSummary(row, copies.get(row.merge_key) || [])),
     nextCursor: (rows.results || []).length > limit && last ? last.occurred_at + "|" + last.id : null,
   };
+}
+
+// Applies read, star and folder changes to every copy of the same Message-ID so a merged item stays consistent.
+async function updateMailState(request, env, identity) {
+  const body = await readJson(request, 64 * 1024);
+  const ids = body.ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 100 || !ids.every(validId)) throw new Error("invalid_message_id");
+  const { isRead, isStarred, folder } = body;
+  if ((isRead !== undefined && typeof isRead !== "boolean") || (isStarred !== undefined && typeof isStarred !== "boolean")
+    || (folder !== undefined && !MAIL_STATE_FOLDERS.has(folder))
+    || (isRead === undefined && isStarred === undefined && folder === undefined)) throw new Error("invalid_mail_state");
+  const rows = (await env.DB.prepare(
+    "SELECT m.id, m.queue_class, m.mail_box FROM messages m JOIN connector_instances k ON k.id = m.connector_id "
+    + "WHERE k.kind = 'email' AND (m.id IN (SELECT value FROM json_each(?1)) OR m.merge_key IN ("
+    + "SELECT s.merge_key FROM messages s WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.merge_key IS NOT NULL))",
+  ).bind(JSON.stringify(ids)).all()).results || [];
+  if (!rows.length) throw new Error("email_not_found");
+  const released = folder === "inbox" ? rows.filter((row) => row.queue_class === "filtered" && !row.mail_box) : [];
+  for (const row of released) await releaseFilteredMessage(env, identity, row.id, false);
+  const targets = rows.filter((row) => !released.includes(row)).map((row) => row.id);
+  if (targets.length) {
+    await env.DB.prepare(
+      "UPDATE messages SET mail_read = COALESCE(?1, mail_read), mail_starred = COALESCE(?2, mail_starred), "
+      + "mail_box = CASE WHEN ?3 THEN ?4 ELSE mail_box END WHERE id IN (SELECT value FROM json_each(?5))",
+    ).bind(isRead === undefined ? null : Number(isRead), isStarred === undefined ? null : Number(isStarred),
+      folder === undefined ? 0 : 1, folder === "archive" || folder === "trash" ? folder : null, JSON.stringify(targets)).run();
+  }
+  return json({ ok: true, count: rows.length });
 }
 
 async function emailRow(env, messageId) {
   if (!validId(messageId)) throw new Error("invalid_message_id");
   const row = await env.DB.prepare(
-    "SELECT m.*, c.unread_count, c.read_baseline, " + MAIL_UNREAD_RANK + ", "
-    + "(SELECT a.id FROM attachments a WHERE a.message_id = m.id AND a.mime_type = 'message/rfc822' AND a.object_key IS NOT NULL LIMIT 1) AS raw_file_id "
-    + "FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id "
-    + "WHERE m.id = ? AND k.kind = 'email'",
+    "SELECT m.*, "
+    + "(SELECT f.id FROM attachments f WHERE f.message_id = m.id AND f.mime_type = 'message/rfc822' AND f.object_key IS NOT NULL LIMIT 1) AS raw_file_id, "
+    + "a.state AS account_state, a.address AS account_address, a.send_aliases AS account_send_aliases "
+    + "FROM messages m JOIN connector_instances k ON k.id = m.connector_id "
+    + "LEFT JOIN mail_accounts a ON a.id = m.connector_id WHERE m.id = ? AND k.kind = 'email'",
   ).bind(messageId).first();
   if (!row) throw new Error("email_not_found");
   return row;
@@ -4176,20 +4262,23 @@ function emailMailboxes(items) {
 
 async function readMailMessage(env, messageId) {
   const row = await emailRow(env, messageId);
-  const summary = mailSummary(row);
+  const copies = row.merge_key ? (await mailCopies(env, [row.merge_key])).get(row.merge_key) || [] : [];
+  const summary = mergedMailSummary(row, copies);
   const email = safeJson(row.metadata_json, {}).email || {};
   const parsed = await parsedEmail(env, row);
   const inbound = row.direction === "inbound";
+  const reply = inbound ? mailReplyCopy(row, copies, parsed) : row;
   const html = String(parsed?.html || "");
   return {
     ok: true,
     ...summary,
+    connectorId: reply.connector_id, conversationId: reply.conversation_id, replyMessageId: reply.id,
     ...(parsed?.from?.address ? { from: emailMailbox(parsed.from) } : {}),
     ...(parsed ? { to: emailMailboxes(parsed.to), cc: emailMailboxes(parsed.cc) } : { cc: [] }),
     text: parsed
       ? String(parsed.text || "").trim() || emailHtmlToText(parsed.html).slice(0, MAX_EMAIL_BODY_CHARS)
       : inbound ? mailInboundText(row, summary.subject) : String(row.body || ""),
-    html: html && html.length <= 1_500_000 ? html : null,
+    html: html && html.length <= 1_500_000 ? await proxyMailImages(env, html) : null,
     attachments: (parsed?.attachments || []).slice(0, 100).map((item, index) => ({
       id: String(index),
       filename: cleanName(item.filename || "attachment"),
@@ -4199,7 +4288,7 @@ async function readMailMessage(env, messageId) {
       disposition: item.disposition === "inline" ? "inline" : "attachment",
     })),
     replyTo: mailAddress(email.replyTo) || null,
-    deliveredTo: inbound ? text(email.to) || null : text(email.from) || null,
+    deliveredTo: inbound ? mailReplyFrom(reply) || null : text(email.from) || null,
     rawFileId: row.raw_file_id || null,
   };
 }
@@ -4328,18 +4417,20 @@ export default {
         }
       }
       const mailAccount = url.pathname.match(/^\/api\/mail\/accounts\/([a-zA-Z0-9._:-]+)$/);
-      if (mailAccount && request.method === "PUT") {
-        const { aliases } = await readJson(request, 8192);
-        return json({ account: await updateMailAliases(env, identity.id, mailAccount[1], aliases) });
-      }
       if (mailAccount && request.method === "DELETE") {
         await disconnectMailAccount(env, identity.id, mailAccount[1]);
         return json({ ok: true });
       }
       if (url.pathname === "/api/mail/send" && request.method === "POST") return await sendNewMail(request, env, identity);
+      if (url.pathname === "/api/mail/messages/state" && request.method === "POST") return await updateMailState(request, env, identity);
       if (url.pathname === "/api/mail/messages" && request.method === "GET") return json(await readMailList(env, url.searchParams));
       const mailMessage = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)$/);
       if (mailMessage && request.method === "GET") return json(await readMailMessage(env, mailMessage[1]));
+      const mailTranslate = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)\/translate$/);
+      if (mailTranslate && request.method === "POST") {
+        await emailRow(env, mailTranslate[1]);
+        return json({ ok: true, ...await translateMailMessage(env, mailTranslate[1], () => readMailMessage(env, mailTranslate[1])) });
+      }
       const mailAttachment = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)\/attachments\/(\d{1,3})$/);
       if (mailAttachment && request.method === "GET") return await downloadMailAttachment(env, mailAttachment[1], mailAttachment[2]);
       if (url.pathname === "/api/live" && request.method === "GET") {

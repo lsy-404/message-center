@@ -7,7 +7,11 @@ const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 const SYNC_INTERVAL = 5 * 60_000;
 const LEASE_DURATION = 6 * 60_000;
+const IDENTITY_INTERVAL = 24 * 60 * 60_000;
+const IDENTITY_RETRY = 60 * 60_000;
 const MAX_ALIAS_COUNT = 20;
+// Outlook adds no Delivered-To of its own, so only a forward's X-Forwarded-To names its delivery address.
+const DELIVERY_HEADERS = { gmail: ["x-original-to", "delivered-to"], outlook: ["x-original-to", "x-forwarded-to"] };
 const ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 export function mailAddress(value) {
@@ -23,9 +27,43 @@ function storedAddresses(value) {
   return addresses(JSON.parse(value || "[]"));
 }
 
+export function mailMergeKey(messageId) {
+  const core = String(messageId || "").replace(/^[ <>\t\r\n]+|[ <>\t\r\n]+$/g, "");
+  if (!core) return null;
+  const at = core.indexOf("@");
+  return "<" + (at > 0 ? core.slice(0, at) + core.slice(at).toLowerCase() : core) + ">";
+}
+
+/** Addresses this mailbox may send from. */
 export function accountAliases(account) {
-  return [...new Set([...storedAddresses(account.discovered_aliases), ...storedAddresses(account.aliases)])]
-    .filter((address) => address !== account.address);
+  return storedAddresses(account.send_aliases).filter((address) => address !== account.address);
+}
+
+/** The mailbox address plus every address mail for it has been seen delivered to. */
+export function knownAddresses(account) {
+  return [...new Set([account.address, ...storedAddresses(account.discovered_aliases), ...storedAddresses(account.send_aliases)])];
+}
+
+export function deliveredAlias(account, headers) {
+  for (const name of DELIVERY_HEADERS[account.provider] || []) {
+    const value = (headers || []).find((header) => header.key === name)?.value;
+    const address = mailAddress(String(value || "").match(/<([^<>]+)>/)?.[1] || value);
+    if (address) return address;
+  }
+  return "";
+}
+
+export async function recordDiscoveredAlias(env, account, address) {
+  if (!address || knownAddresses(account).includes(address)) return;
+  const other = await env.DB.prepare(
+    "SELECT 1 FROM mail_accounts WHERE owner_id = ? AND id != ? AND state != 'disconnected' AND address = ?",
+  ).bind(account.owner_id, account.id, address).first();
+  const current = storedAddresses(account.discovered_aliases);
+  if (other || current.length >= MAX_ALIAS_COUNT) return;
+  const next = JSON.stringify([...current, address]);
+  await env.DB.prepare("UPDATE mail_accounts SET discovered_aliases = ? WHERE id = ? AND discovered_aliases = ?")
+    .bind(next, account.id, account.discovered_aliases).run();
+  account.discovered_aliases = next;
 }
 
 function providerConfig(env, name) {
@@ -66,7 +104,9 @@ function callbackUrl(base, provider) {
 function accountView(account) {
   return {
     id: account.id, provider: account.provider, address: account.address,
-    aliases: accountAliases(account), state: account.state, lastError: account.last_error,
+    aliases: accountAliases(account),
+    detectedAliases: knownAddresses(account).filter((address) => address !== account.address),
+    state: account.state, lastError: account.last_error,
   };
 }
 
@@ -75,7 +115,13 @@ export async function listMailAccounts(env, ownerId) {
   const rows = await env.DB.prepare(
     "SELECT * FROM mail_accounts WHERE owner_id = ? ORDER BY provider, address",
   ).bind(ownerId).all();
-  return { providers, accounts: (rows.results || []).map(accountView) };
+  const routing = await env.DB.prepare(
+    "SELECT external_id FROM conversations WHERE connector_id = 'email-routing' AND external_id LIKE 'to:%' ORDER BY external_id LIMIT 100",
+  ).all();
+  return {
+    providers, accounts: (rows.results || []).map(accountView),
+    routingAddresses: (routing.results || []).map((row) => mailAddress(row.external_id.slice(3))).filter(Boolean),
+  };
 }
 
 export async function startMailOAuth(env, ownerId, provider, base) {
@@ -152,12 +198,13 @@ export async function finishMailOAuth(env, ownerId, provider, url) {
       + "WHERE EXISTS (SELECT 1 FROM mail_accounts WHERE id = excluded.id AND owner_id = ?)",
     ).bind(id, LABELS[provider], address, address, '["receive_text","receive_files","send_text"]', stamp, stamp, stamp, ownerId),
     env.DB.prepare(
-      "INSERT INTO mail_accounts (id, owner_id, provider, address, discovered_aliases, credential, access_expires_at) "
-      + "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET address = excluded.address, "
-      + "discovered_aliases = excluded.discovered_aliases, credential = excluded.credential, access_expires_at = excluded.access_expires_at, "
+      "INSERT INTO mail_accounts (id, owner_id, provider, address, discovered_aliases, send_aliases, identity_after, credential, access_expires_at) "
+      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET address = excluded.address, "
+      + "discovered_aliases = excluded.discovered_aliases, send_aliases = excluded.send_aliases, identity_after = excluded.identity_after, credential = excluded.credential, access_expires_at = excluded.access_expires_at, "
       + "token_lease = NULL, token_lease_until = 0, sync_lease = NULL, sync_lease_until = 0, sync_after = 0, last_error = NULL, state = 'connected' "
       + "WHERE mail_accounts.owner_id = excluded.owner_id",
-    ).bind(id, ownerId, provider, address, JSON.stringify(addresses(identity.aliases)), credential, Date.now() + token.expiresIn * 1000),
+    ).bind(id, ownerId, provider, address, JSON.stringify(addresses([...identity.aliases, ...(existing ? knownAddresses(existing) : [])].filter((item) => mailAddress(item) !== address))),
+      JSON.stringify(addresses(identity.sendAliases)), Date.now() + IDENTITY_INTERVAL, credential, Date.now() + token.expiresIn * 1000),
   ]);
   const connected = await findMailAccount(env, id);
   if (!connected || connected.owner_id !== ownerId) throw new Error("mail_account_already_linked");
@@ -166,19 +213,6 @@ export async function finishMailOAuth(env, ownerId, provider, url) {
 
 export async function findMailAccount(env, id) {
   return env.DB.prepare("SELECT * FROM mail_accounts WHERE id = ?").bind(id).first();
-}
-
-export async function updateMailAliases(env, ownerId, id, values) {
-  const account = await findMailAccount(env, id);
-  if (!account || account.owner_id !== ownerId) throw new Error("mail_account_not_found");
-  if (account.provider !== "outlook") throw new Error("mail_alias_edit_not_supported");
-  if (!Array.isArray(values) || values.length > MAX_ALIAS_COUNT || values.some((value) => !mailAddress(value))) {
-    throw new Error("invalid_mail_aliases");
-  }
-  const aliases = addresses(values).filter((address) => address !== account.address);
-  const updated = await env.DB.prepare("UPDATE mail_accounts SET aliases = ? WHERE id = ? AND owner_id = ? RETURNING *")
-    .bind(JSON.stringify(aliases), id, ownerId).first();
-  return accountView(updated);
 }
 
 export async function disconnectMailAccount(env, ownerId, id) {
@@ -294,6 +328,22 @@ export async function sendMailThroughAccount(env, account, email, body) {
   }
 }
 
+async function refreshIdentity(env, account, adapter, accessToken) {
+  try {
+    const identity = await adapter.getIdentity(accessToken);
+    if (mailAddress(identity.address) !== account.address) throw new Error("mail_identity_changed");
+    const discovered = JSON.stringify(addresses([...identity.aliases, ...storedAddresses(account.discovered_aliases)]));
+    const sendAliases = JSON.stringify(addresses(identity.sendAliases));
+    await env.DB.prepare("UPDATE mail_accounts SET discovered_aliases = ?, send_aliases = ?, identity_after = ? WHERE id = ?")
+      .bind(discovered, sendAliases, Date.now() + IDENTITY_INTERVAL, account.id).run();
+    account.discovered_aliases = discovered;
+    account.send_aliases = sendAliases;
+  } catch (error) {
+    console.error("mail identity refresh failed", account.provider, error?.code || error?.message);
+    await env.DB.prepare("UPDATE mail_accounts SET identity_after = ? WHERE id = ?").bind(Date.now() + IDENTITY_RETRY, account.id).run();
+  }
+}
+
 export async function syncMailAccounts(env, ingest, accountId) {
   if (!env.MAIL_TOKEN_KEY || !Object.keys(PROVIDERS).some((provider) => providerConfig(env, provider))) return;
   const timestamp = Date.now();
@@ -314,6 +364,7 @@ export async function syncMailAccounts(env, ingest, accountId) {
     if (!account) continue;
     try {
       const accessToken = await mailboxAccess(env, account.id, config);
+      if (account.identity_after <= time) await refreshIdentity(env, account, config.adapter, accessToken);
       const page = await config.adapter.syncInbox(accessToken, account.sync_cursor);
       for (const item of page.items) {
         let raw;

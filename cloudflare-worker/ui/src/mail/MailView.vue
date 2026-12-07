@@ -13,6 +13,7 @@ import {
   type DraftOrigin,
   type MailAction,
   type MailContactAction,
+  type MailDataSource,
   type Mailbox,
   type MailFolder,
   type MailIconName,
@@ -20,7 +21,7 @@ import {
   type MailSummary,
   type MailUndoEvent,
 } from '@platform-kit/mail'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { accountAddresses, type Api, type MailAccounts } from './accounts'
 import { mailErrorText } from './errors'
 import { createMailSource, type MailReplyTarget } from './source'
@@ -42,10 +43,39 @@ provideMailMessages(() => zhCN)
 provideMailLocale('zh-CN')
 
 const EMAIL_ROUTING_CONNECTOR = 'email-routing'
-const FOLDER_ICONS: Record<string, MailIconName> = { inbox: 'inbox', sent: 'sent', drafts: 'drafts', junk: 'junk' }
-const FOLDER_ACTIONS: Record<string, MailAction[]> = { inbox: ['read'], sent: [], drafts: ['deleteForever'], junk: ['notJunk'] }
+const FOLDER_ICONS: Record<string, MailIconName> = {
+  inbox: 'inbox', starred: 'star', sent: 'sent', drafts: 'drafts', archive: 'archive', junk: 'junk', trash: 'trash',
+}
+const FOLDER_ACTIONS: Record<string, MailAction[]> = {
+  inbox: ['archive', 'delete', 'read', 'unread', 'star', 'unstar'],
+  starred: ['read', 'unread', 'unstar'],
+  sent: ['archive', 'delete', 'star', 'unstar'],
+  drafts: ['deleteForever'],
+  archive: ['restore', 'delete', 'read', 'unread', 'star', 'unstar'],
+  junk: ['notJunk', 'archive', 'delete', 'star', 'unstar'],
+  trash: ['restore'],
+}
 
 const mail = createMailSource(props.api, () => props.accounts.accounts.value)
+
+type Translation = { subject: string | null, html: string | null, text: string | null }
+const translations = new Map<string, Translation>()
+const translated = reactive(new Set<string>())
+const translating = ref<string | null>(null)
+const source: MailDataSource = {
+  ...mail.source,
+  async read(id) {
+    const message = await mail.source.read(id)
+    const result = translated.has(id) ? translations.get(id) : undefined
+    if (!result) return message
+    return {
+      ...message,
+      subject: result.subject ?? message.subject,
+      html: result.html ?? message.html,
+      text: result.text ?? message.text,
+    }
+  },
+}
 const folderId = ref('inbox')
 const searchText = ref('')
 const query = ref('')
@@ -56,9 +86,12 @@ const searchForm = ref<HTMLFormElement | null>(null)
 const unread = computed(() => props.conversations.reduce((total, item) => total + item.unreadCount, 0))
 const folders = computed<MailFolder[]>(() => [
   { id: 'inbox', role: 'inbox', label: '收件箱', unread: unread.value },
-  { id: 'sent', role: 'sent', label: '已发送' },
+  { id: 'starred', role: 'custom', label: '已加星标', moveTarget: false },
+  { id: 'sent', role: 'sent', label: '已发送', moveTarget: true },
   { id: 'drafts', role: 'drafts', label: '草稿' },
+  { id: 'archive', role: 'archive', label: '归档' },
   { id: 'junk', role: 'junk', label: '已过滤', moveTarget: false },
+  { id: 'trash', role: 'trash', label: '已删除' },
 ])
 const target = computed(() => ({ folder: folderId.value, q: query.value, scope: 'folder' as const }))
 const activity = computed(() => props.conversations.map((item) => `${item.id}:${item.lastMessageAt ?? ''}:${item.unreadCount}`).join('|'))
@@ -97,9 +130,45 @@ function begin(origin: DraftOrigin, draftId: string | null = null, to: Mailbox[]
   session.value = { key: ++sessionKey, origin, initial, draftId, fromOptions, sendBlocked }
 }
 
-function compose(mode: ComposeMode, message: MailMessage | null) {
+async function compose(mode: ComposeMode, message: MailMessage | null) {
+  // Replies and forwards quote the original text, not the translation on screen.
+  const original = message && translated.has(message.id) ? await mail.source.read(message.id).catch(() => message) : message
   // Each mail goes to one recipient, so reply all answers the sender like reply.
-  begin({ mode: mode === 'replyAll' ? 'reply' : mode, source: message })
+  begin({ mode: mode === 'replyAll' ? 'reply' : mode, source: original })
+}
+
+async function toggleTranslation(message: MailMessage) {
+  const id = message.id
+  if (translating.value) return
+  if (translated.has(id)) {
+    translated.delete(id)
+  } else {
+    if (!translations.has(id)) {
+      translating.value = id
+      try {
+        const result = await props.api<{ skipped: boolean } & Translation>(`/api/mail/messages/${encodeURIComponent(id)}/translate`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+        })
+        if (result.skipped) {
+          emit('notify', '这封邮件已经是中文')
+          return
+        }
+        translations.set(id, result)
+      } catch (error) {
+        emit('notify', mailErrorText(error))
+        return
+      } finally {
+        translating.value = null
+      }
+    }
+    translated.add(id)
+  }
+  if (activeId.value === id) {
+    // The kit reads the open mail again only when its id changes.
+    activeId.value = null
+    await nextTick()
+    activeId.value = id
+  }
 }
 
 async function openDraft(summary: MailSummary) {
@@ -191,7 +260,7 @@ function undoable(event: MailUndoEvent) {
       <div class="mail-workspace">
         <MailWorkspace
           ref="workspace"
-          :source="mail.source"
+          :source="source"
           :folders="folders"
           :target="target"
           :active-id="activeId"
@@ -208,7 +277,18 @@ function undoable(event: MailUndoEvent) {
           @undoable="undoable"
           @error="(error) => emit('notify', mailErrorText(error))"
           @changed="emit('changed')"
-        />
+        >
+          <template #readerToolbar="{ message }">
+            <FluentButton
+              v-if="message.folder !== 'drafts'"
+              tone="subtle"
+              type="button"
+              :busy="translating === message.id"
+              :aria-pressed="translated.has(message.id)"
+              @click="toggleTranslation(message)"
+            >{{ translated.has(message.id) ? '显示原文' : '翻译' }}</FluentButton>
+          </template>
+        </MailWorkspace>
       </div>
     </section>
     <MailComposer

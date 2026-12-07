@@ -22,8 +22,10 @@ type WireSummary = {
   snippet: string
   date: string
   isRead: boolean
+  isStarred: boolean
   hasAttachments: boolean
   deliveryState: string | null
+  receivedBy: string[]
 }
 
 type WireMessage = WireSummary & {
@@ -33,6 +35,7 @@ type WireMessage = WireSummary & {
   attachments: MailAttachment[]
   replyTo: string | null
   deliveredTo: string | null
+  replyMessageId: string
   rawFileId: string | null
 }
 
@@ -113,10 +116,19 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
       })
     }
     const tag = row.deliveryState ? DELIVERY_TAGS[row.deliveryState] : undefined
+    const mailboxes: MailTag[] = row.receivedBy.length > 1 ? [{ label: `${row.receivedBy.length} 个邮箱`, tone: 'neutral' }] : []
     return {
       id: row.id, folder: row.folder, from: row.from, to: row.to, subject: row.subject, snippet: row.snippet,
-      date: Date.parse(row.date) || 0, isRead: row.isRead, isStarred: false, hasAttachments: row.hasAttachments,
-      threadId: null, ...(tag ? { tags: [tag] } : {}),
+      date: Date.parse(row.date) || 0, isRead: row.isRead, isStarred: row.isStarred, hasAttachments: row.hasAttachments,
+      threadId: null, ...(tag || mailboxes.length ? { tags: [...(tag ? [tag] : []), ...mailboxes] } : {}),
+    }
+  }
+
+  async function changeState(ids: string[], change: { isRead?: boolean, isStarred?: boolean, folder?: string }) {
+    for (let index = 0; index < ids.length; index += 50) {
+      await api('/api/mail/messages/state', {
+        method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ ids: ids.slice(index, index + 50), ...change }),
+      })
     }
   }
 
@@ -154,7 +166,7 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
       const message = summary(row)
       if (row.folder !== 'sent') {
         targets.set(id, {
-          messageId: id, conversationId: row.conversationId, connectorId: row.connectorId,
+          messageId: row.replyMessageId, conversationId: row.conversationId, connectorId: row.connectorId,
           replyTo: row.replyTo, deliveredTo: row.deliveredTo,
         })
       }
@@ -166,25 +178,22 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
     },
 
     async update(ids, patch) {
-      if (patch.isRead !== true || patch.isStarred !== undefined || patch.muted !== undefined) throw new Error('mail_unsupported')
-      const conversationIds = [...new Set(ids.map((id) => targets.get(id)?.conversationId).filter((id): id is string => Boolean(id)))]
-      for (let index = 0; index < conversationIds.length; index += 50) {
-        await api('/api/conversations/read-all', {
-          method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ conversationIds: conversationIds.slice(index, index + 50) }),
-        })
-      }
+      if (patch.muted !== undefined) throw new Error('mail_unsupported')
+      await changeState(ids, { isRead: patch.isRead, isStarred: patch.isStarred })
     },
 
     async move(ids, folder) {
-      if (folder !== 'inbox') throw new Error('mail_unsupported')
-      for (const id of ids) {
-        await api(`/api/messages/${encodeURIComponent(id)}/restore`, { method: 'POST', headers: JSON_HEADERS, body: '{}' })
-      }
+      await changeState(ids, { folder })
     },
 
     async remove(ids) {
-      if (!ids.every((id) => findDraft(id))) throw new Error('mail_unsupported')
-      for (const id of ids) dropDraft(id)
+      if (ids.every((id) => findDraft(id))) {
+        for (const id of ids) dropDraft(id)
+      } else if (ids.some((id) => findDraft(id))) {
+        throw new Error('mail_unsupported')
+      } else {
+        await changeState(ids, { folder: 'trash' })
+      }
     },
 
     attachmentUrl: attachmentPath,
