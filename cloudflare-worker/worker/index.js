@@ -3771,7 +3771,7 @@ async function appAssetResponse(request, env, assetPath) {
   headers.delete("etag");
   headers.delete("last-modified");
   headers.set("referrer-policy", "no-referrer");
-  headers.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  headers.set("permissions-policy", "camera=(self), microphone=(self), geolocation=(), payment=()");
   headers.set("x-content-type-options", "nosniff");
   headers.set("x-frame-options", assetPath === "/index.html" ? "SAMEORIGIN" : "DENY");
   headers.set("x-robots-tag", "noindex, nofollow");

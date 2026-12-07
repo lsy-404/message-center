@@ -945,6 +945,18 @@ button { color: inherit; }
 .attachment-button.disabled { color: var(--text-disabled); opacity: .55; cursor: not-allowed; }
 .attachment-button.disabled:hover { background: transparent; }
 .sticker-picker { position: relative; }
+.capture-picker { position: relative; display: flex; align-items: center; gap: 8px; }
+.capture-panel { position: absolute; z-index: 20; bottom: calc(100% + 8px); left: 0; display: grid; gap: 8px; width: min(320px, calc(100vw - 32px)); padding: 10px; border: 1px solid var(--stroke-surface-flyout); border-radius: 8px; background: var(--flyout-bg); box-shadow: var(--shadow-card); }
+.capture-preview { width: 100%; aspect-ratio: 16 / 9; border-radius: 6px; background: #000; object-fit: cover; transform: scaleX(-1); }
+.capture-status { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.capture-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-tertiary); }
+.capture-dot.live { background: var(--danger-text); animation: capture-pulse 1.2s ease-in-out infinite; }
+@keyframes capture-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .capture-dot.live { animation: none; } }
+.capture-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.capture-done { padding: 5px 12px; border: 0; border-radius: 4px; color: var(--accent-aa-text); background: var(--accent-base); font: inherit; font-size: 13px; cursor: pointer; }
+.capture-done:hover { background: var(--accent-hover); }
+.capture-done:disabled { color: var(--text-tertiary); background: var(--accent-fill-disabled); cursor: default; }
 .sticker-popover {
   position: absolute;
   z-index: 20;

@@ -4,6 +4,7 @@ import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue
 import AppIcon from './AppIcon.vue'
 import { appPath } from './base'
 import EmailCard from './EmailCard.vue'
+import MediaCapture from './MediaCapture.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
 import { createLiveSignal } from './live-signal.mjs'
@@ -3404,6 +3405,15 @@ onUnmounted(() => {
                   @change="uploadFiles"
                 >
               </label>
+              <MediaCapture
+                :key="selectedId"
+                :audio="canSendFiles && supportsAttachment(selectedConversation?.capabilities ?? [], 'audio/webm', 'a.webm')"
+                :video="canSendFiles && supportsAttachment(selectedConversation?.capabilities ?? [], 'video/webm', 'a.webm')"
+                :disabled="uploadingConversationIds.has(selectedId)"
+                :max-bytes="deviceConversation ? 10 * 1024 * 1024 : null"
+                @captured="(file) => stageFiles([file])"
+                @failed="notify"
+              />
               <div v-if="canSendImages" ref="stickerPicker" class="sticker-picker">
                 <button
                   type="button"
