@@ -2952,13 +2952,15 @@ async function directConversationOf(env, messageId) {
   const senderId = String(row.sender_id || "");
   const senderName = String(row.sender_name || "").trim();
   const direct = `
-    SELECT c.id FROM conversations c JOIN conversation_profiles p ON p.connector_id = c.connector_id
+    SELECT c.id FROM conversations c LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id
       AND p.conversation_external_id = c.external_id
-    WHERE c.connector_id = ? AND p.conversation_type = 'direct'`;
-  // A member's id is the same in the group and in the private chat, where only the other side sends inbound.
+    WHERE c.connector_id = ? AND COALESCE(p.conversation_type, 'unknown') != 'group'`;
+  // The member id is shared by group and private chat; a chat of unknown type counts only if nobody else wrote there.
   const bySender = senderId ? await env.DB.prepare(`${direct} AND EXISTS (
       SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.sender_id = ?
-    ) ORDER BY c.last_message_at DESC LIMIT 1`).bind(row.connector_id, senderId).first() : null;
+    ) AND NOT EXISTS (
+      SELECT 1 FROM messages o WHERE o.conversation_id = c.id AND o.direction = 'inbound' AND o.sender_id != ?
+    ) ORDER BY c.last_message_at DESC LIMIT 1`).bind(row.connector_id, senderId, senderId).first() : null;
   const byName = bySender || !senderName ? null : await env.DB.prepare(`${direct} AND c.title = ?
     ORDER BY c.last_message_at DESC LIMIT 1`).bind(row.connector_id, senderName).first();
   const found = bySender || byName;
