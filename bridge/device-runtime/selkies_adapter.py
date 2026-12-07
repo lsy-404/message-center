@@ -336,9 +336,10 @@ class Desktop:
         self.xdotool("key", "--clearmodifiers", keys)
 
     def write(self, text):
-        """Types ASCII and pastes anything else: `xdotool type` maps other characters to spare keycodes one at a time,
-        and Chromium-based clients such as QQ drop the characters that land on keycodes they reserve."""
-        if text.isascii():
+        """Types short ASCII and pastes anything else: `xdotool type` maps other characters to spare keycodes one at a
+        time, Chromium-based clients such as QQ drop the characters that land on keycodes they reserve, and long text
+        would outlast the input timeout at the typing delay."""
+        if text.isascii() and len(text) <= 200:
             self.type_keys(text)
             return
         self.exec("sh", "-c", 'printf %s "$1" | xclip -selection clipboard -i >/dev/null 2>&1', "sh", text)

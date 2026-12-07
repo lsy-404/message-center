@@ -857,7 +857,7 @@ database.prepare(`
 const oversizedDeviceText = await worker.fetch(new Request('https://message.example.com/api/messages/send', {
   method: 'POST',
   headers: { ...auth.headers, 'content-type': 'application/json' },
-  body: JSON.stringify({ conversationId: profileOnlyConversation.id, body: 'x'.repeat(501),
+  body: JSON.stringify({ conversationId: profileOnlyConversation.id, body: 'x'.repeat(20_001),
     attachmentIds: [], clientRequestId: 'web-device-text-too-long-0001' }),
 }), workerEnv, {});
 assert.equal(oversizedDeviceText.status, 400);

@@ -2629,9 +2629,6 @@ async function queueOutbound(env, input, retryDepth = 0) {
     ? await prepareEmailDelivery(env, conversation, input, mailRequest, attachmentIds)
     : null;
   if (mentions.length && !isMentionableGroup(conversation)) throw new Error("mentions_group_only");
-  if (conversation.connector_mode === "device_relay" && body.length > 500) {
-    throw new Error("message_too_large");
-  }
   const stamp = now();
   // The claim belongs to this execution attempt, not to the public idempotency key. Two
   // concurrent retries must never be able to release or consume each other's attachments.
@@ -3603,7 +3600,7 @@ const MCP_TOOLS = [
     inputSchema: { type: "object", additionalProperties: false, properties: { consumerId: { type: "string" },
       triggers: { type: "array", uniqueItems: true, maxItems: 3, items: { type: "string", enum: ["direct", "mention", "explicit_request"] } },
       conversationTypes: { type: "array", uniqueItems: true, maxItems: 2, items: { type: "string", enum: ["direct", "group"] } } }, required: ["consumerId"] } },
-  { name: "reply_message", description: "Queue an idempotent text reply when the connector's agent access is send, the conversation policy grants send_text and the connector supports it. Replies through a device_relay connector are limited to 500 UTF-16 code units (JavaScript string length).",
+  { name: "reply_message", description: "Queue an idempotent text reply when the connector's agent access is send, the conversation policy grants send_text and the connector supports it.",
     inputSchema: { type: "object", additionalProperties: false, properties: { consumerId: { type: "string" },
       messageId: { type: "string" }, leaseToken: { type: "string" }, clientRequestId: { type: "string" },
       text: { type: "string", minLength: 1, maxLength: 20000 } },

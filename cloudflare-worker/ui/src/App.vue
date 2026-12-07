@@ -485,7 +485,7 @@ const connectorReachable = computed(() => selectedConversationConnector.value?.s
   || selectedConversationConnector.value?.state === 'busy')
 const canSendText = computed(() => Boolean(connectorReachable.value && selectedConversation.value?.capabilities.includes('send_text')))
 const deviceConversation = computed(() => selectedConversationConnector.value?.mode === 'device_relay')
-const maxTextLength = computed(() => deviceConversation.value ? 500 : 20_000)
+const maxTextLength = 20_000
 const canSendFiles = computed(() => {
   if (!connectorReachable.value) return false
   const capabilities = selectedConversation.value?.capabilities ?? []
@@ -508,7 +508,7 @@ const canSend = computed(() => {
     && !sendingConversationIds.value.has(selectedId.value)
     && !uploadingConversationIds.value.has(selectedId.value)
     && (hasText || hasFiles)
-    && (!hasText || (canSendText.value && draft.value.length <= maxTextLength.value))
+    && (!hasText || (canSendText.value && draft.value.length <= maxTextLength))
     && (!hasFiles || (canSendFiles.value
       && staged.value.every((file) => supportsAttachment(
         selectedConversation.value?.capabilities ?? [], file.mimeType, file.fileName,
@@ -3364,7 +3364,7 @@ onUnmounted(() => {
               <span v-if="uploadingConversationIds.has(selectedId)" class="capability-hint"><span class="spinner small" />正在上传</span>
               <span v-else-if="!canSendFiles && canSendText" class="capability-hint">此会话不支持发送附件</span>
               <span
-                v-if="canSendText && deviceConversation && draft.length > maxTextLength * 0.8"
+                v-if="canSendText && draft.length > maxTextLength * 0.8"
                 class="char-count"
                 aria-live="polite"
               >{{ draft.length }}/{{ maxTextLength }}</span>
