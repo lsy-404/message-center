@@ -809,26 +809,6 @@ button { color: inherit; }
 .message-retry { display: inline-flex; min-height: 0; align-items: center; gap: 4px; padding: 0; border: 0; box-shadow: none; color: var(--accent-soft-text); background: transparent; cursor: pointer; font: inherit; }
 .message-retry:disabled { color: var(--text-tertiary); cursor: default; }
 
-.message-row.email-message { width: 100%; max-width: min(100%, 780px); }
-.email-message .message-block { flex: 1; max-width: calc(100% - 38px); }
-.message-bubble.email-bubble { width: 100%; padding: 0; gap: 0; }
-.email-bubble .attachment { padding: 8px 12px 12px; border-top: 1px solid var(--stroke-divider); }
-.email-card { display: flex; min-width: 0; flex-direction: column; }
-.email-head { padding: 12px 14px 10px; border-bottom: 1px solid var(--stroke-divider); }
-.email-subject { margin: 0 0 8px; font-size: 16px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
-.email-meta { display: grid; gap: 3px; margin: 0; font-size: 12.5px; line-height: 1.45; }
-.email-meta div { display: flex; gap: 8px; min-width: 0; }
-.email-meta dt { flex: 0 0 auto; color: var(--text-tertiary); }
-.email-meta dd { min-width: 0; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
-.email-notice { display: flex; align-items: center; gap: 8px; margin: 0; padding: 6px 14px; color: var(--warning-text); background: var(--warning-bg); font-size: 12.5px; }
-.email-notice button { padding: 2px 8px; border: 1px solid var(--warning-border); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font-size: 12.5px; }
-.email-frame { display: block; width: 100%; border: 0; background: #fff; color-scheme: light; }
-.email-text { padding: 12px 14px; font-size: 14px; line-height: 1.6; }
-.email-text p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.email-quoted { margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--quote-bar); color: var(--text-secondary); }
-.email-quoted summary { cursor: pointer; font-size: 12.5px; color: var(--text-tertiary); }
-.email-quoted p { margin-top: 6px; }
-.email-attachments { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 14px; border-top: 1px solid var(--stroke-divider); color: var(--text-secondary); font-size: 12.5px; overflow-wrap: anywhere; }
 .attachment { padding: 0; }
 .attachment-image, .attachment-video { display: block; width: min(100%, 440px); max-height: 420px; border-radius: 8px; object-fit: contain; background: rgba(0, 0, 0, .08); }
 .attachment-image-sticker { width: min(100%, 160px); max-height: 160px; }
@@ -1065,6 +1045,8 @@ button { color: inherit; }
   -webkit-overflow-scrolling: touch;
   background: var(--thread-bg);
 }
+.mail-pane { grid-row: 2; grid-column: 1 / -1; }
+.mail-pane .fluent-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .instances-header { position: sticky; z-index: 2; top: 0; gap: 10px; padding: 10px 20px; }
 .push-panel {
   display: flex; flex-direction: column; gap: 8px; margin: 20px 20px 0; padding: 14px 16px;

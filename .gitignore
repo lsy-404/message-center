@@ -23,3 +23,5 @@ cloudflare-worker/wrangler.local.jsonc
 /agents
 
 cloudflare-worker/ui/public/qq-faces/
+
+cloudflare-worker/ui/vendor/

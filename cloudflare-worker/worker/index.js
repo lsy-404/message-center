@@ -2027,11 +2027,6 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
         ...(reply ? { reply } : {}),
         ...(row.direction === "outbound" && row.delivery_state === "failed" && row.created_by &&
           !String(row.created_by).startsWith("agent:") && row.connector_kind !== "email" ? { retryable: true } : {}),
-        ...(row.connector_kind === "email" && metadata.email ? { email: {
-          subject: text(metadata.email.subject), from: text(metadata.email.from), to: text(metadata.email.to),
-          attachmentNames: Array.isArray(metadata.email.attachmentNames) ? metadata.email.attachmentNames.map(String) : [],
-          hasRaw: Boolean(metadata.email.rawObjectKey) && !metadata.email.parseFailed,
-        } } : {}),
         ...(verifiedSystemPresentation ? { presentation: "system" } : {}),
       };
     });
@@ -2830,7 +2825,7 @@ async function sendHumanMessage(request, env, identity) {
   const result = await queueOutbound(env, {
     conversationId, body: String(body.body || ""), attachmentIds, mentions: body.mentions,
     userId: identity.id, userName: identity.name, idempotencyKey,
-    replyToMessageId: body.replyToMessageId, fromAddress: body.fromAddress,
+    replyToMessageId: body.replyToMessageId, fromAddress: body.fromAddress, mailTo: body.mailTo, mailSubject: body.mailSubject,
   });
   return json({ ok: true, ...result }, 202);
 }
@@ -3987,24 +3982,31 @@ async function prepareEmailDelivery(env, conversation, input, request, attachmen
   if (!from || (account ? ![account.address, ...accountAliases(account)].includes(from) : from !== conversationAddress)) {
     throw new Error("mail_from_not_allowed");
   }
-  if (request.to) {
-    const to = mailAddress(request.to);
+  const draftSubject = () => {
     const subject = String(request.subject || "").trim();
-    if (!account || !to || !subject || subject.length > 300 || /[\r\n\x00-\x1f\x7f]/.test(subject)) {
-      throw new Error("invalid_mail_draft");
-    }
-    return { account, from, to, subject };
+    if (!subject || subject.length > 300 || /[\r\n\x00-\x1f\x7f]/.test(subject)) throw new Error("invalid_mail_draft");
+    return subject;
+  };
+  if (!request.replyToMessageId && request.to) {
+    const to = mailAddress(request.to);
+    if (!account || !to) throw new Error("invalid_mail_draft");
+    return { account, from, to, subject: draftSubject() };
   }
   if (!validId(request.replyToMessageId)) throw new Error("mail_reply_target_required");
   const inbound = await env.DB.prepare(
     "SELECT metadata_json FROM messages WHERE id = ? AND conversation_id = ? AND direction = 'inbound'",
   ).bind(request.replyToMessageId, conversation.id).first();
   const email = safeJson(inbound?.metadata_json, {}).email;
-  const to = mailAddress(email?.replyTo || email?.from);
-  if (!to || !email) throw new Error("mail_reply_target_not_found");
+  const target = mailAddress(email?.replyTo || email?.from);
+  if (!target || !email) throw new Error("mail_reply_target_not_found");
+  const to = request.to ? mailAddress(request.to) : target;
+  if (!to) throw new Error("invalid_mail_draft");
+  // Email Routing only answers the sender of the original message.
+  if (!account && to !== target) throw new Error("mail_recipient_not_allowed");
   const original = String(email.subject || "").replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim().slice(0, 290);
-  const subject = /^re:/i.test(original) ? original : `Re: ${original || "(无主题)"}`;
-  const nativeReply = account?.provider === "outlook" && from === account.address &&
+  const replySubject = /^re:/i.test(original) ? original : `Re: ${original || "(无主题)"}`;
+  const subject = request.subject ? draftSubject() : replySubject;
+  const nativeReply = account?.provider === "outlook" && from === account.address && to === target && subject === replySubject &&
     (!email.replyTo || mailAddress(email.from) === to);
   return { account, from, to, subject, parentMessageId: email.messageId, references: email.references,
     threadId: email.threadId || undefined, providerId: nativeReply ? email.providerId || undefined : undefined };
@@ -4067,41 +4069,154 @@ async function deliverEmail(env, email, { messageId, commandId, body }) {
   return { messageId, commandId, state: result.ok ? "sent" : state, ...(result.ok ? {} : { error: result.error }) };
 }
 
-async function readEmailContent(env, messageId) {
-  if (!validId(messageId)) throw new Error("invalid_message_id");
-  const row = await env.DB.prepare(
-    "SELECT m.metadata_json FROM messages m JOIN connector_instances k ON k.id = m.connector_id "
-    + "WHERE m.id = ? AND k.kind = 'email' AND m.direction = 'inbound'",
-  ).bind(messageId).first();
-  const key = safeJson(row?.metadata_json, {}).email?.rawObjectKey;
-  const object = key ? await env.FILES.get(key) : null;
-  if (!object) throw new Error("email_not_found");
-  if (object.size > MAX_EMAIL_PARSE_BYTES) throw new Error("email_too_large");
-  const parsed = await PostalMime.parse(await object.arrayBuffer());
-  let html = String(parsed.html || "");
-  let inlineBudget = 2 * 1024 * 1024;
-  const inline = new Map();
-  for (const item of parsed.attachments || []) {
-    const id = String(item.contentId || "").replace(/^<|>$/g, "");
-    const size = item.content?.byteLength || 0;
-    if (!id || !/^image\/(png|jpe?g|gif|webp)$/i.test(item.mimeType || "") || !size || size > inlineBudget) continue;
-    inlineBudget -= size;
-    let binary = "";
-    const bytes = new Uint8Array(item.content);
-    for (let index = 0; index < bytes.length; index += 0x8000) {
-      binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-    }
-    inline.set(id, `data:${item.mimeType};base64,${btoa(binary)}`);
+const MAIL_FOLDERS = {
+  inbox: "m.direction = 'inbound' AND m.queue_class != 'filtered'",
+  sent: "m.direction = 'outbound'",
+  junk: "m.direction = 'inbound' AND m.queue_class = 'filtered'",
+};
+const MAIL_UNREAD_RANK = "CASE WHEN m.direction = 'inbound' AND m.queue_class = 'immediate' AND c.unread_count > 0 THEN "
+  + "(SELECT COUNT(*) FROM messages n WHERE n.conversation_id = m.conversation_id AND n.direction = 'inbound' "
+  + "AND n.queue_class = 'immediate' AND (n.created_at > m.created_at OR (n.created_at = m.created_at AND n.id > m.id))) "
+  + "ELSE 0 END AS newer";
+
+function mailInboundText(row, subject) {
+  const body = String(row.body || "");
+  const heading = subject || "(无主题)";
+  if (body === heading) return "";
+  return body.startsWith(heading + "\n\n") ? body.slice(heading.length + 2) : body;
+}
+
+function mailSummary(row) {
+  const email = safeJson(row.metadata_json, {}).email || {};
+  const subject = text(email.subject);
+  const inbound = row.direction === "inbound";
+  const fromAddress = inbound ? text(email.from) || text(row.sender_id) : text(email.from);
+  const senderName = text(row.sender_name).trim();
+  return {
+    id: row.id, conversationId: row.conversation_id, connectorId: row.connector_id,
+    folder: inbound ? (row.queue_class === "filtered" ? "junk" : "inbox") : "sent",
+    from: { name: inbound && senderName !== fromAddress ? senderName : "", address: fromAddress },
+    to: text(email.to) ? [{ name: "", address: text(email.to) }] : [],
+    subject,
+    snippet: (inbound ? mailInboundText(row, subject) : String(row.body || "")).replace(/\s+/g, " ").trim().slice(0, 200),
+    date: row.occurred_at,
+    // Unread is kept per conversation, so the newest unread-count inbound messages of a conversation are the unread ones.
+    isRead: !inbound || row.queue_class !== "immediate" || count(row.newer) >= visibleUnread(row.unread_count, row.read_baseline),
+    hasAttachments: Array.isArray(email.attachmentNames) && email.attachmentNames.length > 0,
+    deliveryState: inbound ? null : row.delivery_state,
+  };
+}
+
+async function readMailList(env, params) {
+  const folder = params.get("folder") || "inbox";
+  if (!Object.hasOwn(MAIL_FOLDERS, folder)) throw new Error("invalid_mail_folder");
+  const limit = Math.min(Math.max(Math.floor(Number(params.get("limit")) || 50), 1), 100);
+  const where = ["k.kind = 'email'", MAIL_FOLDERS[folder]];
+  const values = [];
+  const query = String(params.get("q") || "").trim().slice(0, 200);
+  if (query) {
+    const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
+    const fields = ["m.body", "m.sender_name", "m.sender_id", "json_extract(m.metadata_json, '$.email.subject')",
+      "json_extract(m.metadata_json, '$.email.from')", "json_extract(m.metadata_json, '$.email.to')"];
+    where.push("(" + fields.map((field) => field + " LIKE ? ESCAPE '!'").join(" OR ") + ")");
+    values.push(...fields.map(() => pattern));
   }
-  if (inline.size) html = html.replace(/cid:([^"'\s)>]+)/gi, (match, id) => inline.get(id) ?? match);
-  if (html.length > 1_500_000) html = "";
+  const cursor = String(params.get("cursor") || "");
+  if (cursor) {
+    const split = cursor.lastIndexOf("|");
+    const occurredAt = cursor.slice(0, split);
+    const id = cursor.slice(split + 1);
+    if (split < 1 || occurredAt.length > 40 || !validId(id)) throw new Error("invalid_mail_cursor");
+    where.push("(m.occurred_at < ? OR (m.occurred_at = ? AND m.id < ?))");
+    values.push(occurredAt, occurredAt, id);
+  }
+  const rows = await env.DB.prepare(
+    "SELECT m.id, m.conversation_id, m.connector_id, m.direction, m.sender_id, m.sender_name, m.body, m.queue_class, "
+    + "m.metadata_json, m.occurred_at, m.created_at, m.delivery_state, c.unread_count, c.read_baseline, " + MAIL_UNREAD_RANK + " "
+    + "FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id "
+    + "WHERE " + where.join(" AND ") + " ORDER BY m.occurred_at DESC, m.id DESC LIMIT ?",
+  ).bind(...values, limit + 1).all();
+  const page = (rows.results || []).slice(0, limit);
+  const last = page.at(-1);
   return {
     ok: true,
-    html,
-    text: String(parsed.text || "").trim() || emailHtmlToText(parsed.html).slice(0, MAX_EMAIL_BODY_CHARS),
-    cc: (parsed.cc || []).map((item) => item.address || "").filter(Boolean).slice(0, 20),
-    hasRemoteImages: /<img\b[^>]*\bsrc\s*=\s*["']?https?:|url\(\s*["']?https?:/i.test(html),
+    items: page.map(mailSummary),
+    nextCursor: (rows.results || []).length > limit && last ? last.occurred_at + "|" + last.id : null,
   };
+}
+
+async function emailRow(env, messageId) {
+  if (!validId(messageId)) throw new Error("invalid_message_id");
+  const row = await env.DB.prepare(
+    "SELECT m.*, c.unread_count, c.read_baseline, " + MAIL_UNREAD_RANK + ", "
+    + "(SELECT a.id FROM attachments a WHERE a.message_id = m.id AND a.mime_type = 'message/rfc822' AND a.object_key IS NOT NULL LIMIT 1) AS raw_file_id "
+    + "FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id "
+    + "WHERE m.id = ? AND k.kind = 'email'",
+  ).bind(messageId).first();
+  if (!row) throw new Error("email_not_found");
+  return row;
+}
+
+async function parsedEmail(env, row) {
+  const key = safeJson(row.metadata_json, {}).email?.rawObjectKey;
+  if (row.direction !== "inbound" || !key) return null;
+  const object = await env.FILES.get(key);
+  if (!object || object.size > MAX_EMAIL_PARSE_BYTES) return null;
+  try { return await PostalMime.parse(await object.arrayBuffer()); } catch { return null; }
+}
+
+function emailMailbox(item) {
+  return { name: text(item?.name).trim().slice(0, 200), address: text(item?.address).trim().toLowerCase().slice(0, 320) };
+}
+
+function emailMailboxes(items) {
+  return (Array.isArray(items) ? items : []).flatMap((item) => Array.isArray(item?.group) ? item.group : [item])
+    .map(emailMailbox).filter((item) => item.address).slice(0, 50);
+}
+
+async function readMailMessage(env, messageId) {
+  const row = await emailRow(env, messageId);
+  const summary = mailSummary(row);
+  const email = safeJson(row.metadata_json, {}).email || {};
+  const parsed = await parsedEmail(env, row);
+  const inbound = row.direction === "inbound";
+  const html = String(parsed?.html || "");
+  return {
+    ok: true,
+    ...summary,
+    ...(parsed?.from?.address ? { from: emailMailbox(parsed.from) } : {}),
+    ...(parsed ? { to: emailMailboxes(parsed.to), cc: emailMailboxes(parsed.cc) } : { cc: [] }),
+    text: parsed
+      ? String(parsed.text || "").trim() || emailHtmlToText(parsed.html).slice(0, MAX_EMAIL_BODY_CHARS)
+      : inbound ? mailInboundText(row, summary.subject) : String(row.body || ""),
+    html: html && html.length <= 1_500_000 ? html : null,
+    attachments: (parsed?.attachments || []).slice(0, 100).map((item, index) => ({
+      id: String(index),
+      filename: cleanName(item.filename || "attachment"),
+      mimeType: text(item.mimeType).toLowerCase() || "application/octet-stream",
+      size: item.content?.byteLength || 0,
+      contentId: text(item.contentId).replace(/^<|>$/g, "") || null,
+      disposition: item.disposition === "inline" ? "inline" : "attachment",
+    })),
+    replyTo: mailAddress(email.replyTo) || null,
+    deliveredTo: inbound ? text(email.to) || null : text(email.from) || null,
+    rawFileId: row.raw_file_id || null,
+  };
+}
+
+const MAIL_ATTACHMENT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain"]);
+
+async function downloadMailAttachment(env, messageId, index) {
+  const parsed = await parsedEmail(env, await emailRow(env, messageId));
+  const item = parsed?.attachments?.[Number(index)];
+  if (!item?.content) throw new Error("email_attachment_not_found");
+  const mime = text(item.mimeType).toLowerCase();
+  return new Response(item.content, { headers: {
+    "content-type": MAIL_ATTACHMENT_TYPES.has(mime) ? mime : "application/octet-stream",
+    "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(cleanName(item.filename || "attachment"))}`,
+    "cache-control": "private, no-store", "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox",
+  }});
 }
 
 export { CommandSignal } from "./command-signal.js";
@@ -4222,6 +4337,11 @@ export default {
         return json({ ok: true });
       }
       if (url.pathname === "/api/mail/send" && request.method === "POST") return await sendNewMail(request, env, identity);
+      if (url.pathname === "/api/mail/messages" && request.method === "GET") return json(await readMailList(env, url.searchParams));
+      const mailMessage = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)$/);
+      if (mailMessage && request.method === "GET") return json(await readMailMessage(env, mailMessage[1]));
+      const mailAttachment = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)\/attachments\/(\d{1,3})$/);
+      if (mailAttachment && request.method === "GET") return await downloadMailAttachment(env, mailAttachment[1], mailAttachment[2]);
       if (url.pathname === "/api/live" && request.method === "GET") {
         if (!sameOrigin(request)) return fail("cross_origin_denied", 403);
         if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") return fail("websocket_required", 426);
@@ -4296,8 +4416,6 @@ export default {
       if (patRoute && request.method === "POST") return await requestPat(request, env, identity, patRoute[1]);
       const directRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/direct$/);
       if (directRoute && request.method === "GET") return await directConversationOf(env, directRoute[1]);
-      const emailContent = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/email$/);
-      if (emailContent && request.method === "GET") return json(await readEmailContent(env, emailContent[1]));
       const mediaFetch = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/fetch-media$/);
       if (mediaFetch && request.method === "POST") {
         return await requestMediaFetch(env, identity, mediaFetch[1], url.searchParams.get("open") !== "0");

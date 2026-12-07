@@ -42,7 +42,7 @@
 
 ## Agent 消息触发
 
-- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；在邮件会话里回复时由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以该会话的收件地址为发件人、选中的原邮件的 Reply-To（没有时用 From）为收件人发出，主题加 `Re:`，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；会话中的邮件以标题、发件人/收件人/时间头加沙箱 iframe 正文展示（脚本与远程图片默认拦截，内嵌图片转为 data URI），纯文本折叠引用；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
+- 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；回复由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以原邮件的收件地址为发件人发出，收件人只能是原邮件的 Reply-To（没有时用 From），主题默认加 `Re:` 且可修改，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；邮件不出现在聊天列表，统一在网页的“邮件”视图（`@platform-kit/mail` 的列表、阅读窗格和写信窗口）中按收件箱、已发送、草稿、已过滤浏览，数据来自 `GET /api/mail/messages`（`folder`、`q`、`cursor`、`limit`）、`GET /api/mail/messages/:id` 与 `GET /api/mail/messages/:id/attachments/:index`；已读按收件地址会话标记，草稿只保存在当前浏览器；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
 - 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新实例默认 `read`；迁移时已有已登记（trusted 且策略启用）会话的实例升为 `send`。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
 - 私聊默认进入 Agent 队列。
@@ -81,7 +81,7 @@
 
 ## 接入 Gmail 和 Outlook
 
-管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每五分钟同步新来信。写邮件和回复均可选择该账户允许的发件地址。回复绑定选中的原邮件。出站目前支持纯文本，提交带附件会返回错误。界面的「已提交」表示邮箱服务已接受发信请求。
+管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每五分钟同步新来信。写邮件和回复均可选择该账户允许的发件地址；写新邮件需要至少一个已连接的邮箱。每封邮件发给一个收件人，只发送纯文本正文，不支持抄送、附件和定时发送。
 
 - Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `https://<站点域名>/messages/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
 - Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `https://<站点域名>/messages/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。
@@ -114,4 +114,4 @@ node ../test/worker-smoke.test.mjs
 pnpm dlx wrangler deploy --dry-run
 ```
 
-生产部署时，已有业务 schema 仍须按“远程备份并核对 pending migration → 远程应用 `migrations/`”顺序更新。`oidc_sessions` 是 `worker/schema.sql` 中的幂等建表项，不新增 migration；在部署依赖该表的 Worker 前，使用上面的 `wrangler d1 execute` 命令直接应用 schema。确认业务 migrations 和 OIDC 表均已生效后再运行 `wrangler deploy`。前端以 `@platform-kit/fluent` 的 Fluent Theme、颜色令牌和 Vue 控件为视觉基础；第三方许可与归属说明随 Worker 提供于 `/vendor/fluent/`。UI 保持原生滚动与轻量卡片布局，避免大面积模糊效果以照顾旧款 iPad。
+生产部署时，已有业务 schema 仍须按“远程备份并核对 pending migration → 远程应用 `migrations/`”顺序更新。`oidc_sessions` 是 `worker/schema.sql` 中的幂等建表项，不新增 migration；在部署依赖该表的 Worker 前，使用上面的 `wrangler d1 execute` 命令直接应用 schema。确认业务 migrations 和 OIDC 表均已生效后再运行 `wrangler deploy`。前端以 `@platform-kit/fluent` 的 Fluent Theme、颜色令牌和 Vue 控件为视觉基础；第三方许可与归属说明随 Worker 提供于 `/vendor/fluent/`。邮件视图依赖的 `@platform-kit/mail` 不公开发布，构建前需把它的打包文件放到 `ui/vendor/platform-kit-mail-0.2.59.tgz`（在组件源码目录执行 `pnpm pack` 生成），该目录不纳入版本库。UI 保持原生滚动与轻量卡片布局，避免大面积模糊效果以照顾旧款 iPad。
