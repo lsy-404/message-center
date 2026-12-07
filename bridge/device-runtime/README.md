@@ -33,6 +33,10 @@ A connector's `id` is its `kind`, a hyphen and the account it reads: the QQ numb
 
 `nativeDesktop` is optional: the name of this connector's `wechat-selkies` desktop in the devices console (`^[A-Z][A-Z0-9_]{0,63}$`). The runtime validates it when it loads the configuration and sends it in `POST /api/connectors/register`. Message Center embeds the desktop from `/devices/desktop?desktop=<name>`; the devices console serves it behind its own sign-in, reaching the container privately through Cloudflare Tunnel and Workers VPC, so the desktop needs no public hostname.
 
+## Operation activity and abort
+
+While an adapter subprocess drives a client (scan, send, recall, pat, fetch) the runtime publishes `busy` and then `idle` to `POST /api/connectors/activity` over the signal socket, once per change. The web remote view covers the desktop with an overlay and a 终止 button for as long as an operation is `busy`. An `abort:<operationId>` frame from the Worker makes the runtime kill the adapter's process group within a fraction of a second, then run `pkill mc-input`, `xdotool keyup` for the modifier keys and `xdotool mouseup 1/2/3` in the profile's container through `docker exec` (container and docker path come from `selkies_adapter.json`). The command is completed as `{"uncertain": true, "error": "operation_aborted"}` and is never retried; an aborted scan or fetch simply fails and runs again later.
+
 ## Device adapter
 
 `selkies_adapter.py` implements the process contract below and reads its own configuration, `selkies_adapter.json`, from the directory it lives in. The file must have mode `0600` and map each profile name to one container:

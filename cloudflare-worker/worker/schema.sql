@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS connector_instances (
   updated_at TEXT NOT NULL,
   native_desktop TEXT,
   agent_access TEXT NOT NULL DEFAULT 'read' CHECK(agent_access IN ('none', 'read', 'send')),
-  filter_settings_json TEXT NOT NULL DEFAULT '{}'
+  filter_settings_json TEXT NOT NULL DEFAULT '{}',
+  activity_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_connector_instances_kind ON connector_instances(kind);
 CREATE INDEX IF NOT EXISTS idx_connector_instances_state ON connector_instances(state);

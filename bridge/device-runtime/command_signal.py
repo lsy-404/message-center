@@ -29,15 +29,17 @@ class SignalClosed(Exception):
 class CommandSignal(threading.Thread):
     """Keeps one connector's signal socket open, reconnecting with backoff. `on_signal(connector_id)` runs on this
     thread when a command is announced and after each successful (re)connect, since commands may have been queued
-    while the socket was down. `connected` is true while the socket is open. `request` carries a JSON API call over
-    the socket and returns the Worker's response."""
+    while the socket was down; `on_abort(connector_id, operation_id)` runs when the owner asks to stop the running
+    operation. `connected` is true while the socket is open. `request` carries a JSON API call over the socket and
+    returns the Worker's response."""
 
-    def __init__(self, base, connector_id, token, on_signal):
+    def __init__(self, base, connector_id, token, on_signal, on_abort=None):
         super().__init__(name="command-signal-" + connector_id, daemon=True)
         self.url = urllib.parse.urlsplit(base)
         self.connector_id = connector_id
         self.token = token
         self.on_signal = on_signal
+        self.on_abort = on_abort
         self.connected = False
         self.sock = None
         self.send_lock = threading.Lock()
@@ -184,6 +186,8 @@ class CommandSignal(threading.Thread):
             last_seen = time.monotonic()
             if opcode == 0x1 and payload == b"command":
                 self.on_signal(self.connector_id)
+            elif opcode == 0x1 and payload.startswith(b"abort:") and self.on_abort is not None:
+                self.on_abort(self.connector_id, payload[6:].decode("ascii", "replace"))
             elif opcode == 0x1 and payload[:1] == b"{":
                 self.deliver(payload)
             elif opcode == 0x9:

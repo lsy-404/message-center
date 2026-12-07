@@ -1150,9 +1150,13 @@ def scan(request, config):
             prefetch_pictures(desktop, state, feed["messages"], now, started)
     contacts = (feed or {}).get("chats") or {}
     for row in rows:
-        if row["name"] in AGGREGATES[driver] or not row["preview"]:
+        if row["name"] in AGGREGATES[driver]:
             continue
         conversation = "{}-{}".format(prefix, digest(row["name"]))
+        if not row["preview"]:
+            # A chat opened without messages yet has no preview but must still be sendable.
+            state["conversations"][conversation] = {"name": row["name"], "folder": row["placement"] == "folded", "at": now}
+            continue
         markers, sender, body = split_preview(row["preview"])
         previous = seen.get(conversation)
         contact = contacts.get(row["name"])
@@ -1899,6 +1903,40 @@ def pat(request, config):
 
 
 RECALL_MENU_ITEM = r'menu item "撤回"$'
+# WeChat draws its context menu as an unmanaged popup outside the accessibility tree, so its red 撤回 row (undo arrow
+# and text, 49x14 at scale 1) is found by shape in a screenshot; the red 删除 row in the same place overlaps it ~0.2.
+WECHAT_RECALL_MASK = ("101000000", "1ffe111000010", "1002179000018", "10027010001f8", "11f240b800210", "12120c9000420",
+                      "1212139000400", "1212303000400", "1212239800400", "13f2201000300", "10022390000ff", "1002301000000",
+                      "1ffe481000000", "1002021800000")
+WECHAT_RECALL_POINTS = frozenset((x, y) for y, row in enumerate(WECHAT_RECALL_MASK) for x in range(49)
+                                 if int(row, 16) >> x & 1)
+
+
+def wechat_menu_recall(desktop):
+    """Bounds of the 撤回 row in WeChat's open context menu, read from a screenshot, or None."""
+    result = desktop.call("/tool", "POST", {"name": "screenshot", "arguments": {}})
+    image = (result.get("image") or "").split(",", 1)[-1]
+    if result.get("failed") or not image:
+        raise AdapterError("desktop_action_failed")
+    rows, bpp = png_left_columns(base64.b64decode(image), 1 << 16)
+    red = set()
+    for y, line in enumerate(rows):
+        for x in range(0, len(line) // bpp):
+            r, g, b = line[x * bpp], line[x * bpp + 1], line[x * bpp + 2]
+            if r > 180 and g < 120 and b < 120 and r - g > 90:
+                red.add((x, y))
+    best, spot = 0.0, None
+    for y0 in sorted({y for _, y in red}):
+        line = [x for x, y in red if y == y0]
+        for x0 in {min(line)}:
+            for dx in range(-3, 4):
+                for dy in range(-3, 4):
+                    placed = {(x0 + dx + x, y0 + dy + y) for x, y in WECHAT_RECALL_POINTS}
+                    window = {(x, y) for x, y in red if x0 + dx <= x < x0 + dx + 49 and y0 + dy <= y < y0 + dy + 14}
+                    score = len(placed & window) / max(1, len(placed | window))
+                    if score > best:
+                        best, spot = score, {"x": x0 + dx, "y": y0 + dy, "w": 49, "h": 14}
+    return spot if best >= 0.6 else None
 QQ_TIME_ROW = re.compile(r"^(昨天|前天|星期[一二三四五六日天]|\d{4}年|\d{1,2}月\d{1,2}日)?\s*\d{1,2}:\d{2}$")
 
 
@@ -1991,7 +2029,9 @@ def recall_one(desktop, driver, window_id, kind, text, wanted):
     desktop.click(bounds, button="right")
     time.sleep(0.8)
     # Only this exact item is ever clicked; the same menu holds 删除.
-    item = desktop.control(window_id, RECALL_MENU_ITEM)
+    item = {"bounds": wechat_menu_recall(desktop)} if driver == "wechat" else desktop.control(window_id, RECALL_MENU_ITEM)
+    if item and not item["bounds"]:
+        item = None
     if not item:
         desktop.park_pointer(window_id)
         desktop.click({"x": bounds["x"] + bounds["w"] / 2, "y": 18, "w": 0, "h": 0})

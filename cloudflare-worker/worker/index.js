@@ -1,5 +1,5 @@
 import PostalMime from "postal-mime";
-import { liveSignals, openCommandSignal, openOwnerSignal, signalCommand, signalOwner } from "./command-signal.js";
+import { liveSignals, openCommandSignal, openOwnerSignal, signalAbort, signalCommand, signalOwner } from "./command-signal.js";
 import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } from "./message-filter.js";
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
@@ -456,6 +456,56 @@ async function heartbeatConnector(request, env) {
   `).bind(connectorState, stamp, JSON.stringify(body.status || {}), stamp, connectorId).run();
   if (!count(result.meta?.changes)) throw new Error("connector_not_found");
   return json({ ok: true, observedAt: stamp });
+}
+
+const ACTIVITY_KINDS = new Set(["scan", "send", "recall", "pat", "fetch"]);
+const ACTIVITY_STALE_MS = 10 * 60_000;
+
+// What the device is driving right now; a device that vanished mid-operation stops counting after the stale window.
+function connectorActivity(row, state) {
+  const activity = safeJson(row.activity_json, null);
+  if (!activity || state === "offline" || !(Date.now() - Date.parse(activity.startedAt) < ACTIVITY_STALE_MS)) return null;
+  return activity;
+}
+
+async function reportConnectorActivity(request, env) {
+  const authenticatedConnectorId = request.headers.get("x-connector-id") || "";
+  if (!await hasConnectorRole(request, env, authenticatedConnectorId)) return fail("unauthorized", 401);
+  const body = await readJson(request, 4 * 1024);
+  const connectorId = String(body.connectorId || "");
+  if (connectorId !== authenticatedConnectorId) return fail("connector_id_mismatch", 403);
+  if (!validId(connectorId) || !validId(body.operationId)) throw new Error("invalid_activity");
+  if (body.state === "idle") {
+    await env.DB.prepare(`
+      UPDATE connector_instances SET activity_json = NULL
+      WHERE id = ? AND json_extract(activity_json, '$.id') = ?
+    `).bind(connectorId, body.operationId).run();
+  } else if (body.state === "busy" && ACTIVITY_KINDS.has(body.kind)) {
+    const command = validId(body.commandId)
+      ? await env.DB.prepare("SELECT message_id FROM commands WHERE id = ? AND connector_id = ?")
+        .bind(body.commandId, connectorId).first() : null;
+    await env.DB.prepare("UPDATE connector_instances SET activity_json = ? WHERE id = ?").bind(JSON.stringify({
+      id: body.operationId, kind: body.kind, startedAt: now(), ...(command?.message_id ? { messageId: command.message_id } : {}),
+    }), connectorId).run();
+  } else {
+    throw new Error("invalid_activity");
+  }
+  await signalOwner(env);
+  return json({ ok: true });
+}
+
+// The device ends the operation itself and reports the command as aborted; the page sees the activity clear.
+async function abortConnectorOperation(request, env, identity, connectorId) {
+  const body = await readJson(request, 4 * 1024);
+  const row = await connectorRow(env, connectorId);
+  if (!row) throw new Error("connector_not_found");
+  const live = await liveSignals(env);
+  const activity = connectorActivity(row, liveState(row, live));
+  if (!activity || activity.id !== body.operationId) throw new Error("operation_not_running");
+  if (!live.has(connectorId)) throw new Error("device_unreachable");
+  await signalAbort(env, connectorId, activity.id);
+  await audit(env, identity.id, "operation_abort_requested", connectorId, { operationId: activity.id, kind: activity.kind });
+  return json({ ok: true }, 202);
 }
 
 async function uploadConnectorFile(request, env, fileId) {
@@ -1942,7 +1992,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     id: row.id, kind: row.kind, channelLabel: row.channel_label || row.kind,
     accountLabel: row.account_label, displayName: row.display_name,
     note: row.note, mode: row.mode, state: liveState(row, live), capabilities: safeJson(row.capabilities_json, []),
-    lastSeenAt: row.last_seen_at,
+    lastSeenAt: row.last_seen_at, activity: connectorActivity(row, liveState(row, live)),
     native: Boolean(row.native_desktop),
     nativeDesktop: row.native_desktop || null,
     agentAccess: row.agent_access,
@@ -3900,7 +3950,9 @@ function statusForError(message) {
   if (message === "idempotency_key_conflict" || message === "idempotency_request_in_progress" ||
       message === "inbound_file_cleanup_in_progress" || message === "conversation_already_linked" ||
       message === "message_not_retryable" || message === "message_in_flight" ||
-      message === "message_not_recallable" || message === "recall_window_closed") return 409;
+      message === "message_not_recallable" || message === "recall_window_closed" ||
+      message === "operation_not_running") return 409;
+  if (message === "device_unreachable") return 503;
   if (message.endsWith("_not_found") || message === "conversation_not_found") return 404;
   if (message.includes("not_supported") || message.includes("not_allowed") || message === "forbidden") return 403;
   return 400;
@@ -4474,6 +4526,7 @@ export default {
       }
       if (url.pathname === "/api/connectors/register" && request.method === "POST") return await registerConnector(request, env);
       if (url.pathname === "/api/connectors/heartbeat" && request.method === "POST") return await heartbeatConnector(request, env);
+      if (url.pathname === "/api/connectors/activity" && request.method === "POST") return await reportConnectorActivity(request, env);
       if (url.pathname === "/api/connectors/events" && request.method === "POST") return await ingestEvents(request, env, ctx);
       if (url.pathname === "/api/connectors/group-text-backups" && request.method === "POST") {
         return await ingestGroupTextBackups(request, env);
@@ -4594,6 +4647,8 @@ export default {
       if (restoreRoute && request.method === "POST") return await restoreFilteredMessage(request, env, identity, restoreRoute[1]);
       const settingsRoute = url.pathname.match(/^\/api\/connectors\/([a-zA-Z0-9._:-]+)\/settings$/);
       if (settingsRoute && request.method === "PUT") return await updateConnectorSettings(request, env, identity, settingsRoute[1]);
+      const abortRoute = url.pathname.match(/^\/api\/connectors\/([a-zA-Z0-9._:-]+)\/abort$/);
+      if (abortRoute && request.method === "POST") return await abortConnectorOperation(request, env, identity, abortRoute[1]);
       if (url.pathname === "/api/contacts" && request.method === "POST") return await createContact(request, env, identity);
       if (url.pathname === "/api/contacts/suggestions" && request.method === "GET") {
         return json({ ok: true, suggestions: await readContactSuggestions(env) });

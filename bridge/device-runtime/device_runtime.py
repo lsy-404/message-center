@@ -2,6 +2,7 @@
 """Small direct HTTPS relay for a device adapter process."""
 
 import concurrent.futures
+import contextlib
 import json
 import hashlib
 import http.client
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
@@ -49,6 +51,12 @@ COMMAND_POLL_FALLBACK = 600
 ADAPTER_SCAN_TIMEOUT = 60
 ADAPTER_SEND_TIMEOUT = 130
 ADAPTER_FETCH_TIMEOUT = 180
+ABORT_POLL = 0.25
+CONTAINER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+# The brackets keep pkill from matching this shell's own command line.
+RELEASE_INPUT = ("pkill -f '[m]c-input'; "
+                 "xdotool keyup ctrl shift alt super Control_R Shift_R Alt_R Super_R; "
+                 "xdotool mouseup 1; xdotool mouseup 2; xdotool mouseup 3; true")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -164,7 +172,20 @@ class StagedFileMissing(RuntimeError):
     pass
 
 
-def run_adapter(path, request, timeout=30):
+class OperationAborted(RuntimeError):
+    pass
+
+
+class ActiveOperation:
+    def __init__(self, connector_id, kind, command_id):
+        self.connector_id = connector_id
+        self.kind = kind
+        self.command_id = command_id
+        self.id = uuid.uuid4().hex
+        self.abort = threading.Event()
+
+
+def run_adapter(path, request, timeout=30, abort=None):
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -185,10 +206,12 @@ def run_adapter(path, request, timeout=30):
         input_open = True
         output_open = True
         while input_open or output_open:
+            if abort is not None and abort.is_set():
+                raise OperationAborted("operation_aborted")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError("adapter_timeout")
-            for key, _ in selector.select(remaining):
+            for key, _ in selector.select(min(remaining, ABORT_POLL)):
                 if key.data == "input":
                     try:
                         written = os.write(process.stdin.fileno(), request_bytes[offset:offset + 16384])
@@ -213,6 +236,8 @@ def run_adapter(path, request, timeout=30):
                     output.extend(chunk)
                     if len(output) > MAX_RESPONSE:
                         raise RuntimeError("adapter_response_too_large")
+        if abort is not None and abort.is_set():
+            raise OperationAborted("operation_aborted")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("adapter_timeout")
@@ -265,8 +290,8 @@ class Relay:
         self.config = config
         self.db = db or open_database(config["database"])
         self.adapter_call = adapter_call or (
-            lambda req: run_adapter(config["adapter"], req,
-                                    timeout=adapter_timeout_for_request(req)))
+            lambda req: run_adapter(config["adapter"], req, timeout=adapter_timeout_for_request(req),
+                                    abort=self.active.abort if self.active else None))
         self.http_call = http_call or self.request
         self.base = config["serviceUrl"].rstrip("/")
         if not self.base.startswith("https://"):
@@ -308,13 +333,14 @@ class Relay:
         self.heartbeat_last_sent = {item["id"]: float("-inf") for item in self.connectors}
         self.last_command_poll = {item["id"]: float("-inf") for item in self.connectors}
         self.signals = {}
+        self.active = None
         self.signalled = set()
         self.signal_lock = threading.Lock()
         self.signal_wake = threading.Event()
 
     def start_signals(self):
         for connector in self.connectors:
-            signal_thread = CommandSignal(self.base, connector["id"], connector["token"], self.on_signal)
+            signal_thread = CommandSignal(self.base, connector["id"], connector["token"], self.on_signal, self.on_abort)
             self.signals[connector["id"]] = signal_thread
             signal_thread.start()
 
@@ -322,6 +348,51 @@ class Relay:
         with self.signal_lock:
             self.signalled.add(connector_id)
         self.signal_wake.set()
+
+    def on_abort(self, connector_id, operation_id):
+        active = self.active
+        if active is not None and active.connector_id == connector_id and active.id == operation_id:
+            active.abort.set()
+
+    @contextlib.contextmanager
+    def operation(self, kind, command_id=None):
+        """Publishes that the active connector's client is being driven, so the remote view locks and offers 终止;
+        an aborted operation also frees any key or button the killed adapter left held in its container."""
+        active = ActiveOperation(self.connector, kind, command_id)
+        self.active = active
+        self.report_activity(active, "busy")
+        try:
+            yield
+        finally:
+            self.active = None
+            if active.abort.is_set():
+                self.release_input(active.connector_id)
+            self.report_activity(active, "idle")
+
+    def report_activity(self, active, state):
+        signal_thread = self.signals.get(active.connector_id)
+        if signal_thread is None or not signal_thread.connected:
+            return
+        payload = {"connectorId": active.connector_id, "state": state, "kind": active.kind, "operationId": active.id}
+        if active.command_id:
+            payload["commandId"] = active.command_id
+        try:
+            self.http_call("POST", "/api/connectors/activity", payload)
+        except Exception:
+            pass
+
+    def release_input(self, connector_id):
+        try:
+            profile = self.connector_by_id[connector_id]["profile"]
+            with open(os.path.splitext(os.path.abspath(self.config["adapter"]))[0] + ".json", encoding="utf-8") as handle:
+                adapter_config = json.load(handle)
+            name, docker = adapter_config["profiles"][profile]["container"], adapter_config["docker"]
+            if not CONTAINER_NAME.match(name) or not os.path.isabs(docker):
+                return
+            subprocess.run([docker, "exec", name, "env", "DISPLAY=:20", "sh", "-c", RELEASE_INPUT],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        except Exception:
+            pass
 
     def command_poll_due(self, connector_id, signalled_only=False):
         """Due when the Worker announced a command, or, without a live signal socket, on every pass; a connected
@@ -611,7 +682,8 @@ class Relay:
                                         "maxEventBytes": MAX_EVENT, "mediaDirectory": self.media_directory_for(self.connector),
                                         "maxMediaBytes": remaining, "history": bool(history)}
         try:
-            result = self.adapter_call(scan_request)
+            with self.operation("scan"):
+                result = self.adapter_call(scan_request)
         except Exception as error:
             raise SourceReadError("source_read_failed") from error
         if not isinstance(result, dict):
@@ -1023,7 +1095,9 @@ class Relay:
                                     "mentions": payload.get("mentions") or [],
                                     "confirmed": True, "targetConfirmed": True,
                                     "attachments": downloaded})
-                result = self.adapter_call(request)
+                with self.operation({"pat": "pat", "recall_message": "recall"}.get(command.get("kind"), "send"),
+                                    command["id"]):
+                    result = self.adapter_call(request)
             if result.get("ok") is True and isinstance(result.get("receipt"), str) and result.get("receipt"):
                 outcome = {"ok": True, "result": {"receipt": result["receipt"]}}
                 retryable = 0
@@ -1041,6 +1115,8 @@ class Relay:
             else:
                 outcome = {"uncertain": True, "error": "device_send_outcome_uncertain"}
                 retryable = 0
+        except OperationAborted:
+            outcome, retryable = {"uncertain": True, "error": "operation_aborted"}, 0
         except Exception:
             outcome, retryable = {"uncertain": True, "error": "device_send_outcome_uncertain"}, 0
         finally:
@@ -1179,7 +1255,8 @@ class Relay:
                     # Fetches send nothing and the inbox waits on them, so those queued are run together.
                     commands += self.http_call("GET", path.replace("limit=1", "kind=fetch_media&limit={}".format(
                         PARALLEL_FETCHES - 1)), None).get("commands", [])
-                    with concurrent.futures.ThreadPoolExecutor(len(commands)) as pool:
+                    with self.operation("fetch", commands[0]["id"]), \
+                            concurrent.futures.ThreadPoolExecutor(len(commands)) as pool:
                         list(pool.map(lambda item: self.fetch_media(item, connector["profile"]), commands))
                 else:
                     self.on_signal(connector_id)

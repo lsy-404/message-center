@@ -1,6 +1,6 @@
 import worker from "./index.js";
 
-// Devices hear "command" and the owner's pages hear "changed"; a missed signal waits for the next poll either way.
+// Devices hear "command" or "abort:<operation id>" and the owner's pages hear "changed"; a missed signal waits for the next poll either way.
 // Devices may also send small JSON API calls as {"t":"req"} frames, answered with {"t":"res"} frames.
 // Devices ping every 60 seconds, under the edge's 100-second idle limit.
 const SIGNAL_LIVE_MS = 150_000;
@@ -18,12 +18,13 @@ export class CommandSignal {
 
   async fetch(request) {
     if (new URL(request.url).pathname === "/live") return Response.json({ connectors: [...this.live()] });
-    const owner = new URL(request.url).pathname === "/owner";
+    const pathname = new URL(request.url).pathname;
+    const owner = pathname === "/owner";
     const tag = owner ? OWNER_TAG : request.headers.get("x-connector-id") || "";
     if (request.method === "POST") {
       for (const socket of this.state.getWebSockets(tag)) {
         try {
-          socket.send(owner ? "changed" : "command");
+          socket.send(owner ? "changed" : pathname === "/abort" ? `abort:${request.headers.get("x-operation-id") || ""}` : "command");
         } catch {
           // A socket closing at this moment reconnects and polls on its own.
         }
@@ -147,6 +148,13 @@ export async function signalCommand(env, connectorId) {
     console.error(JSON.stringify({ event: "command_signal_failed",
       message: error instanceof Error ? error.message : String(error) }));
   }
+}
+
+export async function signalAbort(env, connectorId, operationId) {
+  if (!env.COMMAND_SIGNAL) return;
+  await signalStub(env).fetch("https://command-signal/abort", {
+    method: "POST", headers: { "x-connector-id": connectorId, "x-operation-id": operationId },
+  });
 }
 
 export async function liveSignals(env) {

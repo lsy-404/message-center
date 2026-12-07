@@ -106,6 +106,8 @@ relay 每 5 分钟把未触发即时事件的普通群聊纯文本批量提交�
 ## 心跳与下行命令
 
 - `POST /api/connectors/heartbeat`：更新实例状态；请求必须携带字符串 `state`，且只能是 `"online"`、`"offline"` 或 `"degraded"`；90 秒无心跳时网页将状态显示为离线。多实例 relay 应分别提交每个实例的扫描健康状态。
+- `POST /api/connectors/activity`：设备在适配器进程驱动客户端（scan、send、recall、pat、fetch）期间发布 `{connectorId, state: "busy"|"idle", kind, operationId, commandId?}`，只在状态变化时各发一次；`busy` 存入 `connector_instances.activity_json`（含该命令对应的 `messageId`）并作为实例的 `activity` 出现在 `/api/inbox` 中，`idle` 按 `operationId` 清除；设备消失后 10 分钟自动不再显示。网页远程视图据此覆盖遮罩并锁定输入。
+- `POST /api/connectors/<id>/abort`（所有者）：请求 `{operationId}` 必须与当前 `activity.id` 一致，经 CommandSignal 向该实例的信号 WebSocket 发送文本帧 `abort:<operationId>`；设备终止适配器进程组、释放容器内按住的修饰键与鼠标键，并把该命令以 `{"uncertain": true, "error": "operation_aborted"}` 完成（不自动重试，消息显示为待确认）。设备无信号连接时返回 503 `device_unreachable`。
 - `GET /api/connectors/commands?connectorId=<id>&limit=10`：领取最多 25 个下行命令；查询参数必须是 token 所属实例。
 - `POST /api/connectors/commands/<commandId>/lease`：续租时请求头与 body 使用相同实例 ID。
 - `POST /api/connectors/commands/<commandId>/complete`：使用命令返回的 `leaseToken` 回执，请求头与 body 使用相同实例 ID。

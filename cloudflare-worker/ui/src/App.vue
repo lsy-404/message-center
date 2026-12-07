@@ -91,7 +91,10 @@ type Connector = {
   nativeDesktop: string | null
   agentAccess: AgentAccess
   filter: FilterSettings
+  activity?: Activity | null
 }
+
+type Activity = { id: string, kind: string, startedAt: string, messageId?: string }
 
 type Contact = {
   id: string
@@ -288,6 +291,7 @@ const nativeDesktops = computed(() => {
       account: group.connectors.map((connector) => connector.accountLabel).join(' · '),
       unread: unreadTotal(snapshot.value.conversations.filter((item) => ids.has(item.connectorId))),
       connector: group.connectors[0],
+      busy: group.connectors.find((connector) => connector.activity) ?? null,
       src: `/devices/desktop?desktop=${encodeURIComponent(group.key)}`,
     }
   })
@@ -300,6 +304,28 @@ const nativeDesktops = computed(() => {
 const activeNativeDesktop = computed(() => viewMode.value === 'native'
   ? nativeDesktops.value.find((item) => item.key === nativeDesktopKey.value) ?? null : null)
 const nativeViewActive = computed(() => !!activeNativeDesktop.value)
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  scan: '同步消息', send: '发送消息', recall: '撤回消息', pat: '拍一拍', fetch: '获取文件',
+}
+const aborting = ref('')
+const nativeBusy = computed(() => activeNativeDesktop.value?.busy ?? null)
+
+async function abortOperation(connector: Connector | null | undefined) {
+  const activity = connector?.activity
+  if (!connector || !activity) return
+  aborting.value = activity.id
+  try {
+    await api(`/api/connectors/${encodeURIComponent(connector.id)}/abort`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operationId: activity.id }),
+    })
+  } catch (error) {
+    aborting.value = ''
+    const code = error instanceof Error ? error.message : String(error)
+    notify(`终止失败：${code === 'operation_not_running' ? '操作已结束' : code === 'device_unreachable' ? '设备未连接' : code}`)
+  }
+}
 const filters = computed(() => {
   const summarize = (items: Conversation[]) => ({
     count: items.length,
@@ -971,6 +997,7 @@ function sameInbox(left: Snapshot, right: Snapshot) {
         || a.channelLabel !== b.channelLabel || a.mode !== b.mode || a.state !== b.state
         || a.lastSeenAt !== b.lastSeenAt || a.native !== b.native || a.nativeDesktop !== b.nativeDesktop
         || a.agentAccess !== b.agentAccess || JSON.stringify(a.filter) !== JSON.stringify(b.filter)
+        || a.activity?.id !== b.activity?.id
         || a.capabilities.length !== b.capabilities.length
         || a.capabilities.some((value, itemIndex) => value !== b.capabilities[itemIndex])) return false
   }
@@ -2376,13 +2403,18 @@ function canActOnSender(message: Message) {
     && message.senderName.trim().length > 0
 }
 
+function inFlightOperation(message: Message) {
+  const connector = snapshot.value.connectors.find((item) => item.id === message.connectorId)
+  return connector?.activity?.messageId === message.id ? connector : null
+}
+
 function canRecall(message: Message) {
   return message.direction === 'outbound'
     && Boolean(message.recallable || (message.recallUntil && Date.parse(message.recallUntil) > Date.now()))
 }
 
 const RECALL_ERRORS: Record<string, string> = {
-  message_in_flight: '消息已交给设备正在发送，发出后再撤回',
+  message_in_flight: '消息已交给设备正在发送，请稍后再试',
   recall_window_closed: '已超过可撤回时间（2 分钟）',
   recall_not_supported: '该渠道不支持撤回',
   message_not_recallable: '这条消息当前无法撤回',
@@ -2394,17 +2426,20 @@ async function recallMessage() {
   const message = avatarMenu.value?.message
   avatarMenu.value = null
   if (!message) return
+  const running = inFlightOperation(message)
+  if (running) return abortOperation(running)
+  const action = message.recallable ? '取消发送' : '撤回'
   try {
     await api(`/api/messages/${encodeURIComponent(message.id)}/recall`, { method: 'POST' })
   } catch (error) {
     const code = error instanceof Error ? error.message : String(error)
-    notify(`撤回失败：${RECALL_ERRORS[code] || code}`)
+    notify(`${action}失败：${RECALL_ERRORS[code] || code}`)
     return
   }
   try {
     await load(selectedId.value, true)
   } catch {
-    notify('已提交撤回，列表稍后自动刷新')
+    notify(`已提交${action}，列表稍后自动刷新`)
   }
 }
 
@@ -2737,7 +2772,16 @@ onUnmounted(() => {
       :src="activeNativeDesktop.src"
       :title="activeNativeDesktop.label"
       allow="clipboard-read; clipboard-write; autoplay; fullscreen"
+      :inert="!!nativeBusy"
     />
+    <div v-if="activeNativeDesktop && !overlayPane && nativeBusy?.activity" class="native-guard" role="alertdialog" aria-live="assertive">
+      <p>自动化操作中：{{ ACTIVITY_LABELS[nativeBusy.activity.kind] || '操作' }}…</p>
+      <FluentButton
+        type="button"
+        :disabled="aborting === nativeBusy.activity.id"
+        @click="abortOperation(nativeBusy)"
+      >{{ aborting === nativeBusy.activity.id ? '正在终止…' : '终止' }}</FluentButton>
+    </div>
 
     <section v-if="!overlayPane && !nativeViewActive" class="conversation-pane" aria-label="会话列表">
       <header class="pane-header">
@@ -3619,7 +3663,7 @@ onUnmounted(() => {
       <button type="button" role="menuitem" @click="patSender">拍一拍</button>
       <button type="button" role="menuitem" @click="directChatSender">私聊</button>
     </template>
-    <button v-else type="button" role="menuitem" @click="recallMessage">撤回</button>
+    <button v-else type="button" role="menuitem" @click="recallMessage">{{ avatarMenu.message.recallable ? '取消发送' : '撤回' }}</button>
   </div>
   <Transition name="toast">
     <div v-if="toast" class="toast" role="status">{{ toast }}</div>
