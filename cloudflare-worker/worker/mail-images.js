@@ -9,7 +9,7 @@ function signingKey(secret) {
   if (cachedKey?.secret !== secret) {
     cachedKey = {
       secret,
-      key: crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+      key: crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]),
     };
   }
   return cachedKey.key;
@@ -21,30 +21,35 @@ function base64url(buffer) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export function proxyBase(value) {
-  const raw = String(value || "").trim();
-  if (!raw) return null;
-  try {
-    const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
-    return url.protocol === "https:" ? url.origin : null;
-  } catch {
-    return null;
-  }
+function base64urlBytes(value) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
+  const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
-function proxyRewriter(env) {
-  const base = proxyBase(env.MAIL_IMAGE_PROXY_URL);
+/** The absolute http(s) address of a remote image reference, or null for anything else. */
+export function remoteImageUrl(value) {
+  const raw = String(value || "").trim();
+  if (!/^(?:https?:)?\/\//i.test(raw) || raw.length > MAX_URL_LENGTH) return null;
+  try { return new URL(raw.startsWith("//") ? `https:${raw}` : raw).href; } catch { return null; }
+}
+
+export async function validImageSignature(env, target, signature) {
+  const bytes = base64urlBytes(String(signature || ""));
   const secret = String(env.MAIL_IMAGE_KEY || "");
-  if (!base || !secret) return null;
+  if (!bytes || !secret) return false;
+  return crypto.subtle.verify("HMAC", await signingKey(secret), bytes, encoder.encode(target));
+}
+
+function loaderRewriter(env, loaderUrl) {
+  const secret = String(env.MAIL_IMAGE_KEY || "");
+  if (!loaderUrl || !secret) return null;
   const key = signingKey(secret);
   return async (value) => {
-    const raw = String(value || "").trim();
-    if (!/^(?:https?:)?\/\//i.test(raw) || raw.length > MAX_URL_LENGTH) return value;
-    let target;
-    try { target = new URL(raw.startsWith("//") ? `https:${raw}` : raw); } catch { return value; }
-    if (target.origin === base) return value;
-    const signature = await crypto.subtle.sign("HMAC", await key, encoder.encode(target.href));
-    return `${base}/i?u=${encodeURIComponent(target.href)}&s=${base64url(signature)}`;
+    const href = remoteImageUrl(value);
+    if (!href || href.startsWith(`${loaderUrl}?`)) return value;
+    const signature = await crypto.subtle.sign("HMAC", await key, encoder.encode(href));
+    return `${loaderUrl}?u=${encodeURIComponent(href)}&s=${base64url(signature)}`;
   };
 }
 
@@ -84,25 +89,41 @@ function attributeHandler(name, transform) {
   };
 }
 
-// Returns the HTML unchanged unless both the proxy URL and the signing key are configured.
-export async function proxyMailImages(env, html) {
-  const sign = proxyRewriter(env);
-  if (!sign || !html) return html;
+async function mapMailImages(html, map) {
   let styleText = "";
   const rewriter = new HTMLRewriter()
-    .on("img", attributeHandler("src", sign))
-    .on("img, source", attributeHandler("srcset", (value) => rewriteSrcset(value, sign)))
-    .on("video", attributeHandler("poster", sign))
-    .on(BACKGROUND_TAGS, attributeHandler("background", sign))
-    .on("[style]", attributeHandler("style", (value) => rewriteCss(value, sign)))
+    .on("img", attributeHandler("src", map))
+    .on("img, source", attributeHandler("srcset", (value) => rewriteSrcset(value, map)))
+    .on("video", attributeHandler("poster", map))
+    .on(BACKGROUND_TAGS, attributeHandler("background", map))
+    .on("[style]", attributeHandler("style", (value) => rewriteCss(value, map)))
     .on("style", {
       async text(chunk) {
         styleText += chunk.text;
         if (!chunk.lastInTextNode) return chunk.remove();
         const css = styleText;
         styleText = "";
-        chunk.replace(await rewriteCss(css, sign), { html: true });
+        chunk.replace(await rewriteCss(css, map), { html: true });
       },
     });
   return rewriter.transform(new Response(html)).text();
+}
+
+/** Remote image addresses a mail refers to, in document order without repeats. */
+export async function mailImageUrls(html) {
+  if (!html) return [];
+  const found = new Set();
+  await mapMailImages(html, (value) => {
+    const href = remoteImageUrl(value);
+    if (href) found.add(href);
+    return value;
+  });
+  return [...found];
+}
+
+// Returns the HTML unchanged unless the signing key is configured; loaderUrl is the absolute address of the loader route.
+export async function proxyMailImages(env, html, loaderUrl) {
+  const sign = loaderRewriter(env, loaderUrl);
+  if (!sign || !html) return html;
+  return mapMailImages(html, sign);
 }

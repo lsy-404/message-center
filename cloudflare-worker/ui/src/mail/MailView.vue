@@ -62,6 +62,31 @@ type Translation = { subject: string | null, html: string | null, text: string |
 const translations = new Map<string, Translation>()
 const translated = reactive(new Set<string>())
 const translating = ref<string | null>(null)
+const REGION_KEY = 'message-center.mail-image-region'
+const storedRegion = ref(localStorage.getItem(REGION_KEY) ?? '')
+const imageRegions = computed(() => props.accounts.settings.value.imageRegions)
+const imageRegion = computed(() => {
+  const regions = imageRegions.value
+  return [storedRegion.value, props.accounts.settings.value.imageRegion].find((value) => regions.some((item) => item.value === value)) ?? 'auto'
+})
+
+function chooseImageRegion(value: string) {
+  storedRegion.value = value
+  localStorage.setItem(REGION_KEY, value)
+}
+
+// The loader URL is the only remote address that takes a region; other addresses load as they are.
+function remoteImageUrl(url: string, region: string) {
+  try {
+    const target = new URL(url)
+    if (target.origin !== location.origin || !target.pathname.endsWith('/api/mail/loader') || region === 'auto') return url
+    target.searchParams.set('r', region)
+    return target.href
+  } catch {
+    return url
+  }
+}
+
 const source: MailDataSource = {
   ...mail.source,
   async read(id) {
@@ -268,6 +293,11 @@ function undoable(event: MailUndoEvent) {
           :actions-for="(folder) => FOLDER_ACTIONS[folder?.id ?? ''] ?? []"
           :more-actions-for="() => []"
           :describe-error="mailErrorText"
+          :image-regions="imageRegions"
+          :image-region="imageRegion"
+          :remote-image-url="remoteImageUrl"
+          :remote-images="(message: MailMessage) => mail.imagesShown(message.id)"
+          @update:image-region="chooseImageRegion"
           @open="(id) => (activeId = id)"
           @go="goRole"
           @compose="compose"

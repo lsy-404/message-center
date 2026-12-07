@@ -1784,7 +1784,7 @@ WECHAT_TIME_ROW = re.compile(r"^(昨天|前天|星期[一二三四五六日天]|
 WECHAT_NOTICE_ROW = re.compile(r"拍了拍|撤回了一条消息|加入了群聊|邀请|移出了群聊|修改群名|以下为新消息|收到红包|领取了")
 
 
-def wechat_avatars(desktop, window_id, messages):
+def wechat_message_avatars(desktop, window_id, messages):
     """Avatar squares down the message list's left (others) and right (own) edges, read from a screenshot:
     [(top, left_side, bounds)] from top to bottom. Each message row carries one avatar and time and notice rows none."""
     box = messages["bounds"]
@@ -1792,7 +1792,9 @@ def wechat_avatars(desktop, window_id, messages):
     rows, bpp = png_left_columns(png, int((box["x"] + box["w"] - left) * scale))
     def px(x, y):
         return rows[int((y - top) * scale)][int((x - left) * scale) * bpp:int((x - left) * scale) * bpp + 3]
-    background = px(box["x"] + box["w"] // 2, box["y"] + 4)
+    # The list's left padding is never covered by a time label or bubble, unlike its top centre.
+    samples = [bytes(px(box["x"] + 6, y)) for y in range(box["y"] + 2, box["y"] + box["h"] - 2, 7)]
+    background = max(set(samples), key=samples.count)
     found = []
     for side, x0 in ((True, box["x"] + 20), (False, box["x"] + box["w"] - 58)):
         start = None
@@ -1815,7 +1817,7 @@ def wechat_pat_target(desktop, window_id, tree, message_text):
         raise AdapterError("message_list_missing")
     items = [n.get("name") or "" for n in (messages.get("children") or []) if n.get("role") == "list item"]
     items = [t for t in items if not WECHAT_TIME_ROW.match(t.strip()) and not WECHAT_NOTICE_ROW.search(t)]
-    avatars = wechat_avatars(desktop, window_id, messages)
+    avatars = wechat_message_avatars(desktop, window_id, messages)
     wanted = collapse(message_text).rstrip("…").rstrip(".")
     for item, (_, others, bounds) in zip(reversed(items), reversed(avatars)):
         if others and wanted and collapse(item).startswith(wanted):
@@ -1894,6 +1896,173 @@ def pat(request, config):
     except AdapterError as error:
         print(str(error), file=sys.stderr)
     return {"ok": False, "error": "pat_unverified"}
+
+
+RECALL_MENU_ITEM = r'menu item "撤回"$'
+QQ_TIME_ROW = re.compile(r"^(昨天|前天|星期[一二三四五六日天]|\d{4}年|\d{1,2}月\d{1,2}日)?\s*\d{1,2}:\d{2}$")
+
+
+def own_bubbles(desktop, driver, window_id, tree):
+    """The own message bubbles of the open chat after its last time label, oldest first, as {kind, text, spot}: kind
+    is text, file or image, text is the message text or file name, and spot is a patch inside the bubble to right-click.
+    A recall is only allowed for two minutes, so the message being recalled is always in that stretch."""
+    found = []
+    if driver == "wechat":
+        messages = find(tree, lambda n: n.get("role") == "list" and n.get("name") == "消息")
+        if not messages or not messages.get("bounds"):
+            raise AdapterError("message_list_missing")
+        names = [n.get("name") or "" for n in (messages.get("children") or []) if n.get("role") == "list item"]
+        stretch = max((i for i, name in enumerate(names) if WECHAT_TIME_ROW.match(name.strip())), default=-1)
+        rows = [(i, name) for i, name in enumerate(names)
+                if not WECHAT_TIME_ROW.match(name.strip()) and not WECHAT_NOTICE_ROW.search(name)]
+        avatars = wechat_message_avatars(desktop, window_id, messages)
+        for (index, name), (_, others, bounds) in zip(reversed(rows), reversed(avatars)):
+            if index < stretch:
+                break
+            if others:
+                continue
+            if name.startswith("文件\n"):
+                kind, text = "file", name.split("\n")[1]
+            elif name in ("图片", "动画表情"):
+                kind, text = "image", ""
+            else:
+                kind, text = "text", name
+            found.append({"kind": kind, "text": text,
+                          "spot": {"x": bounds["x"] - 40, "y": bounds["y"] + 4, "w": 20, "h": 12}})
+        return found[::-1]
+    messages = find(tree, lambda n: n.get("name") == "消息列表")
+    if messages is None or not messages.get("bounds"):
+        raise AdapterError("message_list_missing")
+    box = messages["bounds"]
+    nodes = [n for n in walk(messages) if n.get("bounds")]
+    stamps = [n["bounds"]["y"] for n in nodes if n.get("role") == "static" and QQ_TIME_ROW.match(text_of(n))]
+    top = max(stamps, default=box["y"] - 1)
+
+    def own_side(bounds):
+        return bounds["y"] > top and bounds["x"] + bounds["w"] / 2 > box["x"] + box["w"] / 2
+
+    def joined(node):
+        return text_of(node) if node.get("role") == "static" else "".join(
+            text_of(c) for c in walk(node) if c is not node and c.get("role") == "static")
+    texts = [n for n in nodes if own_side(n["bounds"]) and n.get("role") in ("static", "paragraph") and joined(n)]
+    inner = [n for n in texts if not any(o is not n and any(c is o for c in walk(n)) for o in texts)]
+    for node in inner:
+        bounds = node["bounds"]
+        found.append({"kind": "text", "text": joined(node), "spot": bounds, "y": bounds["y"]})
+    for node in nodes:
+        bounds = node["bounds"]
+        if node.get("role") == "image" and bounds["w"] >= 24 and bounds["h"] >= 24 and own_side(bounds) \
+                and not any(f["y"] <= bounds["y"] < f["y"] + f["spot"]["h"] for f in found):
+            found.append({"kind": "image", "text": "", "spot": bounds, "y": bounds["y"]})
+    return sorted(found, key=lambda item: item["y"])
+
+
+def recall_targets(request):
+    """What the recall must find: the text bubble, then one bubble per file, as (kind, text)."""
+    body = request.get("body") if isinstance(request.get("body"), str) else ""
+    files = request.get("files") if isinstance(request.get("files"), list) else []
+    targets = [("text", collapse(body))] if collapse(body) else []
+    for item in files:
+        name = item.get("fileName") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not SAFE_FILE_NAME.match(name):
+            return None
+        image = str(item.get("mimeType") or "") in IMAGE_TYPES
+        targets.append(("image", "") if image else ("file", collapse(name)))
+    return targets or None
+
+
+def recall_matches(bubbles, kind, text):
+    if kind == "image":
+        return [b for b in bubbles if b["kind"] == "image"]
+    return [b for b in bubbles if b["kind"] in ("text", "file") and collapse(b["text"]) == text]
+
+
+def recall_one(desktop, driver, window_id, kind, text, wanted):
+    """Recalls the one own bubble matching (kind, text) through its context menu's 撤回, `wanted` being how many
+    bubbles of that kind the message put in the chat (one, but all of a message's pictures still there)."""
+    tree = desktop.tree(window_id)
+    matches = recall_matches(own_bubbles(desktop, driver, window_id, tree), kind, text)
+    if not matches:
+        raise AdapterError("recall_target_not_found")
+    if len(matches) != wanted:
+        raise AdapterError("recall_target_ambiguous")
+    bounds = matches[-1]["spot"]
+    before = set(dialog_windows(desktop))
+    desktop.click(bounds, button="right")
+    time.sleep(0.8)
+    # Only this exact item is ever clicked; the same menu holds 删除.
+    item = desktop.control(window_id, RECALL_MENU_ITEM)
+    if not item:
+        desktop.park_pointer(window_id)
+        desktop.click({"x": bounds["x"] + bounds["w"] / 2, "y": 18, "w": 0, "h": 0})
+        raise AdapterError("recall_menu_missing")
+    desktop.press(item)
+
+    def confirmation():
+        for key in dialog_windows(desktop):
+            if key not in before:
+                button = desktop.control(key, r'button "(确定|确认|撤回)"')
+                if button:
+                    return button
+        return desktop.control(window_id, r'button "(确定|确认)"')
+    button = wait_for(confirmation, 1.5, every=0.3)
+    if button:
+        desktop.press(button)
+
+    def recalled():
+        current = own_bubbles(desktop, driver, window_id, desktop.tree(window_id))
+        return len(recall_matches(current, kind, text)) < len(matches)
+    if not wait_for(recalled, 6, every=0.4):
+        raise AdapterError("recall_unverified")
+
+
+def recall(request, config):
+    """Recalls the owner's own message from the open chat: each bubble (the text, every file) is found among the own
+    bubbles after the chat's last time label, right-clicked, and 撤回 is chosen. A bubble that cannot be found exactly
+    once is never guessed at. A failure before anything was recalled reports `dispatched: false`; a click whose
+    effect cannot be confirmed, or a failure after part of the message was recalled, reports neither a receipt nor
+    `dispatched: false`, which the runtime treats as uncertain."""
+    driver = request.get("driver")
+    conversation = request.get("conversationExternalId")
+    if driver not in APPS:
+        return {"ok": False, "dispatched": False, "error": "driver_unsupported"}
+    targets = recall_targets(request)
+    if targets is None:
+        return {"ok": False, "dispatched": False, "error": "invalid_recall"}
+    dispatched = False
+    images = sum(1 for kind, _ in targets if kind == "image")
+    try:
+        desktop, _ = container(config, request.get("profile"))
+        state = load_state(request.get("profile"))
+        target = state["conversations"].get(conversation) if isinstance(conversation, str) else None
+        if not target:
+            return {"ok": False, "dispatched": False, "error": "conversation_unknown"}
+        name = target["name"]
+        window_id, tree = open_client(desktop, driver)
+        check_account(desktop, driver, request)
+        tree = open_conversation(desktop, driver, window_id, tree, name, bool(target.get("folder")))
+        desktop.park_pointer(window_id)
+        time.sleep(0.5)
+        bubbles = own_bubbles(desktop, driver, window_id, desktop.tree(window_id))
+        for kind, text in targets:
+            wanted = images if kind == "image" else 1
+            found = len(recall_matches(bubbles, kind, text))
+            if not found:
+                return {"ok": False, "dispatched": False, "error": "recall_target_not_found"}
+            if found != wanted:
+                return {"ok": False, "dispatched": False, "error": "recall_target_ambiguous"}
+        # Bottom up, so the bubbles still to recall keep their place.
+        for kind, text in reversed(targets):
+            recall_one(desktop, driver, window_id, kind, text, images if kind == "image" else 1)
+            dispatched = True
+            images -= kind == "image"
+    except AdapterError as error:
+        unsure = dispatched or str(error) == "recall_unverified"
+        return {"ok": False, "error": str(error)} if unsure else {"ok": False, "dispatched": False, "error": str(error)}
+    now = int(time.time() * 1000)
+    state["recent"].setdefault(conversation, []).append({"t": digest("你撤回了一条消息"), "at": now})
+    save_state(state)
+    return {"ok": True, "receipt": "{}:recall:{}".format(conversation, now)}
 
 
 def png_encode(rows, width, bpp):
@@ -2471,13 +2640,15 @@ def handle(request):
     try:
         config = load_config()
     except AdapterError as error:
-        if operation in ("send", "pat"):
+        if operation in ("send", "pat", "recall"):
             return {"ok": False, "dispatched": False, "error": str(error)}
         return {"ok": False, "sourceReadStatus": "failed", "error": str(error)}
     if operation == "send":
         return send(request, config)
     if operation == "pat":
         return pat(request, config)
+    if operation == "recall":
+        return recall(request, config)
     if operation == "fetch":
         return fetch(request, config)
     if operation != "scan":

@@ -21,6 +21,12 @@ export const MAIL_PROVIDERS: readonly { id: MailProvider, label: string }[] = [
   { id: 'outlook', label: 'Outlook' },
 ]
 
+export type ImageMode = 'prefetch' | 'auto' | 'manual'
+
+export type ImageRegion = { value: string, label: string }
+
+export type MailSettings = { imageMode: ImageMode, imageRegion: string, imageRegions: ImageRegion[] }
+
 const JSON_HEADERS = { 'content-type': 'application/json' }
 
 export function accountAddresses(account: MailAccount) {
@@ -32,10 +38,22 @@ export function createMailAccounts(api: Api) {
   const accounts = ref<MailAccount[]>([])
   const routingAddresses = ref<string[]>([])
   const loading = ref(false)
+  const settings = ref<MailSettings>({ imageMode: 'prefetch', imageRegion: 'auto', imageRegions: [{ value: 'auto', label: '自动' }] })
   const sendable = computed(() => accounts.value.filter((account) => account.state === 'connected' || account.state === 'fault'))
+
+  async function loadSettings() {
+    settings.value = await api<MailSettings>('/api/mail/settings')
+  }
+
+  async function saveSettings(patch: Partial<Pick<MailSettings, 'imageMode' | 'imageRegion'>>) {
+    settings.value = await api<MailSettings>('/api/mail/settings', {
+      method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(patch),
+    })
+  }
 
   async function load() {
     loading.value = true
+    void loadSettings().catch(() => {})
     try {
       const result = await api<{ providers: Record<MailProvider, boolean>, accounts: MailAccount[], routingAddresses: string[] }>('/api/mail/accounts')
       providers.value = { gmail: Boolean(result.providers.gmail), outlook: Boolean(result.providers.outlook) }
@@ -58,7 +76,7 @@ export function createMailAccounts(api: Api) {
     await load()
   }
 
-  return { providers, accounts, routingAddresses, loading, sendable, load, connect, disconnect }
+  return { providers, accounts, routingAddresses, loading, sendable, settings, saveSettings, load, connect, disconnect }
 }
 
 export type MailAccounts = ReturnType<typeof createMailAccounts>

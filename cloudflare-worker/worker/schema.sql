@@ -324,3 +324,9 @@ CREATE TABLE IF NOT EXISTS mail_oauth_states (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mail_oauth_states_expiry ON mail_oauth_states(expires_at);
+
+CREATE TABLE IF NOT EXISTS mail_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

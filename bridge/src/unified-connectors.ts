@@ -1,7 +1,7 @@
 export const relayCapabilities = [
   'receive_text', 'send_text', 'receive_files', 'send_files',
   'receive_images', 'send_images', 'receive_video', 'send_video',
-  'threads', 'reactions',
+  'threads', 'reactions', 'recall',
 ] as const;
 
 export type RelayCapability = typeof relayCapabilities[number];

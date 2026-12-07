@@ -24,6 +24,7 @@
 - `receive_images` / `send_images`
 - `receive_video` / `send_video`
 - `threads` / `reactions`
+- `recall`
 
 发送 API、网页输入框和 MCP 回复都会检查目标实例的实际能力。
 原生表情目前只能作为文本占位摘要入库，未实现独立媒体对象的收发，因此不声明表情收发能力。
@@ -95,21 +96,29 @@
 
 ## 邮件图片代理
 
-用户点击“显示图片”后，邮件里的远程图片经独立的 `image-proxy` Worker 匿名拉取，浏览器不再直连发件方的图片服务器，发件方看不到用户的 IP 和 Cookie。主 Worker 在返回邮件 HTML 时把远程图片地址（`src`、`srcset`、`background`、`poster` 以及 `style` 属性和 `<style>` 中的 CSS `url(...)`）改写为 `https://<代理域名>/i?u=<原地址>&s=<签名>`，签名是用共享密钥 `MAIL_IMAGE_KEY` 对原地址计算的 HMAC-SHA256；代理只处理签名有效的请求，只放行 http/https 的 80/443 端口、非内网地址和 png/jpeg/gif/webp/avif/bmp/ico 响应（不含 SVG），上限 10 MB，最多跟随 3 次重定向，不带 Cookie 和 Referer。
+邮件里的远程图片不让浏览器直连发件方：主 Worker 返回邮件 HTML 时，把远程图片地址（`src`、`srcset`、`background`、`poster` 以及 `style` 属性和 `<style>` 中的 CSS `url(...)`）改写为同源的加载路径 `https://<站点域名>/messages/api/mail/loader?u=<原地址>&s=<签名>`，签名是用共享密钥 `MAIL_IMAGE_KEY` 对原地址计算的 HMAC-SHA256。该路径不需要管理员 Cookie（邮件正文在沙箱 iframe 里加载图片），由签名授权；页面 CSP 的 `img-src 'self'` 即可覆盖。加载路径先查 R2 `FILES` 里 `mail-images/<sha256(原地址)>` 的预取副本，没有再取图：`r=auto`（或没有 `r`）由主 Worker 直接取；`r=<区域 id>` 经该区域的服务绑定转给按区域放置的代理 Worker。取图只放行 http/https 的 80/443 端口、非内网地址和 png/jpeg/gif/webp/avif/bmp/ico 响应（不含 SVG），上限 10 MB，最多跟随 3 次重定向，不带 Cookie 和 Referer，结果缓存 30 天。
 
-- 代理的放置区域由 `image-proxy/wrangler.jsonc` 的 `placement.region` 指定（默认 `aws:us-east-1`，格式 `aws|gcp|azure:<区域>`）。
-- 复制 `image-proxy/wrangler.jsonc` 为被 Git 忽略的 `image-proxy/wrangler.local.jsonc`，把 `routes` 的域名换成自己的代理域名后部署：
+- 区域：`us-east`（美国东部，`aws:us-east-1`）、`eu-central`（欧洲，`aws:eu-central-1`）、`ap-northeast`（日本，`aws:ap-northeast-1`）、`ap-east`（香港，`aws:ap-east-1`）加上 `auto`（自动）。区域 id 到服务绑定的对应写在 `worker/mail-image-loader.js`，只有配置了对应服务绑定的区域才会提供给界面，`GET /api/mail/settings` 返回的 `imageRegions` 即当前可选列表。
+- 代理 Worker：`image-proxy/` 是同一份脚本，以 wrangler 环境为单位每个区域部署一次（Worker 名为 `message-center-image-proxy-<区域>`），没有路由和自定义域名，`workers_dev` 与预览 URL 均关闭，只能经主 Worker 的服务绑定访问，所以不需要签名和密钥。各环境的 `placement.region` 指定放置区域（格式 `aws|gcp|azure:<区域>`，见 [Placement](https://developers.cloudflare.com/workers/configuration/placement/)）；该页写明放置只影响 fetch 处理器，并以“主 Worker 经服务绑定调用放置在后端附近的 Worker”为示例，所以经服务绑定 `fetch()` 调用的代理按其区域运行。
+- 加载方式（服务端设置，存于 D1 `mail_settings`，`GET/PUT /api/mail/settings`，在“设置 → 邮箱接入 → 邮件图片”里修改）：`prefetch`（默认，自动·收到邮件立刻）在邮件入库时由服务器经默认区域取下全部远程图片存入 R2，阅读时无需点击即显示；`auto`（自动·按需）不预取，打开邮件时自动经加载路径显示；`manual`（手动）隐藏图片，点“显示图片”后才加载。预取每封邮件最多 20 张、合计 20 MB，单张 10 MB，4 路并发，在 `waitUntil` 中进行，失败不影响收信；预取完成后在邮件元数据记 `email.imagesPrefetched`，只有已预取的邮件才免点击（旧邮件仍需点击）。预取的副本不随邮件删除，需要时用 R2 生命周期规则清理 `mail-images/` 前缀。
+- 阅读时的区域：界面在“显示图片”旁和图片已显示时提供区域选择，选择记在浏览器 `localStorage`，未选择时用服务端默认区域；只有加载路径地址会带上 `r`，已预取的图片不受区域影响。
+- 未设置 `MAIL_IMAGE_KEY` 时，邮件 HTML 保持原样且不会免点击显示。
+
+部署（先区域代理，再迁移，最后主 Worker；服务绑定指向的 Worker 必须已存在，不需要的区域同时从 `wrangler.jsonc` 的 `services` 里删掉）：
 
 ```sh
-KEY=$(openssl rand -base64 32)
 cd image-proxy
-printf '%s' "$KEY" | pnpm dlx wrangler secret put MAIL_IMAGE_KEY --config wrangler.local.jsonc
-pnpm dlx wrangler deploy --config wrangler.local.jsonc
+pnpm dlx wrangler deploy --config wrangler.local.jsonc --env us-east
+pnpm dlx wrangler deploy --config wrangler.local.jsonc --env eu-central
+pnpm dlx wrangler deploy --config wrangler.local.jsonc --env ap-northeast
+pnpm dlx wrangler deploy --config wrangler.local.jsonc --env ap-east
 cd ..
-printf '%s' "$KEY" | pnpm dlx wrangler secret put MAIL_IMAGE_KEY --config wrangler.local.jsonc
+pnpm dlx wrangler d1 execute <数据库名> --remote --file migrations/0027_mail_settings.sql --config wrangler.local.jsonc
+(cd ui && pnpm run build)
+pnpm dlx wrangler deploy --config wrangler.local.jsonc
 ```
 
-- 在私有 `wrangler.local.jsonc` 的 `vars` 里设置 `"MAIL_IMAGE_PROXY_URL": "https://images.example.com"`，再部署主 Worker。`MAIL_IMAGE_PROXY_URL` 或 `MAIL_IMAGE_KEY` 未设置时，邮件 HTML 保持原样。
+`wrangler.jsonc` 的 `services` 使用占位 Worker 名；`MAIL_IMAGE_KEY` 只在主 Worker 上设置，首次启用时用 `printf '%s' "$(openssl rand -base64 32)" | pnpm dlx wrangler secret put MAIL_IMAGE_KEY --config wrangler.local.jsonc` 写入，已有密钥不要更换（链接里的签名依赖它，旧的区域代理上的同名密钥不再使用）。
 
 ## 构建与部署
 
@@ -137,4 +146,4 @@ node ../test/worker-smoke.test.mjs
 pnpm dlx wrangler deploy --dry-run
 ```
 
-生产部署时，已有业务 schema 仍须按“远程备份并核对 pending migration → 远程应用 `migrations/`”顺序更新。`oidc_sessions` 是 `worker/schema.sql` 中的幂等建表项，不新增 migration；在部署依赖该表的 Worker 前，使用上面的 `wrangler d1 execute` 命令直接应用 schema。确认业务 migrations 和 OIDC 表均已生效后再运行 `wrangler deploy`。前端以 `@platform-kit/fluent` 的 Fluent Theme、颜色令牌和 Vue 控件为视觉基础；第三方许可与归属说明随 Worker 提供于 `/vendor/fluent/`。邮件视图依赖的 `@platform-kit/mail` 不公开发布，构建前需把它的打包文件放到 `ui/vendor/platform-kit-mail-0.2.59.tgz`（在组件源码目录执行 `pnpm pack` 生成），该目录不纳入版本库。UI 保持原生滚动与轻量卡片布局，避免大面积模糊效果以照顾旧款 iPad。
+生产部署时，已有业务 schema 仍须按“远程备份并核对 pending migration → 远程应用 `migrations/`”顺序更新。`oidc_sessions` 是 `worker/schema.sql` 中的幂等建表项，不新增 migration；在部署依赖该表的 Worker 前，使用上面的 `wrangler d1 execute` 命令直接应用 schema。确认业务 migrations 和 OIDC 表均已生效后再运行 `wrangler deploy`。前端以 `@platform-kit/fluent` 的 Fluent Theme、颜色令牌和 Vue 控件为视觉基础；第三方许可与归属说明随 Worker 提供于 `/vendor/fluent/`。邮件视图依赖的 `@platform-kit/mail` 不公开发布，构建前需把它的打包文件放到 `ui/vendor/platform-kit-mail-0.2.60.tgz`（在组件源码目录执行 `pnpm pack` 生成），该目录不纳入版本库。UI 保持原生滚动与轻量卡片布局，避免大面积模糊效果以照顾旧款 iPad。

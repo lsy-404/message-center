@@ -112,6 +112,16 @@ relay 每 5 分钟把未触发即时事件的普通群聊纯文本批量提交�
 
 relay 必须按 `idempotencyKey` 去重。暂时故障回执 `retry: true`，确定失败使用 `ok: false`。
 
+### 撤回
+
+声明 `recall` 能力的设备实例可撤回自己已发出的消息。网页对 `POST /api/messages/<id>/recall` 的处理取决于消息状态：
+
+- 排队中（发送命令仍为 `pending`）：命令置为 `cancelled`，消息标为 `recalled`，之后不会再被领取。命令已被设备领取（`leased`）时拒绝为 `message_in_flight`，因为发送可能已经发生；送达后可再撤回。
+- 已送达且距设备完成发送不超过 2 分钟：排队 `recall_message` 命令，消息暂为 `recalling`。负载为 `{externalConversationId, body, sentAt, files: [{fileName, mimeType}]}`，`messageId` 指向被撤回的原消息。回执 `ok: true` 后消息变为 `recalled`；失败或不确定时消息回到 `delivered`，错误码记入 `recallError`。适配器必须在聊天里唯一确定对应气泡，否则以 `recall_target_not_found` / `recall_target_ambiguous` 失败，不得猜测。
+- 其他状态、无 `recall` 能力或超过窗口：`message_not_recallable`、`recall_not_supported`、`recall_window_closed`。
+
+2 分钟窗口取自微信官方说明（普通消息 2 分钟，文档类文件 3 小时，见 https://tech.ifeng.com/c/8Z7KCDuKpXg ），对文件同样按 2 分钟保守处理；QQ 的时限未找到官方出处，按 2 分钟假设。
+
 网页/MCP 排队使用稳定 `clientRequestId`，并发重试仍只产生一个命令。设备执行账本提供保守的物理发送至多一次语义：原生调用结果不确定时进入人工检查，不自动重发。
 
 入站事件按 `connectorId + externalId` 去重。相同正文的重复事件可以补充先前缺少的附件；Worker 仅接受已上传且会话、文件名、MIME、大小与 SHA-256 均匹配的对象，并保留已有附件。附件 ID 已关联到其他消息时不能重绑。相同 ID 的正文或既有附件元数据冲突会拒绝请求。解析器升级后，Worker 仍允许把同一消息的旧 `[file:asset]` 占位正文原地升级为 `[转账]`、`[拍一拍]` 或 `[卡片]`；消息 ID、时间、队列类别和 Agent 租约状态保持不变。

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { FluentButton, FluentDialog, FluentNotice } from '@platform-kit/fluent/vue'
+import { FluentButton, FluentDialog, FluentNotice, FluentSelect } from '@platform-kit/fluent/vue'
 import { MailAvatar, provideMailLocale, provideMailMessages, zhCN } from '@platform-kit/mail'
 import { ref } from 'vue'
-import { MAIL_PROVIDERS, type MailAccount, type MailAccounts, type MailProvider } from './accounts'
+import { MAIL_PROVIDERS, type ImageMode, type MailAccount, type MailAccounts, type MailProvider } from './accounts'
 import { mailErrorText } from './errors'
 
 const props = defineProps<{ accounts: MailAccounts }>()
@@ -40,6 +40,21 @@ function connect(provider: MailProvider) {
 
 function refresh() {
   return run(() => props.accounts.load())
+}
+
+const IMAGE_MODES: { value: ImageMode, label: string }[] = [
+  { value: 'prefetch', label: '自动（收到邮件立刻）' },
+  { value: 'auto', label: '自动（按需）' },
+  { value: 'manual', label: '手动' },
+]
+const IMAGE_MODE_HINTS: Record<ImageMode, string> = {
+  prefetch: '收到邮件时就由服务器经所选区域取下远程图片并保存，之后打开邮件直接显示，发件方只会在收信时看到服务器。',
+  auto: '不预取；打开邮件时自动经所选区域加载图片，不再询问。',
+  manual: '默认隐藏远程图片，点“显示图片”后才经所选区域加载。',
+}
+
+function saveImageSettings(patch: { imageMode?: ImageMode, imageRegion?: string }) {
+  return run(() => props.accounts.saveSettings(patch), '图片设置已保存')
 }
 
 async function confirmDisconnect() {
@@ -92,6 +107,21 @@ async function confirmDisconnect() {
     <p v-if="accounts.routingAddresses.value.length" class="mail-account-hint">
       Email Routing 已收到邮件的地址（可作发件地址，回复时使用）：{{ accounts.routingAddresses.value.join('、') }}
     </p>
+    <h3>邮件图片</h3>
+    <FluentSelect
+      :model-value="accounts.settings.value.imageMode"
+      label="加载方式"
+      :options="IMAGE_MODES"
+      @update:model-value="(value: string) => saveImageSettings({ imageMode: value as ImageMode })"
+    />
+    <p class="mail-account-hint">{{ IMAGE_MODE_HINTS[accounts.settings.value.imageMode] }}</p>
+    <FluentSelect
+      :model-value="accounts.settings.value.imageRegion"
+      label="默认加载区域"
+      :options="accounts.settings.value.imageRegions"
+      @update:model-value="(value: string) => saveImageSettings({ imageRegion: value })"
+    />
+    <p class="mail-account-hint">预取和未单独选择区域的阅读使用该区域；“自动”由主 Worker 直接取图。已预取的图片不受区域影响。</p>
     <FluentDialog :open="Boolean(disconnecting)" label="断开邮箱" @close="disconnecting = null">
       <template #title>断开 {{ disconnecting?.address }}？</template>
       <p>断开后停止同步和发信，已导入的邮件会保留。</p>

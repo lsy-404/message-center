@@ -255,7 +255,7 @@ def adapter_timeout_for_request(request):
         return ADAPTER_SEND_TIMEOUT + 120 * len(request.get("attachments") or [])
     if operation == "fetch":
         return ADAPTER_FETCH_TIMEOUT
-    if operation == "pat":
+    if operation in ("pat", "recall"):
         return ADAPTER_SEND_TIMEOUT
     raise ValueError("unsupported_adapter_operation")
 
@@ -960,7 +960,7 @@ class Relay:
             "kind": command.get("kind"),
             "externalConversationId": payload.get("externalConversationId"),
             "body": payload.get("body", ""), "attachments": payload.get("attachments", []),
-            "mentions": payload.get("mentions") or [], "senderName": payload.get("senderName"),
+            "files": payload.get("files", []), "mentions": payload.get("mentions") or [], "senderName": payload.get("senderName"),
         }).encode("utf-8")).hexdigest()
         row = self.db.execute("SELECT state,result,retryable,fingerprint FROM command_ledger WHERE connector_id=? AND idempotency_key=?",
                               (self.connector, key)).fetchone()
@@ -1015,6 +1015,9 @@ class Relay:
                 if command.get("kind") == "pat":
                     request.update({"op": "pat", "senderName": payload.get("senderName"),
                                     "messageText": payload.get("messageText") or ""})
+                elif command.get("kind") == "recall_message":
+                    request.update({"op": "recall", "body": payload.get("body", ""),
+                                    "files": payload.get("files") or []})
                 else:
                     request.update({"op": "send", "body": payload.get("body", ""),
                                     "mentions": payload.get("mentions") or [],
@@ -1106,7 +1109,7 @@ class Relay:
                 capabilities = ["receive_text", "receive_images"]
                 if connector.get("receiveOnly") is not True:
                     # Files arrive only through owner-requested fetches, which are commands.
-                    capabilities.extend(["send_text", "send_files", "send_images", "receive_files"])
+                    capabilities.extend(["send_text", "send_files", "send_images", "receive_files", "recall"])
                 payload = {
                     "id": connector["id"], "kind": connector["kind"],
                     "accountLabel": connector["accountLabel"], "displayName": connector["displayName"],

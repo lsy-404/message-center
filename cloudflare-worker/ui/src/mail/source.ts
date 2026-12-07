@@ -37,6 +37,7 @@ type WireMessage = WireSummary & {
   deliveredTo: string | null
   replyMessageId: string
   rawFileId: string | null
+  imagesShown: boolean
 }
 
 /** The received message a reply answers; the worker sends replies through that message's conversation. */
@@ -106,6 +107,7 @@ function draftMessage(record: DraftRecord): MailMessage {
 export function createMailSource(api: Api, accounts: () => readonly MailAccount[]) {
   const targets = new Map<string, MailReplyTarget>()
   const rawFiles = new Map<string, string>()
+  const imagesShown = new Set<string>()
 
   function summary(row: WireSummary): MailSummary {
     if (row.folder !== 'sent') {
@@ -171,6 +173,8 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
         })
       }
       if (row.rawFileId) rawFiles.set(id, row.rawFileId)
+      if (row.imagesShown) imagesShown.add(id)
+      else imagesShown.delete(id)
       return {
         ...message, cc: row.cc, bcc: [], text: row.text, html: row.html, attachments: row.attachments,
         deliveredTo: row.deliveredTo, hasRaw: Boolean(row.rawFileId),
@@ -271,6 +275,10 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
     source,
     replyTarget(message: MailMessage): MailReplyTarget | null {
       return targets.get(message.id) ?? null
+    },
+    /** Whether the server loads this message's remote images without asking, as set by the image load mode. */
+    imagesShown(id: string): boolean {
+      return imagesShown.has(id)
     },
     draftReplyTarget(id: string): MailReplyTarget | null {
       return findDraft(id)?.reply ?? null

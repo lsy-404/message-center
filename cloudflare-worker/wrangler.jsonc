@@ -50,6 +50,12 @@
 			"new_sqlite_classes": ["CommandSignal"]
 		}
 	],
+	"services": [
+		{ "binding": "IMAGE_PROXY_US_EAST", "service": "message-center-image-proxy-us-east" },
+		{ "binding": "IMAGE_PROXY_EU_CENTRAL", "service": "message-center-image-proxy-eu-central" },
+		{ "binding": "IMAGE_PROXY_AP_NORTHEAST", "service": "message-center-image-proxy-ap-northeast" },
+		{ "binding": "IMAGE_PROXY_AP_EAST", "service": "message-center-image-proxy-ap-east" }
+	],
 	"ai": { "binding": "AI" },
 	"send_email": [{ "name": "EMAIL" }],
 	"r2_buckets": [

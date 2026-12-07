@@ -3,16 +3,15 @@
 	"name": "message-center-image-proxy",
 	"main": "index.js",
 	"compatibility_date": "2026-08-27",
+	"workers_dev": false,
+	"preview_urls": false,
 	"observability": {
 		"enabled": true
 	},
-	"placement": {
-		"region": "aws:us-east-1"
-	},
-	"routes": [
-		{
-			"pattern": "images.example.com",
-			"custom_domain": true
-		}
-	]
+	"env": {
+		"us-east": { "placement": { "region": "aws:us-east-1" } },
+		"eu-central": { "placement": { "region": "aws:eu-central-1" } },
+		"ap-northeast": { "placement": { "region": "aws:ap-northeast-1" } },
+		"ap-east": { "placement": { "region": "aws:ap-east-1" } }
+	}
 }

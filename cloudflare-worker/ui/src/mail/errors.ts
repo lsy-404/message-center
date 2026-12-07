@@ -28,6 +28,7 @@ const MAIL_ERRORS: Record<string, string> = {
   mail_draft_missing: '草稿已不存在',
   email_not_found: '邮件不存在',
   invalid_mail_state: '邮件操作无效',
+  invalid_mail_setting: '设置值无效，或服务器没有配置这个图片加载区域',
   invalid_message_id: '邮件不存在',
   filtered_message_not_found: '这封邮件已不在已过滤中',
   idempotency_key_conflict: '同一封邮件正在发送，请稍候再试',

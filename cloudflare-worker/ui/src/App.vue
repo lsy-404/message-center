@@ -170,6 +170,9 @@ type Message = {
   attachments: Attachment[]
   localMedia?: boolean
   retryable?: boolean
+  recallable?: boolean
+  recallUntil?: string
+  recallError?: string
 }
 
 type StatusInfo = { label: string, tone: 'muted' | 'success' | 'warning' | 'danger', icon: IconName }
@@ -461,9 +464,11 @@ const threadRows = computed(() => threadEntries.value.map((entry) => {
     !entry.message.reply || block.type !== 'quote' || block.author || block.text,
   )
   const solo = blocks.length === 1 && !entry.message.attachments.length ? blocks[0] : null
-  const explicitSystemText = entry.message.presentation === 'system' && entry.message.direction === 'inbound'
+  const recalled = entry.message.deliveryState === 'recalled'
+  const explicitSystemText = recalled ? '你撤回了一条消息'
+    : entry.message.presentation === 'system' && entry.message.direction === 'inbound'
       && entry.message.attachments.length === 0 && entry.message.body.trim()
-    ? entry.message.body : ''
+      ? entry.message.body : ''
   return {
     ...entry,
     byAgent: isAgentMessage(entry.message),
@@ -540,7 +545,7 @@ function capLabel(capability: string) {
   return ({
     receive_text: '收文字', send_text: '发文字', receive_files: '收附件', send_files: '发附件',
     receive_images: '收图片', send_images: '发图片', receive_video: '收视频', send_video: '发视频',
-    threads: '会话串', reactions: '回应',
+    threads: '会话串', reactions: '回应', recall: '撤回',
   } as Record<string, string>)[capability] || capability
 }
 
@@ -598,8 +603,12 @@ function statusIcon(state: ConnectorState) {
 
 function deliveryStateInfo(message: Message): StatusInfo | null {
   if (message.direction !== 'outbound') return null
+  if (message.recallError && message.deliveryState === 'delivered') {
+    return { label: `撤回失败：${message.recallError}`, tone: 'warning', icon: 'warning' }
+  }
   return ({
     queued: { label: '等待发送', tone: 'muted', icon: 'clock' },
+    recalling: { label: '撤回中', tone: 'muted', icon: 'clock' },
     delivered: { label: '已发送', tone: 'success', icon: 'check' },
     sent: { label: '已提交', tone: 'success', icon: 'check' },
     failed: { label: '发送失败', tone: 'danger', icon: 'error' },
@@ -987,6 +996,7 @@ function sameInbox(left: Snapshot, right: Snapshot) {
         || a.body !== b.body || a.contentType !== b.contentType || a.occurredAt !== b.occurredAt
         || a.deliveryState !== b.deliveryState || a.queueClass !== b.queueClass
         || a.authorRole !== b.authorRole || a.agentRead !== b.agentRead
+        || a.recallable !== b.recallable || a.recallUntil !== b.recallUntil || a.recallError !== b.recallError
         || a.reply?.sourceText !== b.reply?.sourceText
         || a.reply?.sourceTextTruncated !== b.reply?.sourceTextTruncated
         || a.reply?.sourceExpired !== b.reply?.sourceExpired
@@ -2366,6 +2376,44 @@ function canActOnSender(message: Message) {
     && message.senderName.trim().length > 0
 }
 
+function canRecall(message: Message) {
+  return message.direction === 'outbound'
+    && Boolean(message.recallable || (message.recallUntil && Date.parse(message.recallUntil) > Date.now()))
+}
+
+const RECALL_ERRORS: Record<string, string> = {
+  message_in_flight: '消息已交给设备正在发送，发出后再撤回',
+  recall_window_closed: '已超过可撤回时间（2 分钟）',
+  recall_not_supported: '该渠道不支持撤回',
+  message_not_recallable: '这条消息当前无法撤回',
+  recall_target_not_found: '在聊天里没有找到这条消息',
+  recall_target_ambiguous: '聊天里有多条相同消息，无法确定撤回哪一条',
+}
+
+async function recallMessage() {
+  const message = avatarMenu.value?.message
+  avatarMenu.value = null
+  if (!message) return
+  try {
+    await api(`/api/messages/${encodeURIComponent(message.id)}/recall`, { method: 'POST' })
+  } catch (error) {
+    const code = error instanceof Error ? error.message : String(error)
+    notify(`撤回失败：${RECALL_ERRORS[code] || code}`)
+    return
+  }
+  try {
+    await load(selectedId.value, true)
+  } catch {
+    notify('已提交撤回，列表稍后自动刷新')
+  }
+}
+
+function onBubbleContextmenu(event: MouseEvent, message: Message) {
+  if (!canRecall(message)) return
+  event.preventDefault()
+  openAvatarMenu(event, message)
+}
+
 function openAvatarMenu(event: { clientX: number, clientY: number }, message: Message) {
   avatarMenu.value = {
     x: Math.min(event.clientX, window.innerWidth - 140),
@@ -2375,7 +2423,7 @@ function openAvatarMenu(event: { clientX: number, clientY: number }, message: Me
 }
 
 function onAvatarContextmenu(event: MouseEvent, message: Message) {
-  if (!canActOnSender(message)) return
+  if (!canActOnSender(message) && !canRecall(message)) return
   event.preventDefault()
   openAvatarMenu(event, message)
 }
@@ -3065,6 +3113,7 @@ onUnmounted(() => {
                   class="message-bubble"
                   :class="{ bare: entry.bare }"
                   :title="entry.continuation ? formatFullStamp(entry.message.occurredAt) : undefined"
+                  @contextmenu="onBubbleContextmenu($event, entry.message)"
                 >
                   <blockquote v-if="entry.message.reply" class="block-quote" data-block="reply-quote">
                     <AppIcon class="quote-icon" name="quote" :size="14" />
@@ -3565,9 +3614,12 @@ onUnmounted(() => {
     role="menu"
     :style="{ left: `${avatarMenu.x}px`, top: `${avatarMenu.y}px` }"
   >
-    <button type="button" role="menuitem" @click="mentionSender">@TA</button>
-    <button type="button" role="menuitem" @click="patSender">拍一拍</button>
-    <button type="button" role="menuitem" @click="directChatSender">私聊</button>
+    <template v-if="canActOnSender(avatarMenu.message)">
+      <button type="button" role="menuitem" @click="mentionSender">@TA</button>
+      <button type="button" role="menuitem" @click="patSender">拍一拍</button>
+      <button type="button" role="menuitem" @click="directChatSender">私聊</button>
+    </template>
+    <button v-else type="button" role="menuitem" @click="recallMessage">撤回</button>
   </div>
   <Transition name="toast">
     <div v-if="toast" class="toast" role="status">{{ toast }}</div>

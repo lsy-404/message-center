@@ -12,8 +12,8 @@ importers:
         specifier: https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz
         version: https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz(vue@3.5.42(typescript@5.9.3))
       '@platform-kit/mail':
-        specifier: file:vendor/platform-kit-mail-0.2.59.tgz
-        version: file:vendor/platform-kit-mail-0.2.59.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))
+        specifier: file:vendor/platform-kit-mail-0.2.60.tgz
+        version: file:vendor/platform-kit-mail-0.2.60.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))
       vue:
         specifier: ^3.5.21
         version: 3.5.42(typescript@5.9.3)
@@ -226,13 +226,13 @@ packages:
     libc: [glibc]
 
   '@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz':
-    resolution: {tarball: https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz}
+    resolution: {integrity: sha512-ZzpRlX+CVVybc8djZMMeoLjYNjRz05WHqkhYUv6DGsdpv4d9D91V2ck+TpY2cXaPxTROxBRInbRH1dvPUJlgmw==, tarball: https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz}
     version: 0.3.3
     peerDependencies:
       vue: ^3.5.0
 
-  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.59.tgz':
-    resolution: {integrity: sha512-8ycE2HD6SonSbvZBaKaJ/rWo7648nvDSf++/dMRlvFciLqc/osu2mpJ8CVO5dKWO7+6J+sGVe+lbx26tmJNtKQ==, tarball: file:vendor/platform-kit-mail-0.2.59.tgz}
+  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.60.tgz':
+    resolution: {integrity: sha512-kplP/ftm1it4JdAVaDXB4hayVSWGR3dXqTjVYseR0SVqjLR5r4F78a7Quh+zI96Kf+/x19BVwPnIncQdoAJ8lw==, tarball: file:vendor/platform-kit-mail-0.2.60.tgz}
     version: 0.2.59
     peerDependencies:
       '@platform-kit/fluent': '>=0.3.3'
@@ -902,7 +902,7 @@ snapshots:
     dependencies:
       vue: 3.5.42(typescript@5.9.3)
 
-  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.59.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))':
+  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.60.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))':
     dependencies:
       '@platform-kit/fluent': https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.3/platform-kit-fluent-0.3.3.tgz(vue@3.5.42(typescript@5.9.3))
       '@tiptap/extension-image': 3.35.1(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))

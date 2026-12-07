@@ -5,7 +5,9 @@ import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
 import { BASE_PATH } from "./base-path.js";
-import { proxyMailImages, proxyBase } from "./mail-images.js";
+import { proxyMailImages } from "./mail-images.js";
+import { availableImageRegions, prefetchMailImages, serveMailImage } from "./mail-image-loader.js";
+import { readMailSettings, saveMailSettings } from "./mail-settings.js";
 import { translateMailMessage } from "./mail-translate.js";
 import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
 import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findMailAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, recordDiscoveredAlias, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
@@ -19,8 +21,9 @@ const JSON_HEADERS = {
 const CAPABILITIES = new Set([
   "receive_text", "send_text", "receive_files", "send_files",
   "receive_images", "send_images", "receive_video", "send_video",
-  "threads", "reactions",
+  "threads", "reactions", "recall",
 ]);
+const RECALL_WINDOW_MS = 2 * 60 * 1000;
 const BLOCKED_EXTENSIONS = new Set([
   "exe", "dll", "msi", "bat", "cmd", "com", "scr", "ps1", "psm1", "vbs", "vbe",
   "js", "jse", "wsf", "wsh", "hta", "lnk", "scf", "reg", "jar", "app", "dmg",
@@ -1971,7 +1974,12 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     const messageResult = await env.DB.prepare(`
         SELECT m.*, a.sha256 AS sender_avatar_sha256, q.state AS agent_state,
           k.kind AS connector_kind, k.channel_label AS connector_channel_label,
-          k.account_label AS connector_account FROM (
+          k.account_label AS connector_account, k.mode AS connector_mode,
+          k.capabilities_json AS connector_capabilities_json,
+          CASE WHEN m.direction = 'outbound' AND m.delivery_state = 'delivered' THEN (
+            SELECT MAX(s.completed_at) FROM commands s WHERE s.message_id = m.id
+              AND s.kind IN ('send_text', 'send_message_with_files') AND s.state = 'completed'
+          ) END AS sent_at FROM (
         SELECT * FROM messages WHERE ${scope.sql} AND queue_class != 'filtered'
         ORDER BY occurred_at DESC, created_at DESC LIMIT 300
       ) m LEFT JOIN sender_avatars a
@@ -2015,18 +2023,23 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
         row.direction === "inbound" &&
         metadata.presentation === "system" && row.content_type === "text" && String(row.body || "").trim().length > 0 &&
         attachments.length === 0;
+      const recalled = row.delivery_state === "recalled";
+      const recallUntil = recallDeadline(row);
       return {
         id: row.id, conversationId: row.conversation_id, direction: row.direction,
         connectorId: row.connector_id, accountLabel: row.connector_account,
         channelLabel: row.connector_channel_label || row.connector_kind,
-        senderName: row.sender_name, body: row.body, contentType: row.content_type,
+        senderName: row.sender_name, body: recalled ? "" : row.body, contentType: row.content_type,
         senderAvatarPath: row.sender_avatar_sha256
           ? `${BASE_PATH}/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
         deliveryState: row.delivery_state, queueClass: row.queue_class, occurredAt: row.occurred_at,
         authorRole: row.direction !== "outbound" ? "contact"
           : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
         agentRead: row.agent_state ? row.agent_state !== "pending" : null,
-        attachments: displayedAttachments,
+        attachments: recalled ? [] : displayedAttachments,
+        ...(row.direction === "outbound" && row.delivery_state === "queued" ? { recallable: true } : {}),
+        ...(recallUntil ? { recallUntil } : {}),
+        ...(metadata.recallError && row.delivery_state === "delivered" ? { recallError: String(metadata.recallError) } : {}),
         ...(clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
         ...(reply ? { reply } : {}),
         ...(row.direction === "outbound" && row.delivery_state === "failed" && row.created_by &&
@@ -2871,6 +2884,87 @@ async function retryHumanSend(env, identity, messageId) {
   return json({ ok: true, messageId, commandId, state: "pending" }, 202);
 }
 
+// A delivered message can be recalled for two minutes after the device sent it, on a connector that declares recall.
+function recallDeadline(row) {
+  if (row.direction !== "outbound" || row.delivery_state !== "delivered" || !row.sent_at ||
+      row.connector_mode !== "device_relay" ||
+      !safeJson(row.connector_capabilities_json, []).includes("recall")) return null;
+  const until = Date.parse(row.sent_at) + RECALL_WINDOW_MS;
+  return until > Date.now() ? new Date(until).toISOString() : null;
+}
+
+const RECALLED_PREVIEW_SQL = `
+  UPDATE conversations SET last_message_preview = '你撤回了一条消息'
+  WHERE id = ? AND last_message_at = (SELECT occurred_at FROM messages WHERE id = ?)
+    AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND delivery_state = 'recalled')`;
+
+// A queued send is cancelled while its command is still pending; once the device has leased it the send may already
+// be on screen, so the recall is refused and can be asked again after delivery.
+async function recallHumanMessage(env, identity, messageId) {
+  if (!validId(messageId)) throw new Error("invalid_recall_request");
+  const row = await env.DB.prepare(`
+    SELECT m.id, m.body, m.direction, m.delivery_state, m.conversation_id, c.external_id, c.connector_id,
+      k.mode AS connector_mode, k.capabilities_json AS connector_capabilities_json,
+      (SELECT MAX(s.completed_at) FROM commands s WHERE s.message_id = m.id
+        AND s.kind IN ('send_text', 'send_message_with_files') AND s.state = 'completed') AS sent_at
+    FROM messages m JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = c.connector_id WHERE m.id = ?
+  `).bind(messageId).first();
+  if (!row || row.direction !== "outbound") throw new Error("message_not_found");
+  const stamp = now();
+  if (row.delivery_state === "queued") {
+    const [cancelled] = await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE commands SET state = 'cancelled', result_json = '{"error":"recalled"}', completed_at = ?
+        WHERE message_id = ? AND kind IN ('send_text', 'send_message_with_files') AND state = 'pending'
+      `).bind(stamp, messageId),
+      env.DB.prepare(`
+        UPDATE messages SET delivery_state = 'recalled'
+        WHERE id = ? AND delivery_state = 'queued'
+          AND EXISTS (SELECT 1 FROM commands WHERE message_id = ? AND state = 'cancelled' AND completed_at = ?)
+      `).bind(messageId, messageId, stamp),
+      env.DB.prepare(`
+        UPDATE attachments SET state = 'recalled'
+        WHERE message_id = ? AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND delivery_state = 'recalled')
+      `).bind(messageId, messageId),
+      env.DB.prepare(RECALLED_PREVIEW_SQL).bind(row.conversation_id, messageId, messageId),
+    ]);
+    if (!count(cancelled?.meta?.changes)) throw new Error("message_in_flight");
+    await audit(env, identity.id, "outbound_recalled", messageId, { state: "queued" });
+    await signalOwner(env);
+    return json({ ok: true, state: "recalled" });
+  }
+  if (row.delivery_state !== "delivered") throw new Error("message_not_recallable");
+  if (row.connector_mode !== "device_relay" ||
+      !safeJson(row.connector_capabilities_json, []).includes("recall")) throw new Error("recall_not_supported");
+  if (!row.sent_at) throw new Error("message_not_recallable");
+  if (!recallDeadline({ ...row })) throw new Error("recall_window_closed");
+  const files = await env.DB.prepare("SELECT file_name, mime_type FROM attachments WHERE message_id = ? ORDER BY created_at")
+    .bind(messageId).all();
+  const commandId = crypto.randomUUID();
+  const [inserted] = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO commands (
+        id, connector_id, conversation_id, message_id, kind, payload_json, state,
+        idempotency_key, attempts, created_by, created_at
+      )
+      SELECT ?, ?, ?, ?, 'recall_message', ?, 'pending', ?, 0, ?, ?
+      WHERE EXISTS (SELECT 1 FROM messages WHERE id = ? AND delivery_state = 'delivered')
+    `).bind(commandId, row.connector_id, row.conversation_id, messageId,
+      JSON.stringify({ externalConversationId: row.external_id, body: row.body, sentAt: row.sent_at,
+        files: (files.results || []).map((file) => ({ fileName: file.file_name, mimeType: file.mime_type })) }),
+      `recall-${commandId}`, identity.id, stamp, messageId),
+    env.DB.prepare(`
+      UPDATE messages SET delivery_state = 'recalling', metadata_json = json_remove(metadata_json, '$.recallError')
+      WHERE id = ? AND EXISTS (SELECT 1 FROM commands WHERE id = ?)
+    `).bind(messageId, commandId),
+  ]);
+  if (!count(inserted?.meta?.changes)) throw new Error("message_not_recallable");
+  await audit(env, identity.id, "outbound_recall_requested", messageId, { commandId });
+  await signalCommand(env, row.connector_id);
+  return json({ ok: true, commandId, state: "recalling" }, 202);
+}
+
 async function requestPat(request, env, identity, messageId) {
   const body = await readJson(request, 8 * 1024);
   const idempotencyKey = String(body.clientRequestId || request.headers.get("idempotency-key") || "");
@@ -3156,7 +3250,7 @@ async function completeCommand(request, env, commandId) {
   if (!validId(connectorId) || !validId(commandId) || !validId(leaseToken)) throw new Error("invalid_command_completion");
   const stamp = now();
   const command = await env.DB.prepare(`
-    SELECT c.message_id, c.kind, c.payload_json, k.kind AS connector_kind
+    SELECT c.message_id, c.conversation_id, c.kind, c.payload_json, k.kind AS connector_kind
     FROM commands c JOIN connector_instances k ON k.id = c.connector_id
     WHERE c.id = ? AND c.connector_id = ? AND c.state = 'leased' AND c.lease_token = ?
       AND lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -3174,8 +3268,11 @@ async function completeCommand(request, env, commandId) {
     resultValue.ok === true || resultValue.uncertain === true || resultValue.dispatched === true
   );
   if (retryHasPhysicalEvidence) state = "manual_review";
-  const deliveryState = state === "completed" ? "delivered" : state === "pending" ? "queued" :
+  const recall = command.kind === "recall_message";
+  const deliveryState = recall ? (state === "completed" ? "recalled" : state === "pending" ? "recalling" : "delivered")
+    : state === "completed" ? "delivered" : state === "pending" ? "queued" :
     state === "manual_review" ? "uncertain" : "failed";
+  const recallError = String(body.error || resultValue.error || "recall_failed").slice(0, 100);
   // Fence the lease exactly once. D1 batch statements are sequential, so checking the
   // wall clock again for each dependent write could let the lease expire between two
   // statements and leave a partially updated delivery. The first statement performs
@@ -3192,10 +3289,22 @@ async function completeCommand(request, env, commandId) {
         AND lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     `).bind(state, JSON.stringify(body.result || { error: body.error || null }), state === "pending" ? null : stamp,
       commandId, connectorId, leaseToken),
-    env.DB.prepare(`UPDATE messages SET delivery_state = ? WHERE id = ? AND ${completionPredicate}`)
-      .bind(deliveryState, command.message_id, commandId, connectorId, state, leaseToken),
-    env.DB.prepare(`UPDATE attachments SET state = ? WHERE message_id = ? AND ${completionPredicate}`)
-      .bind(deliveryState, command.message_id, commandId, connectorId, state, leaseToken),
+    recall
+      ? env.DB.prepare(`
+        UPDATE messages SET delivery_state = ?,
+          metadata_json = CASE WHEN ? = 'recalled' OR ? = 'recalling' THEN metadata_json
+            ELSE json_set(metadata_json, '$.recallError', ?) END
+        WHERE id = ? AND ${completionPredicate}
+      `).bind(deliveryState, deliveryState, deliveryState, recallError, command.message_id, commandId, connectorId, state, leaseToken)
+      : env.DB.prepare(`UPDATE messages SET delivery_state = ? WHERE id = ? AND ${completionPredicate}`)
+        .bind(deliveryState, command.message_id, commandId, connectorId, state, leaseToken),
+    recall
+      ? env.DB.prepare(`UPDATE attachments SET state = 'recalled' WHERE message_id = ? AND ? = 'recalled' AND ${completionPredicate}`)
+        .bind(command.message_id, deliveryState, commandId, connectorId, state, leaseToken)
+      : env.DB.prepare(`UPDATE attachments SET state = ? WHERE message_id = ? AND ${completionPredicate}`)
+        .bind(deliveryState, command.message_id, commandId, connectorId, state, leaseToken),
+    ...(recall ? [env.DB.prepare(`${RECALLED_PREVIEW_SQL} AND ${completionPredicate}`)
+      .bind(command.conversation_id, command.message_id, command.message_id, commandId, connectorId, state, leaseToken)] : []),
     env.DB.prepare(`
       UPDATE commands SET lease_token = NULL, lease_expires_at = NULL
       WHERE id = ? AND connector_id = ? AND state = ? AND lease_token = ?
@@ -3777,9 +3886,8 @@ async function appAssetResponse(request, env, assetPath) {
   headers.set("x-robots-tag", "noindex, nofollow");
   headers.set("cross-origin-resource-policy", "same-origin");
   if (assetPath === "/index.html") {
-    const mailImageOrigin = proxyBase(env.MAIL_IMAGE_PROXY_URL);
     headers.set("content-security-policy",
-      `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:${mailImageOrigin ? ` ${mailImageOrigin}` : ""}; ` +
+      "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
       "media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; " +
       "frame-src 'self'; manifest-src 'self'; " +
       "base-uri 'none'; form-action 'self'; frame-ancestors 'self'");
@@ -3791,7 +3899,8 @@ function statusForError(message) {
   if (message === "request_too_large") return 413;
   if (message === "idempotency_key_conflict" || message === "idempotency_request_in_progress" ||
       message === "inbound_file_cleanup_in_progress" || message === "conversation_already_linked" ||
-      message === "message_not_retryable") return 409;
+      message === "message_not_retryable" || message === "message_in_flight" ||
+      message === "message_not_recallable" || message === "recall_window_closed") return 409;
   if (message.endsWith("_not_found") || message === "conversation_not_found") return 404;
   if (message.includes("not_supported") || message.includes("not_allowed") || message === "forbidden") return 403;
   return 400;
@@ -3963,6 +4072,15 @@ async function receiveEmail(message, env, ctx, source) {
     isSelf: false, filtered: Boolean(filterVerdict), enqueueForAgents: false,
   });
   if (!filterVerdict) runInBackground(ctx, notifyInbound(env, [messageId]));
+  if (parsed?.html) runInBackground(ctx, storeMailImages(env, ctx, messageId, String(parsed.html)));
+}
+
+async function storeMailImages(env, ctx, messageId, html) {
+  const settings = await readMailSettings(env);
+  if (settings.imageMode !== "prefetch" || !env.MAIL_IMAGE_KEY || html.length > 1_500_000) return;
+  await prefetchMailImages(env, ctx, html, settings.imageRegion);
+  await env.DB.prepare("UPDATE messages SET metadata_json = json_set(metadata_json, '$.email.imagesPrefetched', json('true')) WHERE id = ?")
+    .bind(messageId).run();
 }
 
 function ingestAccountMail(env, ctx, account, item, raw) {
@@ -4257,7 +4375,7 @@ function emailMailboxes(items) {
     .map(emailMailbox).filter((item) => item.address).slice(0, 50);
 }
 
-async function readMailMessage(env, messageId) {
+async function readMailMessage(env, messageId, loaderUrl) {
   const row = await emailRow(env, messageId);
   const copies = row.merge_key ? (await mailCopies(env, [row.merge_key])).get(row.merge_key) || [] : [];
   const summary = mergedMailSummary(row, copies);
@@ -4266,16 +4384,18 @@ async function readMailMessage(env, messageId) {
   const inbound = row.direction === "inbound";
   const reply = inbound ? mailReplyCopy(row, copies, parsed) : row;
   const html = String(parsed?.html || "");
+  const imageMode = (await readMailSettings(env)).imageMode;
   return {
     ok: true,
     ...summary,
+    imagesShown: Boolean(env.MAIL_IMAGE_KEY) && (imageMode === "auto" || (imageMode === "prefetch" && email.imagesPrefetched === true)),
     connectorId: reply.connector_id, conversationId: reply.conversation_id, replyMessageId: reply.id,
     ...(parsed?.from?.address ? { from: emailMailbox(parsed.from) } : {}),
     ...(parsed ? { to: emailMailboxes(parsed.to), cc: emailMailboxes(parsed.cc) } : { cc: [] }),
     text: parsed
       ? String(parsed.text || "").trim() || emailHtmlToText(parsed.html).slice(0, MAX_EMAIL_BODY_CHARS)
       : inbound ? mailInboundText(row, summary.subject) : String(row.body || ""),
-    html: html && html.length <= 1_500_000 ? await proxyMailImages(env, html) : null,
+    html: html && html.length <= 1_500_000 ? await proxyMailImages(env, html, loaderUrl) : null,
     attachments: (parsed?.attachments || []).slice(0, 100).map((item, index) => ({
       id: String(index),
       filename: cleanName(item.filename || "attachment"),
@@ -4392,11 +4512,20 @@ export default {
 
       if (request.method === "GET" && PUBLIC_PWA_FILES.has(url.pathname)) return await pwaFileResponse(request, env, url.pathname);
 
+      if (url.pathname === "/api/mail/loader") return await serveMailImage(request, env, ctx);
+
       const identity = await oidcIdentity(request, env, ctx);
       if (!identity && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html") && request.method === "GET") return redirect("/login");
       if (!identity) return fail("access_required", 401, "Administrator sign-in is required at /login.");
       if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && !sameOrigin(request)) return fail("cross_origin_denied", 403);
       if (url.pathname === "/api/mail/accounts" && request.method === "GET") return json(await listMailAccounts(env, identity.id));
+      if (url.pathname === "/api/mail/settings" && request.method === "GET") {
+        return json({ ok: true, ...await readMailSettings(env), imageRegions: availableImageRegions(env) });
+      }
+      if (url.pathname === "/api/mail/settings" && request.method === "PUT") {
+        const patch = await readJson(request, 4096);
+        return json({ ok: true, ...await saveMailSettings(env, patch), imageRegions: availableImageRegions(env) });
+      }
       if (url.pathname === "/api/mail/oauth/start" && request.method === "POST") {
         const { provider } = await readJson(request, 4096);
         return json({ url: await startMailOAuth(env, identity.id, String(provider || ""), publicUrl.origin + BASE_PATH) });
@@ -4422,11 +4551,11 @@ export default {
       if (url.pathname === "/api/mail/messages/state" && request.method === "POST") return await updateMailState(request, env, identity);
       if (url.pathname === "/api/mail/messages" && request.method === "GET") return json(await readMailList(env, url.searchParams));
       const mailMessage = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)$/);
-      if (mailMessage && request.method === "GET") return json(await readMailMessage(env, mailMessage[1]));
+      if (mailMessage && request.method === "GET") return json(await readMailMessage(env, mailMessage[1], publicUrl.origin + BASE_PATH + "/api/mail/loader"));
       const mailTranslate = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)\/translate$/);
       if (mailTranslate && request.method === "POST") {
         await emailRow(env, mailTranslate[1]);
-        return json({ ok: true, ...await translateMailMessage(env, mailTranslate[1], () => readMailMessage(env, mailTranslate[1])) });
+        return json({ ok: true, ...await translateMailMessage(env, mailTranslate[1], () => readMailMessage(env, mailTranslate[1], publicUrl.origin + BASE_PATH + "/api/mail/loader")) });
       }
       const mailAttachment = url.pathname.match(/^\/api\/mail\/messages\/([a-zA-Z0-9._:-]+)\/attachments\/(\d{1,3})$/);
       if (mailAttachment && request.method === "GET") return await downloadMailAttachment(env, mailAttachment[1], mailAttachment[2]);
@@ -4500,6 +4629,8 @@ export default {
       if (url.pathname === "/api/messages/send" && request.method === "POST") return await sendHumanMessage(request, env, identity);
       const retryRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/retry$/);
       if (retryRoute && request.method === "POST") return await retryHumanSend(env, identity, retryRoute[1]);
+      const recallRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/recall$/);
+      if (recallRoute && request.method === "POST") return await recallHumanMessage(env, identity, recallRoute[1]);
       const patRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/pat$/);
       if (patRoute && request.method === "POST") return await requestPat(request, env, identity, patRoute[1]);
       const directRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/direct$/);
