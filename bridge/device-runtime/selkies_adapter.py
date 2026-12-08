@@ -3,8 +3,8 @@
 
 The runtime runs this executable once per request with one JSON object on stdin. Each profile names a container in
 ``selkies_adapter.json`` beside this file and a file holding the container's Selkies master token. A scan reads the
-client's chat list, and the chats folded into 群助手 / 折叠的聊天, through the container's Pelorus accessibility API and
-reports every chat whose last message changed. Input goes in with xdotool through ``docker exec``, since Pelorus pauses
+client's chat list as it is on screen through the container's Pelorus accessibility API, without clicking, scrolling
+or switching anything, and reports every chat whose last message changed. Input goes in with xdotool through ``docker exec``, since Pelorus pauses
 about a second after every action it performs. Reading the list never opens a chat; a scanned picture or sticker comes
 from QQ's own message database and picture cache (``qq_store.py``, run inside the container), and a chat is opened only
 for a picture the client has not downloaded yet, or on WeChat. A send opens the chat, sends each file through the client's file picker and then the text, and checks the message list after each one
@@ -47,9 +47,10 @@ PICTURE_CACHE_BYTES = 2 * 1024 ** 3
 PREFETCH_WINDOW_S = 12
 PREFETCH_RECENT_MS = 10 * 60 * 1000
 MAX_PREFETCH_BYTES = 30 * 1024 * 1024
+STICKER_WINDOW_S = 30
+MAX_STICKER_BYTES = 8 * 1024 * 1024
 MAX_BODY = 20000
 MAX_STATE_CONVERSATIONS = 1000
-FOLDER_REFRESH_MS = 10 * 60 * 1000
 FULL_SCAN_MS = 5 * 60 * 1000
 RECENT_SEND_MS = 15 * 60 * 1000
 SCROLL_PAGES = 8
@@ -627,34 +628,19 @@ def qq_open_chat(tree):
     return min(header, key=lambda n: n["bounds"]["x"]).get("name") if header else None
 
 
-def qq_scroll_top(desktop, window_id, tree):
-    """Scrolls the chat list until its first row sits at the list's top edge; QQ sometimes takes a burst of wheel
-    steps as one, so the position is checked after each burst."""
-    for _ in range(4):
-        chats = find(tree, lambda n: n.get("name") == "会话列表")
-        bounds = chats.get("bounds") if chats else None
-        if not bounds:
-            return tree
-        first = next((c for c in chats.get("children") or [] if c.get("bounds")), None)
-        if first and first["bounds"]["y"] >= bounds["y"]:
-            return tree
-        desktop.scroll([bounds["x"] + bounds["w"] / 2, bounds["y"] + bounds["h"] / 2], "up", 30)
-        time.sleep(0.3)
-        tree = desktop.tree(window_id)
-    return tree
-
-
 def qq_mark_pinned(desktop, window_id, rows, open_name):
     """QQ draws pinned rows on their own background and does not say so in the accessibility tree, so each row's
     background is sampled from a screenshot: a row whose colour differs from the most common row colour is pinned.
-    The open chat's row is highlighted either way; it and any row that cannot be sampled get `pinned: None`."""
+    The open chat's row is highlighted either way; it, the row under the pointer (drawn hovered) and any row that
+    cannot be sampled get `pinned: None`. Nothing is sampled while another window has the focus and may cover the list."""
     for row in rows:
         row["pinned"] = None
     placed = [row for row in rows if row.get("bounds")]
-    if len(placed) < 5:
+    if len(placed) < 5 or desktop.call("/desktop").get("focus") != window_id:
         return rows
-    desktop.park_pointer(window_id)
-    time.sleep(0.3)
+    px, py = pointer_at(desktop)
+    placed = [row for row in placed if not (0 <= px - row["bounds"]["x"] < row["bounds"]["w"]
+                                            and 0 <= py - row["bounds"]["y"] < row["bounds"]["h"])]
     png, (left, top, scale) = desktop.screenshot(window_id)
     points = [(row, int((row["bounds"]["x"] + 3 - left) * scale),
                int((row["bounds"]["y"] + row["bounds"]["h"] / 2 - top) * scale)) for row in placed]
@@ -747,7 +733,7 @@ def open_client(desktop, driver):
             if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
                 raise AdapterError("client_signed_out")
             if main_rows(driver, tree) is None and not in_folder(driver, tree):
-                tab = desktop.control(window_id, r'toggle button "消息"' if driver == "qq" else r'button "(WeChat|微信)"')
+                tab = desktop.control(window_id, r'toggle button "消息' if driver == "qq" else r'button "(WeChat|微信)"')
                 if not tab:
                     continue
                 desktop.press(tab)
@@ -780,6 +766,26 @@ def open_client(desktop, driver):
     if driver == "qq":
         close_chat_windows(desktop, client_windows(), found[0])
     return found
+
+
+def scan_view(desktop, driver):
+    """The client's main window and tree as the person left them: a scan reads without switching tabs, leaving a
+    folder, restoring, scrolling or closing anything. (None, None) while the main window is hidden to the tray."""
+    app = APPS[driver]
+    windows = [w for w in desktop.call("/desktop").get("windows") or []
+               if w.get("app_id") == app["app_id"] and w.get("type") == "normal" and w.get("mapped")]
+    windows.sort(key=lambda w: -(w["rect"][2] * w["rect"][3]))
+    # QQ's tab name carries the unread count (消息 12条未读).
+    tab = r'toggle button "消息' if driver == "qq" else r'button "(WeChat|微信)"'
+    for window in windows:
+        window_id = int(window["id"])
+        tree = desktop.tree(window_id)
+        if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
+            raise AdapterError("client_signed_out")
+        if main_rows(driver, tree) is not None or in_folder(driver, tree) or control_in(tree, tab):
+            return window_id, tree
+    recover_sign_in(desktop, driver, windows)
+    return None, None
 
 
 def recover_sign_in(desktop, driver, windows):
@@ -957,52 +963,6 @@ def missing_avatars(driver, desktop, state, feed, profiles, now, started):
     return out
 
 
-def wechat_scroll_top(desktop, window_id):
-    center = wechat_list_center(desktop.tree(window_id), "会话")
-    if not center:
-        return
-    # The client drops wheel notches that arrive close together, so scroll up until the rows stop changing.
-    previous = None
-    for _ in range(SCROLL_PAGES):
-        desktop.scroll(center, "up", 30)
-        time.sleep(0.3)
-        chats = find(desktop.tree(window_id), lambda n: n.get("role") == "list" and n.get("name") == "会话")
-        names = [row["name"] for row in wechat_list_rows(chats, "normal")] if chats else []
-        if names == previous:
-            return
-        previous = names
-
-
-def read_folder(desktop, driver, window_id, rows):
-    """Opens 群助手 / 折叠的聊天, reads the chats on screen inside it and returns to the main list."""
-    folder = APPS[driver]["folder"]
-    desktop.activate(window_id)
-    row = next((r for r in rows if r["name"] == folder and r["bounds"]), None)
-    if row is None and driver == "wechat":
-        row = wechat_find_row(desktop, window_id, "会话", folder)
-    if row is None or not stable_click(desktop, window_id, row_locator(driver, "会话", folder)):
-        return None
-    tree = desktop.tree(window_id)
-    for _ in range(6):
-        time.sleep(0.6)
-        tree = desktop.tree(window_id)
-        if in_folder(driver, tree):
-            break
-    if driver == "wechat":
-        chats = find(tree, lambda n: n.get("role") == "list" and n.get("name") == folder)
-        folded = wechat_list_rows(chats, "folded") if chats else None
-    else:
-        folded = qq_rows(tree) if in_folder(driver, tree) else None
-        if folded is not None:
-            folded = qq_mark_pinned(desktop, window_id, [dict(r, placement="folded") for r in folded],
-                                    qq_open_chat(tree))
-    if in_folder(driver, tree):
-        leave_folder(desktop, driver, window_id, tree)
-    if driver == "wechat":
-        wechat_scroll_top(desktop, window_id)
-    return folded
-
-
 def split_preview(preview):
     """The row markers, the sender a group preview names, and the message text."""
     markers = ROW_MARKERS.match(preview)
@@ -1030,22 +990,14 @@ def row_traits(row):
     return "{}{}{}".format(int(bool(row["muted"])), int(bool(row["pinned"])), row["placement"][0])
 
 
-def folder_print(row):
-    return digest("{}\n{}".format(row["preview"], row["unread"]))
-
-
-def rows_known(driver, rows, seen, folder_seen):
-    """Whether the chat list as read, before any scrolling or pin sampling, shows nothing the last full scan did not:
-    every row's preview and mute state as last seen, no unread count grown, and the folder row as it was when the
-    folder is read at all (`folder_seen`). QQ pins need a screenshot, so they are compared on full scans only."""
+def rows_known(driver, rows, seen):
+    """Whether the chat list as read, before any pin sampling, shows nothing the last full scan did not: every row's
+    preview and mute state as last seen and no unread count grown. QQ pins need a screenshot, so they are compared on
+    full scans only."""
     if not rows:
         return False
     prefix = APPS[driver]["prefix"]
     for row in rows:
-        if row["name"] == APPS[driver]["folder"]:
-            if folder_seen is not None and folder_print(row) != folder_seen:
-                return False
-            continue
         if row["name"] in AGGREGATES[driver] or not row["preview"]:
             continue
         previous = seen.get("{}-{}".format(prefix, digest(row["name"])))
@@ -1063,27 +1015,24 @@ def scan(request, config):
     driver = request.get("driver")
     if driver not in APPS:
         raise AdapterError("driver_unsupported")
-    desktop, entry = container(config, request.get("profile"))
+    desktop, _ = container(config, request.get("profile"))
     state = load_state(request.get("profile"))
-    window_id, tree = open_client(desktop, driver)
+    window_id, tree = scan_view(desktop, driver)
     check_account(desktop, driver, request)
-    owner = qq_owner(tree) if driver == "qq" else None
+    owner = None
+    if driver == "qq":
+        owner = (qq_owner(tree) if tree else None) or state.get("owner")
+        state["owner"] = owner
     cursor = request.get("cursor") if isinstance(request.get("cursor"), dict) else {}
     seen = dict(cursor.get("chats") or {})
-    folder_state = dict(cursor.get("folder") or {})
     limit = max(1, min(int(request.get("limit") or 100), 100))
     now = int(time.time() * 1000)
     # Senders whose picture went out in the last committed scan count as refreshed only now.
     state.setdefault("senders", {}).update({k: v for k, v in (cursor.get("sa") or {}).items() if isinstance(v, int)})
     full_at = cursor.get("full") if isinstance(cursor.get("full"), int) else 0
 
-    rows = main_rows(driver, tree) or []
-    if driver == "wechat" and rows and not any(r["preview"] for r in rows if r["name"] not in AGGREGATES[driver]):
-        # Rows below the top show no preview: an earlier send or fetch left the list scrolled down.
-        wechat_scroll_top(desktop, window_id)
-        time.sleep(0.5)
-        tree = desktop.tree(window_id)
-        rows = main_rows(driver, tree) or []
+    # Another tab or an open folder shows no main list; the client's databases still give every message.
+    rows = (main_rows(driver, tree) or []) if tree and not in_folder(driver, tree) else []
     account = str(request.get("account") or "")
     # The client's own database gives every chat's messages in full, with sender and time, folded chats included.
     if driver == "qq":
@@ -1102,12 +1051,15 @@ def scan(request, config):
         state.get("unread", {}).get(key, count) != count
         for key, count in (("{}-{}".format(APPS[driver]["prefix"], digest(name)), n)
                            for name, n in ((feed or {}).get("unread") or {}).items()) if key in state["conversations"])
-    if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, cursor.get("a")) \
+    if feed is None and not rows:
+        raise AdapterError("chat_list_hidden")
+    if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen) \
             and not unread_moved:
         # The list is as last read, so only the database's new messages go out, without re-reading the list.
         messages = []
         if feed and feed["messages"]:
             messages = feed_events(driver, feed, owner, state, {r["name"]: r for r in rows}, now)
+            attach_stickers(driver, desktop, state, request, feed["messages"], messages, started)
             store_cursor = feed_cursor(store_cursor, feed["messages"])
             if driver == "qq":
                 prefetch_pictures(desktop, state, feed["messages"], now, started)
@@ -1120,21 +1072,8 @@ def scan(request, config):
                 "cursor": dict(cursor, sa=sent_senders(sender_avatars, now), **{driver: store_cursor}),
                 "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "active": True,
                 "more": bool(feed and feed["more"])}
-    if driver == "qq":
-        desktop.activate(window_id)
-        tree = qq_scroll_top(desktop, window_id, tree)
-        rows = qq_mark_pinned(desktop, window_id, main_rows(driver, tree) or [], qq_open_chat(tree))
-
-    aggregate = next((r for r in rows if r["name"] == APPS[driver]["folder"]), None)
-    aggregate_print = folder_print(aggregate) if aggregate else None
-    due = (aggregate_print and folder_state.get("p") != aggregate_print) or now - folder_state.get("at", 0) >= FOLDER_REFRESH_MS
-    # A pinned folder row cannot move, so opening it is safe without the readFolders opt-in.
-    readable = entry.get("readFolders") is True or bool(aggregate and aggregate.get("pinned"))
-    if readable and due:
-        folded = read_folder(desktop, driver, window_id, rows)
-        if folded is not None:
-            rows = rows + folded
-            folder_state = {"p": aggregate_print or folder_state.get("p"), "at": now}
+    if driver == "qq" and rows:
+        rows = qq_mark_pinned(desktop, window_id, rows, qq_open_chat(tree))
 
     prefix = APPS[driver]["prefix"]
     messages, profiles, more = [], [], False
@@ -1144,6 +1083,7 @@ def scan(request, config):
             messages.append(message)
             stamp = int(datetime.datetime.fromisoformat(message["occurredAt"].replace("Z", "+00:00")).timestamp() * 1000)
             latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
+        attach_stickers(driver, desktop, state, request, feed["messages"], messages, started)
         store_cursor = feed_cursor(store_cursor, feed["messages"])
         more = bool(feed["more"])
         if driver == "qq":
@@ -1241,8 +1181,7 @@ def scan(request, config):
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
-            "cursor": {"chats": dict(kept), "folder": folder_state, "full": now, "a": aggregate_print if readable else None,
-                       "sa": sent_senders(sender_avatars, now), driver: store_cursor},
+            "cursor": {"chats": dict(kept), "full": now, "sa": sent_senders(sender_avatars, now), driver: store_cursor},
             "messages": messages, "conversationProfiles": profiles, "senderAvatars": sender_avatars, "active": True,
             "more": more}
 
@@ -2281,6 +2220,7 @@ def https_get(url, limit, timeout=10):
 
 
 WECHAT_AVATAR_URL = re.compile(r"^https://wx\.qlogo\.cn/")
+WECHAT_STICKER_URL = re.compile(r"^http://[a-z0-9-]+\.tc\.qq\.com/")
 QQ_AVATAR_URLS = {"group": "https://p.qlogo.cn/gh/{0}/{0}/100", "direct": "https://q.qlogo.cn/headimg_dl?dst_uin={0}&spec=100"}
 MAX_SENDER_AVATAR_BATCH = 100_000
 
@@ -2345,8 +2285,8 @@ def wechat_store_feed(desktop, state, after, limit, names):
 
 def feed_events(driver, feed, owner, state, rows_by_name, now):
     """The event for each message of a store feed in a chat the client names, oldest first. A message this adapter
-    sent itself is left out. Pictures stay in the client's cache (and on QQ's media server), fetched on request, so
-    scans upload none."""
+    sent itself is left out. Photos stay in the client's cache (and on QQ's media server), fetched on request;
+    attach_stickers adds each sticker to its message."""
     prefix = APPS[driver]["prefix"]
     events = []
     for item in feed["messages"]:
@@ -2543,6 +2483,66 @@ def prefetch_pictures(desktop, state, items, now, started):
             keep_picture(state, md5, data)
             fetched += 1
     if fetched:
+        prune_pictures(state["profile"])
+
+
+def wechat_download(picture, limit):
+    """A WeChat sticker's bytes from its address on WeChat's CDN, checked against its MD5, or None."""
+    url = picture.get("url") or ""
+    if not WECHAT_STICKER_URL.match(url):
+        return None
+    parts = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(parts.netloc, timeout=15)
+    try:
+        connection.request("GET", parts.path + ("?" + parts.query if parts.query else ""))
+        response = connection.getresponse()
+        data = response.read(limit + 1) if response.status == 200 else b""
+    except (http.client.HTTPException, OSError):
+        return None
+    finally:
+        connection.close()
+    return data if 0 < len(data) <= limit and hashlib.md5(data).hexdigest() == picture["md5"] else None
+
+
+def wechat_sticker(state, request, picture):
+    """A WeChat sticker staged from this node's copy or downloaded from the CDN, or None."""
+    md5, limit = picture["md5"], int(request.get("maxMediaBytes") or 0)
+    kept = kept_picture(state, md5)
+    if kept:
+        if os.path.getsize(kept) > limit:
+            raise AdapterError("media_too_large")
+        with open(kept, "rb") as handle:
+            return stage_qq_bytes(request, handle.read(), md5)
+    data = wechat_download(picture, limit)
+    if not data:
+        return None
+    keep_picture(state, md5, data)
+    return stage_qq_bytes(request, data, md5)
+
+
+def attach_stickers(driver, desktop, state, request, items, messages, started):
+    """Adds each sticker of the feed `items` to its event in `messages`, taken from this node's copy, the client's
+    cache or the sticker's server, while the scan has time and media budget; the others stay fetchable on request."""
+    by_id = {item["id"]: item for item in items}
+    budget, added = int(request.get("maxMediaBytes") or 0), False
+    for message in messages:
+        item = by_id.get(message["externalId"].rpartition(":m")[2])
+        picture = next((p for p in reversed(item["pictures"]) if p.get("sticker")), None) if item else None
+        if not picture or not re.match(r"^[0-9a-f]{32}$", picture.get("md5") or "") or item["notice"]:
+            continue
+        if time.monotonic() - started > STICKER_WINDOW_S or budget <= 0:
+            break
+        limited = dict(request, maxMediaBytes=min(budget, MAX_STICKER_BYTES))
+        try:
+            staged = qq_picture_without_opening(desktop, state, limited, picture) if driver == "qq" \
+                else wechat_sticker(state, limited, picture)
+        except (AdapterError, OSError):
+            continue
+        if staged:
+            budget -= staged["sizeBytes"]
+            message["attachments"] = [dict(staged, presentation="sticker")]
+            added = True
+    if added:
         prune_pictures(state["profile"])
 
 

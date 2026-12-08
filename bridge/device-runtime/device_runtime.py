@@ -851,7 +851,9 @@ class Relay:
         mime_type = attachment.get("mimeType")
         size = attachment.get("sizeBytes")
         expected_hash = attachment.get("sha256")
-        if (not isinstance(external_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}", external_id) or
+        presentation = attachment.get("presentation")
+        if (presentation not in (None, "sticker") or (presentation and not str(mime_type).startswith("image/")) or
+                not isinstance(external_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}", external_id) or
                 not isinstance(file_name, str) or not file_name or len(file_name) > 255 or
                 any(ord(character) < 32 or ord(character) == 127 for character in file_name) or
                 not isinstance(mime_type, str) or not (IMAGE_MIME.fullmatch(mime_type) or (any_type and mime_type == "application/octet-stream")) or
@@ -879,7 +881,7 @@ class Relay:
             raise RuntimeError("staged_file_integrity_mismatch")
         return {"externalId": external_id, "fileName": file_name,
                 "mimeType": mime_type, "sizeBytes": size, "sha256": expected_hash,
-                "stagingKey": key}
+                "stagingKey": key, **({"presentation": presentation} if presentation else {})}
 
     def upload_attachment(self, message, attachment):
         parsed = urllib.parse.urlsplit(self.base)

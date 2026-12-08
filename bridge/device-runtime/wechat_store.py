@@ -11,7 +11,8 @@ reads one JSON object from stdout. It needs only the standard library (zstd incl
   ``kind``, ``peer``), whether more follow, and the chat for each of ``names``: ``{"messages": [...], "more",
   "chats": {name: {...}}}``. Without a cursor it returns ``"start"``, a cursor at the newest message, and no
   messages. ``"unread"`` is every chat's unread count, ``"muted"`` whether each group chat is kept quiet, ``"folded"``
-  whether it sits in 折叠的群聊, and ``"everyone"`` every chat by name;
+  whether it sits in 折叠的群聊, and ``"everyone"`` every chat by name. A sticker message lists its picture as
+  ``{"md5", "url", "sticker"}``;
 - ``{"op": "avatars", "keys": {...}, "users": [...]}`` returns each user's (or group's) profile picture as
   ``{"avatars": {user: {"data": base64} | {"url": ...}}}``: the client's own copy from ``head_image.db`` when it has
   one, else the picture's address on WeChat's CDN from ``contact.db``;
@@ -251,6 +252,17 @@ def node_text(root, path):
     return (node.text or "").strip() if node is not None and node.text else ""
 
 
+def sticker_pictures(kind, content):
+    """The sticker of an emoji message as {"md5", "url", "sticker"} (the address is its original on WeChat's CDN), or
+    none when the message carries no address."""
+    if kind & 0xFFFFFFFF != STICKER:
+        return []
+    root = parse_xml(content)
+    node = root.find(".//emoji") if root is not None else None
+    md5, url = (node.get("md5") or "", node.get("cdnurl") or "") if node is not None else ("", "")
+    return [{"md5": md5, "url": url, "sticker": True}] if re.fullmatch(r"[0-9a-f]{32}", md5) and url else []
+
+
 def describe(kind, content, display):
     """The message as the client's chat list words it, a quoted reply, and whether it is a grey notice; None for
     messages the client does not show as chat (status changes, call signalling and the like)."""
@@ -408,7 +420,8 @@ def recent(keys, after, names, limit):
         source = unpack(row, "source")
         at_list = node_text(parse_xml(source), ".//atuserlist") if "atuserlist" in source else ""
         listed.append(dict(entry, uin=sender, own=own_message, name=display(sender) if sender else "",
-                           notice=notice, text=text, pictures=[], reply=quoted,
+                           notice=notice, text=text, pictures=sticker_pictures(int(row.get("kind") or 0), content),
+                           reply=quoted,
                            mentioned=own in at_list.split(",") or "notify@all" in at_list))
     return {"messages": listed, "more": len(rows) > limit, "chats": named, "unread": unread, "muted": muted,
             "folded": folded, "everyone": everyone}

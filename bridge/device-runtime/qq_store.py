@@ -10,7 +10,7 @@ reads one JSON object from stdout. It needs only the standard library and the im
   returns the messages of every chat after the cursor, oldest first, each as shown in the client and with its chat
   (``name``, ``kind``, ``peer``, ``uin``), whether more follow, and the chat for each of ``names``:
   ``{"messages": [...], "more", "chats": {name: {...}}}``. Without a cursor it returns ``"start"``, a cursor at the
-  newest message, and no messages. Each picture is ``{"md5", "url"}``; ``"unread"`` is every chat's unread count;
+  newest message, and no messages. Each picture is ``{"md5", "url", "sticker"}``; ``"unread"`` is every chat's unread count;
   with ``"masks": true``, ``"muted"`` is whether each group chat is kept quiet and ``"folded"`` whether it sits in
   群助手 (otherwise null); ``"everyone"`` is every recent chat by name;
 - ``{"op": "rkeys"}`` returns the picture download keys the client holds (``{"rkeys": [...]}``);
@@ -276,7 +276,7 @@ def decode_message(body, own_uin):
             md5 = element.get(45406) or b""
             if len(md5) == 16:
                 path, host = text(element.get(45804)), text(element.get(45816))
-                out["pictures"].append({"md5": md5.hex(),
+                out["pictures"].append({"md5": md5.hex(), "sticker": bool(element.get(45003)),
                                         "url": "https://{}{}".format(host, path) if host and path.startswith("/") else ""})
         elif kind == FILE:
             out["text"].append("[文件] " + text(element.get(45402)))
