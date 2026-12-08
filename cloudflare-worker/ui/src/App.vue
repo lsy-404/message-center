@@ -306,7 +306,7 @@ const activeNativeDesktop = computed(() => viewMode.value === 'native'
 const nativeViewActive = computed(() => !!activeNativeDesktop.value)
 
 const ACTIVITY_LABELS: Record<string, string> = {
-  scan: '同步消息', send: '发送消息', recall: '撤回消息', pat: '拍一拍', fetch: '获取文件',
+  send: '发送消息', recall: '撤回消息', pat: '拍一拍', fetch: '获取文件',
 }
 const aborting = ref('')
 const nativeBusy = computed(() => activeNativeDesktop.value?.busy ?? null)

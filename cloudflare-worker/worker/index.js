@@ -458,7 +458,7 @@ async function heartbeatConnector(request, env) {
   return json({ ok: true, observedAt: stamp });
 }
 
-const ACTIVITY_KINDS = new Set(["scan", "send", "recall", "pat", "fetch"]);
+const ACTIVITY_KINDS = new Set(["send", "recall", "pat", "fetch"]);
 const ACTIVITY_STALE_MS = 10 * 60_000;
 
 // What the device is driving right now; a device that vanished mid-operation stops counting after the stale window.

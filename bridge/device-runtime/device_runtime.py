@@ -682,8 +682,7 @@ class Relay:
                                         "maxEventBytes": MAX_EVENT, "mediaDirectory": self.media_directory_for(self.connector),
                                         "maxMediaBytes": remaining, "history": bool(history)}
         try:
-            with self.operation("scan"):
-                result = self.adapter_call(scan_request)
+            result = self.adapter_call(scan_request)
         except Exception as error:
             raise SourceReadError("source_read_failed") from error
         if not isinstance(result, dict):
