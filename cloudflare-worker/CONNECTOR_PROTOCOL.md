@@ -140,7 +140,7 @@ relay 必须按 `idempotencyKey` 去重。暂时故障回执 `retry: true`，确
 
 - 浏览器上传最大 25 MiB；入站 relay 上传最大 50 MiB。
 - 尚未绑定发送命令的浏览器 staging 文件最长保留 24 小时，可显式删除；过期对象由定时清理回收。
-- 可执行与脚本扩展名默认阻止。
+- 浏览器上传不按扩展名拦截；下载时仅受信任的图片与视频保留原 MIME，其余一律以 `application/octet-stream` 与 `attachment` 提供。
 - 文件保存在私有 R2，记录 SHA-256、大小、MIME 与状态。
 - agent 读取或下载附件必须同时通过会话信任策略和 `files_read` / `files_download` 动作范围。
 

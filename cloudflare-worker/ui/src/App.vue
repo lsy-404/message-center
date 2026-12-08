@@ -2526,6 +2526,63 @@ function onMenuKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && avatarMenu.value) avatarMenu.value = null
 }
 
+const fileDragDepth = ref(0)
+const fileDragActive = computed(() => fileDragDepth.value > 0)
+
+function carriesFiles(event: DragEvent) {
+  return Boolean(event.dataTransfer?.types.includes('Files'))
+}
+
+function onFileDragEnter(event: DragEvent) {
+  if (!carriesFiles(event)) return
+  event.preventDefault()
+  fileDragDepth.value += 1
+}
+
+function onFileDragOver(event: DragEvent) {
+  if (!carriesFiles(event)) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = canSendFiles.value ? 'copy' : 'none'
+}
+
+function onFileDragLeave(event: DragEvent) {
+  if (!carriesFiles(event)) return
+  fileDragDepth.value = Math.max(0, fileDragDepth.value - 1)
+}
+
+function onFileDrop(event: DragEvent) {
+  if (!carriesFiles(event)) return
+  event.preventDefault()
+  fileDragDepth.value = 0
+  if (!canSendFiles.value) {
+    notify('此会话不支持发送附件')
+    return
+  }
+  const transfer = event.dataTransfer
+  if (!transfer) return
+  const files: File[] = []
+  let skippedDirectories = 0
+  for (const item of Array.from(transfer.items)) {
+    if (item.kind !== 'file') continue
+    if (item.webkitGetAsEntry()?.isDirectory) {
+      skippedDirectories += 1
+      continue
+    }
+    const file = item.getAsFile()
+    if (file) files.push(file)
+  }
+  if (skippedDirectories) notify(`已跳过 ${skippedDirectories} 个文件夹`)
+  if (files.length) void stageFiles(files)
+}
+
+function onAttachmentDragStart(event: DragEvent, file: Attachment) {
+  if (!file.downloadable || !event.dataTransfer) return
+  const url = new URL(filePath(file), window.location.href).href
+  const mime = isImage(file) ? file.mimeType || 'application/octet-stream' : 'application/octet-stream'
+  event.dataTransfer.setData('DownloadURL', `${mime}:${file.fileName.replace(/:/g, '_')}:${url}`)
+  event.dataTransfer.setData('text/uri-list', url)
+}
+
 function onComposerPaste(event: ClipboardEvent) {
   const files = Array.from(event.clipboardData?.files ?? [])
   if (!files.length || !canSendFiles.value) return
@@ -2984,7 +3041,19 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <section v-if="!overlayPane && !nativeViewActive" class="content-pane" aria-label="会话详情">
+    <section
+      v-if="!overlayPane && !nativeViewActive"
+      class="content-pane"
+      aria-label="会话详情"
+      @dragenter="onFileDragEnter"
+      @dragover="onFileDragOver"
+      @dragleave="onFileDragLeave"
+      @drop="onFileDrop"
+    >
+      <div v-if="fileDragActive && selectedConversation" class="file-drop-overlay" :class="{ blocked: !canSendFiles }" aria-hidden="true">
+        <AppIcon name="attach" :size="28" />
+        <strong>{{ canSendFiles ? '松开以添加附件' : '此会话不支持发送附件' }}</strong>
+      </div>
       <template v-if="selectedConversation && threadIdentity">
         <header class="thread-header">
           <button class="quiet-button mobile-back" type="button" aria-label="返回收件箱" title="返回收件箱" @click="mobileThread = false">
@@ -3209,7 +3278,7 @@ onUnmounted(() => {
                       >{{ fetchingMessageIds.has(entry.message.id) ? (entry.message.localMedia ? '加载中' : '取回中') : '取回' }}</button>
                     </span>
                   </template>
-                  <div v-for="file in entry.message.attachments" :key="file.id" class="attachment">
+                  <div v-for="file in entry.message.attachments" :key="file.id" class="attachment" @dragstart="onAttachmentDragStart($event, file)">
                     <img
                       v-if="isImage(file)"
                       class="attachment-image"

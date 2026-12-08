@@ -24,11 +24,6 @@ const CAPABILITIES = new Set([
   "threads", "reactions", "recall",
 ]);
 const RECALL_WINDOW_MS = 2 * 60 * 1000;
-const BLOCKED_EXTENSIONS = new Set([
-  "exe", "dll", "msi", "bat", "cmd", "com", "scr", "ps1", "psm1", "vbs", "vbe",
-  "js", "jse", "wsf", "wsh", "hta", "lnk", "scf", "reg", "jar", "app", "dmg",
-  "pkg", "deb", "rpm", "apk", "ipa",
-]);
 const MCP_VERSIONS = new Set(["2025-11-25", "2025-06-18", "2025-03-26"]);
 const STAGED_FILE_SECONDS = 24 * 60 * 60;
 const UNBOUND_INBOUND_FILE_SECONDS = 48 * 60 * 60;
@@ -2352,8 +2347,6 @@ async function stageHumanFile(request, env, identity) {
   const file = form.get("file");
   if (!(file instanceof File) || file.size < 1 || file.size > 25 * 1024 * 1024) throw new Error("invalid_file_size");
   const fileName = cleanName(file.name);
-  const extension = fileName.includes(".") ? fileName.split(".").at(-1).toLowerCase() : "";
-  if (BLOCKED_EXTENSIONS.has(extension)) throw new Error("blocked_file_type");
   const bytes = await file.arrayBuffer();
   const byteView = new Uint8Array(bytes);
   const detectedMediaType = trustedMediaMime(byteView);
@@ -3397,11 +3390,14 @@ async function downloadFile(request, env, ctx, fileId) {
   }
   const object = await env.FILES.get(row.object_key);
   if (!object) return fail("file_object_not_found", 404);
-  const inlineImage = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
-    .has(String(row.mime_type || "").toLowerCase());
+  const storedMime = String(row.mime_type || "").toLowerCase();
+  const inlineImage = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]).has(storedMime);
   const disposition = inlineImage ? "inline" : "attachment";
+  const renderableType = inlineImage || new Set([
+    "image/heic", "video/mp4", "video/quicktime", "video/webm", "video/x-msvideo", "video/x-matroska",
+  ]).has(storedMime);
   return new Response(object.body, { headers: {
-    "content-type": row.mime_type, "content-length": String(row.size_bytes),
+    "content-type": renderableType ? storedMime : "application/octet-stream", "content-length": String(row.size_bytes),
     "content-disposition": `${disposition}; filename*=UTF-8''${encodeURIComponent(row.file_name)}`,
     "x-content-sha256": row.sha256, "cache-control": "private, no-store", "x-content-type-options": "nosniff",
   }});

@@ -533,6 +533,22 @@ button { color: inherit; }
   background: var(--thread-bg);
 }
 
+.file-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 2px dashed var(--accent-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--layer-default) 82%, transparent);
+  color: var(--accent-aa-text);
+  pointer-events: none;
+}
+.file-drop-overlay.blocked { border-color: var(--stroke-divider); color: var(--text-tertiary); }
 .thread-header { gap: 12px; padding: 10px 20px; }
 .view-switch { display: flex; flex: 0 0 auto; margin: 0; padding: 2px; border: 1px solid var(--ctrl-border); border-radius: 7px; background: var(--subtle-tertiary); }
 .view-switch button { flex: 1 0 auto; white-space: nowrap; height: 28px; border: 0; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 13px; cursor: pointer; }
