@@ -2189,29 +2189,48 @@ PICTURE_TYPES = ((b"\xff\xd8\xff", "image/jpeg", "jpg"), (b"\x89PNG", "image/png
 _connections = {}
 
 
-def https_get(url, limit, timeout=10):
+def read_body(response, limit, deadline):
+    """Up to `limit` + 1 bytes of the body, read in pieces so a server sending slowly cannot hold it past `deadline`."""
+    data = bytearray()
+    while len(data) <= limit:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("download_deadline")
+        chunk = response.read1(min(64 * 1024, limit + 1 - len(data)))
+        if not chunk:
+            # Settles the response, which read1 leaves open, so the connection can be reused.
+            response.read()
+            break
+        data += chunk
+    return bytes(data)
+
+
+def https_get(url, limit, timeout=10, deadline=None):
     """GET over a kept-alive HTTPS connection per host (pictures and avatars come in runs from a few hosts); returns
-    the body when the status is 200 and it fits `limit`, else None."""
+    the body when the status is 200 and it fits `limit`, else None, also once `deadline` (monotonic clock) passes."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
         return None
     for attempt in range(2):
+        wait = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if wait <= 0:
+            return None
         connection = _connections.get(parts.netloc)
         if connection is None:
-            connection = _connections[parts.netloc] = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+            connection = _connections[parts.netloc] = http.client.HTTPSConnection(parts.netloc, timeout=wait)
+        connection.timeout = wait
+        if connection.sock is not None:
+            connection.sock.settimeout(wait)
         try:
             connection.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""))
             response = connection.getresponse()
-            data = response.read(limit + 1)
-            if response.status == 301 or response.status == 302:
+            data = read_body(response, limit, deadline) if response.status == 200 else None
+            if data is None or len(data) > limit:
+                connection.close()
+                _connections.pop(parts.netloc, None)
                 location = response.getheader("Location") or ""
-                response.read()
-                return https_get(location, limit, timeout) if location.startswith("https://") else None
-            if response.status != 200 or len(data) > limit:
-                response.read()
+                if response.status in (301, 302) and location.startswith("https://"):
+                    return https_get(location, limit, timeout, deadline)
                 return None
-            if response.length:
-                response.read()
             return data
         except (http.client.HTTPException, OSError):
             connection.close()
@@ -2317,7 +2336,7 @@ def feed_events(driver, feed, owner, state, rows_by_name, now):
             "placement": "folded" if folded else (row["placement"] if row else "unknown"),
         }
         if item["uin"] and item["uin"] != "0":
-            message["senderId"] = "{}-{}".format(driver, item["uin"])
+            message["senderId"] = sender_id(driver, item["uin"])
         if item["reply"]:
             message["reply"] = {"sourceText": item["reply"][:4000], "sourceTextTruncated": len(item["reply"]) > 4000,
                                 "sourceExpired": False}
@@ -2341,6 +2360,16 @@ def feed_cursor(previous, items):
     return [last, sorted(set(earlier) | {item["id"] for item in items if item["time"] == last})[-50:]]
 
 
+def sender_id(driver, user):
+    """The sender id of a client's user name; WeChat's enterprise and chat room names hold an "@", outside the id
+    alphabet, and never a ":", so it stands in for the "@"."""
+    return "{}-{}".format(driver, user.replace("@", ":"))
+
+
+def sender_user(sender, prefix):
+    return sender[len(prefix):].replace(":", "@")
+
+
 def sent_senders(avatars, now):
     return {item["senderId"]: now for item in avatars}
 
@@ -2353,12 +2382,12 @@ def sender_pictures(driver, desktop, state, messages, now, started):
     prefix = driver + "-"
     due = [sender for sender in dict.fromkeys(m["senderId"] for m in messages if m.get("senderId"))
            if sender.startswith(prefix) and now - refreshed.get(sender, 0) >= AVATAR_REFRESH_MS][:10]
-    pictures = wechat_avatars(desktop, state, [sender[len(prefix):] for sender in due]) if driver == "wechat" and due else {}
+    pictures = wechat_avatars(desktop, state, [sender_user(sender, prefix) for sender in due]) if driver == "wechat" and due else {}
     out, size = [], 0
     for sender in due:
         if time.monotonic() - started > 45:
             break
-        data = qq_avatar("direct", sender[len(prefix):]) if driver == "qq" else pictures.get(sender[len(prefix):])
+        data = qq_avatar("direct", sender_user(sender, prefix)) if driver == "qq" else pictures.get(sender_user(sender, prefix))
         if data is None and driver == "wechat":
             refreshed[sender] = now
         if data is None or size + len(data) > MAX_SENDER_AVATAR_BATCH:
@@ -2407,13 +2436,15 @@ def stage_cached_picture(desktop, request, picture):
 RKEY_REFRESH_MS = 20 * 60 * 1000
 
 
-def qq_download(desktop, state, picture, budget):
+def qq_download(desktop, state, picture, budget, deadline=None):
     """A QQ picture's bytes downloaded from QQ's media server with a download key the client holds, checked against its
-    MD5, or None. The keys expire, so they are read again from the client when none works."""
+    MD5, or None, also once `deadline` passes. The keys expire, so they are read again from the client when none works."""
     if not picture.get("url", "").startswith("https://") or budget <= 0:
         return None
     now = int(time.time() * 1000)
     for attempt in range(2):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         cached = state.get("qqRkeys") or {}
         if attempt or now - cached.get("at", 0) > RKEY_REFRESH_MS:
             try:
@@ -2425,7 +2456,7 @@ def qq_download(desktop, state, picture, budget):
         app = (re.search(r"appid=(\d+)", picture["url"]) or [None, ""])[1]
         good = (cached.get("good") or {}).get(app)
         for key in ([good] if good in cached.get("keys", []) else []) + [k for k in cached.get("keys", []) if k != good]:
-            data = https_get(picture["url"] + "&rkey=" + key, budget, timeout=15)
+            data = https_get(picture["url"] + "&rkey=" + key, budget, timeout=15, deadline=deadline)
             if data and hashlib.md5(data).hexdigest() == picture["md5"]:
                 cached.setdefault("good", {})[app] = key
                 state["qqRkeys"] = cached
@@ -2470,15 +2501,15 @@ def prune_pictures(profile):
 def prefetch_pictures(desktop, state, items, now, started):
     """Downloads the pictures of recent feed messages to this node, newest first and for a few seconds per scan, so a
     later fetch reads them here; backlog pictures are left to the fetch itself."""
-    fetched = 0
+    fetched, deadline = 0, started + PREFETCH_WINDOW_S
     for item in sorted(items, key=lambda entry: -entry["time"]):
-        if time.monotonic() - started > PREFETCH_WINDOW_S or now - item["time"] * 1000 > PREFETCH_RECENT_MS:
+        if time.monotonic() > deadline or now - item["time"] * 1000 > PREFETCH_RECENT_MS:
             break
         picture = item["pictures"][-1] if item["pictures"] and not item["notice"] else {}
         md5 = picture.get("md5") or ""
         if not re.match(r"^[0-9a-f]{32}$", md5) or kept_picture(state, md5):
             continue
-        data = qq_download(desktop, state, picture, MAX_PREFETCH_BYTES)
+        data = qq_download(desktop, state, picture, MAX_PREFETCH_BYTES, deadline)
         if data:
             keep_picture(state, md5, data)
             fetched += 1
@@ -2486,17 +2517,19 @@ def prefetch_pictures(desktop, state, items, now, started):
         prune_pictures(state["profile"])
 
 
-def wechat_download(picture, limit):
-    """A WeChat sticker's bytes from its address on WeChat's CDN, checked against its MD5, or None."""
+def wechat_download(picture, limit, deadline):
+    """A WeChat sticker's bytes from its address on WeChat's CDN, checked against its MD5, or None, also once
+    `deadline` passes."""
     url = picture.get("url") or ""
-    if not WECHAT_STICKER_URL.match(url):
+    wait = min(15, deadline - time.monotonic())
+    if not WECHAT_STICKER_URL.match(url) or wait <= 0:
         return None
     parts = urllib.parse.urlsplit(url)
-    connection = http.client.HTTPConnection(parts.netloc, timeout=15)
+    connection = http.client.HTTPConnection(parts.netloc, timeout=wait)
     try:
         connection.request("GET", parts.path + ("?" + parts.query if parts.query else ""))
         response = connection.getresponse()
-        data = response.read(limit + 1) if response.status == 200 else b""
+        data = read_body(response, limit, deadline) if response.status == 200 else b""
     except (http.client.HTTPException, OSError):
         return None
     finally:
@@ -2504,7 +2537,7 @@ def wechat_download(picture, limit):
     return data if 0 < len(data) <= limit and hashlib.md5(data).hexdigest() == picture["md5"] else None
 
 
-def wechat_sticker(state, request, picture):
+def wechat_sticker(state, request, picture, deadline):
     """A WeChat sticker staged from this node's copy or downloaded from the CDN, or None."""
     md5, limit = picture["md5"], int(request.get("maxMediaBytes") or 0)
     kept = kept_picture(state, md5)
@@ -2513,7 +2546,7 @@ def wechat_sticker(state, request, picture):
             raise AdapterError("media_too_large")
         with open(kept, "rb") as handle:
             return stage_qq_bytes(request, handle.read(), md5)
-    data = wechat_download(picture, limit)
+    data = wechat_download(picture, limit, deadline)
     if not data:
         return None
     keep_picture(state, md5, data)
@@ -2524,18 +2557,18 @@ def attach_stickers(driver, desktop, state, request, items, messages, started):
     """Adds each sticker of the feed `items` to its event in `messages`, taken from this node's copy, the client's
     cache or the sticker's server, while the scan has time and media budget; the others stay fetchable on request."""
     by_id = {item["id"]: item for item in items}
-    budget, added = int(request.get("maxMediaBytes") or 0), False
+    budget, added, deadline = int(request.get("maxMediaBytes") or 0), False, started + STICKER_WINDOW_S
     for message in messages:
         item = by_id.get(message["externalId"].rpartition(":m")[2])
         picture = next((p for p in reversed(item["pictures"]) if p.get("sticker")), None) if item else None
         if not picture or not re.match(r"^[0-9a-f]{32}$", picture.get("md5") or "") or item["notice"]:
             continue
-        if time.monotonic() - started > STICKER_WINDOW_S or budget <= 0:
+        if time.monotonic() > deadline or budget <= 0:
             break
         limited = dict(request, maxMediaBytes=min(budget, MAX_STICKER_BYTES))
         try:
-            staged = qq_picture_without_opening(desktop, state, limited, picture) if driver == "qq" \
-                else wechat_sticker(state, limited, picture)
+            staged = qq_picture_without_opening(desktop, state, limited, picture, deadline) if driver == "qq" \
+                else wechat_sticker(state, limited, picture, deadline)
         except (AdapterError, OSError):
             continue
         if staged:
@@ -2555,8 +2588,8 @@ def stage_qq_bytes(request, data, md5):
     raise AdapterError("media_type_unknown")
 
 
-def qq_picture_without_opening(desktop, state, request, picture):
-    """A QQ picture staged from the client's cache or downloaded with the client's key, or None."""
+def qq_picture_without_opening(desktop, state, request, picture, deadline=None):
+    """A QQ picture staged from the client's cache or downloaded with the client's key before `deadline`, or None."""
     md5 = picture.get("md5") or ""
     if not re.match(r"^[0-9a-f]{32}$", md5):
         return None
@@ -2572,7 +2605,7 @@ def qq_picture_without_opening(desktop, state, request, picture):
         cached = {}
     if cached.get("path"):
         return stage_cached_picture(desktop, request, dict(cached, md5=md5))
-    data = qq_download(desktop, state, picture, int(request.get("maxMediaBytes") or 0))
+    data = qq_download(desktop, state, picture, int(request.get("maxMediaBytes") or 0), deadline)
     if not data:
         return None
     keep_picture(state, md5, data)
