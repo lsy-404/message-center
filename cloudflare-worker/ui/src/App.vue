@@ -50,6 +50,7 @@ import { parseMessageBody, previewText, type CardKind, type MediaKind, type Mone
 type ConnectorState = 'online' | 'busy' | 'fault' | 'offline'
 
 type AgentAccess = 'none' | 'read' | 'send'
+type ProviderSend = 'deny' | 'approval' | 'allow'
 
 type FilterRule = { type: 'sender' | 'body' | 'regex', pattern: string }
 
@@ -90,6 +91,7 @@ type Connector = {
   native: boolean
   nativeDesktop: string | null
   agentAccess: AgentAccess
+  providerSend: ProviderSend
   filter: FilterSettings
   activity?: Activity | null
 }
@@ -996,7 +998,7 @@ function sameInbox(left: Snapshot, right: Snapshot) {
     if (a.id !== b.id || a.accountLabel !== b.accountLabel || a.displayName !== b.displayName
         || a.channelLabel !== b.channelLabel || a.mode !== b.mode || a.state !== b.state
         || a.lastSeenAt !== b.lastSeenAt || a.native !== b.native || a.nativeDesktop !== b.nativeDesktop
-        || a.agentAccess !== b.agentAccess || JSON.stringify(a.filter) !== JSON.stringify(b.filter)
+        || a.agentAccess !== b.agentAccess || a.providerSend !== b.providerSend || JSON.stringify(a.filter) !== JSON.stringify(b.filter)
         || a.activity?.id !== b.activity?.id
         || a.capabilities.length !== b.capabilities.length
         || a.capabilities.some((value, itemIndex) => value !== b.capabilities[itemIndex])) return false
@@ -1335,7 +1337,7 @@ watch(() => snapshot.value.connectors, (connectors) => {
   }
 }, { immediate: true })
 
-async function saveConnectorSettings(connector: Connector, patch: { agentAccess?: AgentAccess, filter?: FilterSettings }) {
+async function saveConnectorSettings(connector: Connector, patch: { agentAccess?: AgentAccess, providerSend?: ProviderSend, filter?: FilterSettings }) {
   try {
     await api(`/api/connectors/${encodeURIComponent(connector.id)}/settings`, {
       method: 'PUT',
@@ -1354,6 +1356,12 @@ async function setAgentAccess(connector: Connector, event: Event) {
   const agentAccess = (event.target as HTMLSelectElement).value as AgentAccess
   if (await saveConnectorSettings(connector, { agentAccess })) await refreshNow()
   else (event.target as HTMLSelectElement).value = connector.agentAccess
+}
+
+async function setProviderSend(connector: Connector, event: Event) {
+  const providerSend = (event.target as HTMLSelectElement).value as ProviderSend
+  if (await saveConnectorSettings(connector, { providerSend })) await refreshNow()
+  else (event.target as HTMLSelectElement).value = connector.providerSend
 }
 
 async function setAlwaysQuiet(connector: Connector, event: Event) {
@@ -3669,6 +3677,14 @@ onUnmounted(() => {
                 <option value="none">不可见</option>
                 <option value="read">只读</option>
                 <option value="send">可发送</option>
+              </select>
+            </label>
+            <label class="setting-row">
+              <span>IRIS 发送</span>
+              <select :value="connector.providerSend" @change="setProviderSend(connector, $event)">
+                <option value="deny">只读（禁止发送）</option>
+                <option value="approval">需要批准</option>
+                <option value="allow">允许</option>
               </select>
             </label>
             <label class="setting-row">

@@ -1992,6 +1992,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     native: Boolean(row.native_desktop),
     nativeDesktop: row.native_desktop || null,
     agentAccess: row.agent_access,
+    providerSend: row.provider_send,
     filter: parseFilterSettings(row.filter_settings_json),
   }));
   const conversations = (conversationResult.results || []).map((row) => ({
@@ -2171,6 +2172,7 @@ async function releaseFilteredMessage(env, identity, messageId, allowlist) {
 }
 
 const AGENT_ACCESS_LEVELS = new Set(["none", "read", "send"]);
+const PROVIDER_SEND_MODES = new Set(["deny", "approval", "allow"]);
 
 async function updateConnectorSettings(request, env, identity, connectorId) {
   const body = await readJson(request, 64 * 1024);
@@ -2178,13 +2180,15 @@ async function updateConnectorSettings(request, env, identity, connectorId) {
   if (!connector) throw new Error("connector_not_found");
   const agentAccess = body.agentAccess === undefined ? connector.agent_access : String(body.agentAccess);
   if (!AGENT_ACCESS_LEVELS.has(agentAccess)) throw new Error("invalid_agent_access");
+  const providerSend = body.providerSend === undefined ? connector.provider_send : String(body.providerSend);
+  if (!PROVIDER_SEND_MODES.has(providerSend)) throw new Error("invalid_provider_send");
   const filter = body.filter === undefined
     ? parseFilterSettings(connector.filter_settings_json) : normalizeFilterSettings(body.filter);
   await env.DB.prepare(`
-    UPDATE connector_instances SET agent_access = ?, filter_settings_json = ?, updated_at = ? WHERE id = ?
-  `).bind(agentAccess, JSON.stringify(filter), now(), connectorId).run();
-  await audit(env, identity.id, "connector_settings_updated", connectorId, { agentAccess, filter });
-  return json({ ok: true, connectorId, agentAccess, filter });
+    UPDATE connector_instances SET agent_access = ?, provider_send = ?, filter_settings_json = ?, updated_at = ? WHERE id = ?
+  `).bind(agentAccess, providerSend, JSON.stringify(filter), now(), connectorId).run();
+  await audit(env, identity.id, "connector_settings_updated", connectorId, { agentAccess, providerSend, filter });
+  return json({ ok: true, connectorId, agentAccess, providerSend, filter });
 }
 
 const MAX_CONTACT_CONVERSATIONS = 20;
@@ -4485,7 +4489,7 @@ async function providerSources(env) {
   return { sources: (rows.results || []).map((row) => ({ id: row.id, kind: row.kind,
     channelLabel: row.channel_label || row.kind, accountLabel: row.account_label, displayName: row.display_name,
     state: liveState(row, live), capabilities: safeJson(row.capabilities_json, []),
-    agentAccess: row.agent_access, lastSeenAt: row.last_seen_at })) };
+    agentAccess: row.agent_access, send: row.provider_send, lastSeenAt: row.last_seen_at })) };
 }
 
 async function providerMessages(env, params) {
@@ -4557,11 +4561,12 @@ async function providerSend(request, env) {
     return providerError("invalid_request", 400);
   }
   const conversation = await env.DB.prepare(`
-    SELECT k.agent_access, k.capabilities_json, k.kind FROM conversations c
+    SELECT k.agent_access, k.provider_send, k.capabilities_json, k.kind FROM conversations c
     JOIN connector_instances k ON k.id = c.connector_id WHERE c.id = ?
   `).bind(conversationId).first();
   if (!conversation) return providerError("conversation_not_found", 404);
   if (conversation.agent_access === "none") return providerError("source_not_accessible", 403);
+  if (conversation.provider_send === "deny") return providerError("send_denied", 403);
   if (!capabilitySet(conversation).has("send_text")) return providerError("connector_text_send_not_supported", 403);
   if (replyToMessageId) {
     const target = await env.DB.prepare("SELECT 1 AS found FROM messages WHERE id = ? AND conversation_id = ?")

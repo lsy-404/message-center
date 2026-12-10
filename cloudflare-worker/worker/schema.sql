@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS connector_instances (
   updated_at TEXT NOT NULL,
   native_desktop TEXT,
   agent_access TEXT NOT NULL DEFAULT 'read' CHECK(agent_access IN ('none', 'read', 'send')),
+  provider_send TEXT NOT NULL DEFAULT 'approval' CHECK(provider_send IN ('deny', 'approval', 'allow')),
   filter_settings_json TEXT NOT NULL DEFAULT '{}',
   activity_json TEXT
 );

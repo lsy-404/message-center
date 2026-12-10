@@ -48,13 +48,14 @@
 
 - 鉴权：Worker secret `PROVIDER_TOKEN`（至少 32 个字符），每个请求带 `Authorization: Bearer <PROVIDER_TOKEN>`，用常量时间比较。secret 缺失、过短或 bearer 不符一律返回 401 `{"error":"unauthorized"}`（失败关闭）。用 `pnpm dlx wrangler secret put PROVIDER_TOKEN --config wrangler.local.jsonc` 写入，不要放入 `vars`、仓库、命令参数或日志。
 - 路径：`/api/provider/...`，也可带站点前缀，如 `https://host/messages/api/provider/sources`。只有 `agent_access` 不是 `none` 的接入实例可见，`none` 的实例没有来源、消息，也不能发送。
-- `GET /api/provider/sources` 返回 `{"sources":[{id, kind, channelLabel, accountLabel, displayName, state, capabilities, agentAccess, lastSeenAt}]}`，按 kind、显示名排序；`state` 与 `connector_status` 相同（`online`、`busy`、`fault`、`offline`）。
+- `GET /api/provider/sources` 返回 `{"sources":[{id, kind, channelLabel, accountLabel, displayName, state, capabilities, agentAccess, send, lastSeenAt}]}`，按 kind、显示名排序；`state` 与 `connector_status` 相同（`online`、`busy`、`fault`、`offline`）。
 - `GET /api/provider/messages?after=<seq>&limit=<1..200>&background=<0|1>` 返回 `{"messages":[...],"next":<seq>,"more":<bool>}`。`seq` 是 `messages` 的 SQLite `rowid`，单调递增；`after` 默认 0，`limit` 默认 100，参数非法返回 400。`next` 是本页最后一条的 `seq`（没有消息时等于 `after`），调用方保存它作下次的 `after`；`more` 表示后面还有。默认只含 `queue_class=immediate`，`background=1` 时同时含 `background`；已过滤消息和系统提示不返回。每条消息：`seq`、`id`、`source{id,kind,channelLabel}`、`conversation{id,externalId,title,type:direct|group}`、`direction`（`in` 或 `out`）、`sender{id,name}`、`text`、`contentType`、`occurredAt`（ISO）、`deliveryState`、`queueClass`、`trigger`（`direct`、`mention`、`explicit_request` 或 `null`，出站为 `null`）、`mentioned`、`authorRole`（`contact`、`owner`、`agent`，与收件箱一致）、`attachments[{id,fileName,mimeType,sizeBytes}]`。已撤回的消息 `text` 为空且不带附件。
-- `POST /api/provider/send` 请求体 `{"conversationId","text"(1..20000 字符),"clientRequestId","replyToMessageId"?}`，成功返回 `{"ok":true,"messageId","commandId","state","deliveryState"}`。`clientRequestId` 是幂等键，同一键、同一内容的重试返回原结果，内容不同返回 409 `idempotency_key_conflict`。会话不存在返回 404，实例 `agent_access` 为 `none` 或不支持 `send_text` 返回 403，请求体无效返回 400，错误体为 `{"error":"..."}`。该发送由调用方主人批准，不套用 Agent 会话策略（信任层级和 `allowedActions`），以 `provider:iris` 记为主人发送（`owner_activity` 计入），并写入审计日志；`replyToMessageId` 必须属于该会话，目前只有邮件实例按它作回复目标，其他实例忽略。
+- `POST /api/provider/send` 请求体 `{"conversationId","text"(1..20000 字符),"clientRequestId","replyToMessageId"?}`，成功返回 `{"ok":true,"messageId","commandId","state","deliveryState"}`。`clientRequestId` 是幂等键，同一键、同一内容的重试返回原结果，内容不同返回 409 `idempotency_key_conflict`。会话不存在返回 404，实例 `provider_send` 为 `deny` 返回 403 `send_denied`，实例 `agent_access` 为 `none` 或不支持 `send_text` 返回 403，请求体无效返回 400，错误体为 `{"error":"..."}`。该发送由调用方主人批准，不套用 Agent 会话策略（信任层级和 `allowedActions`），以 `provider:iris` 记为主人发送（`owner_activity` 计入），并写入审计日志；`replyToMessageId` 必须属于该会话，目前只有邮件实例按它作回复目标，其他实例忽略。
 
 ## Agent 消息触发
 
 - 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；回复由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以原邮件的收件地址为发件人发出，收件人只能是原邮件的 Reply-To（没有时用 From），主题默认加 `Re:` 且可修改，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；邮件不出现在聊天列表，统一在网页的“邮件”视图（`@platform-kit/mail` 的列表、阅读窗格和写信窗口）中按收件箱、已加星标、已发送、草稿、归档、已过滤、已删除浏览，数据来自 `GET /api/mail/messages`（`folder`、`q`、`cursor`、`limit`）、`GET /api/mail/messages/:id` 与 `GET /api/mail/messages/:id/attachments/:index`；已读、星标、归档和删除按单封邮件记录并作用于同一 Message-ID 的所有副本（`POST /api/mail/messages/state`，删除只移入“已删除”可还原，不永久删除），仅保存在本应用、不回写 Gmail/Outlook；草稿只保存在当前浏览器；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
+- 每个接入实例有 `provider_send`（管理员在“接入管理”卡片的“IRIS 发送”中设置，`PUT /api/connectors/:id/settings` 的 `providerSend` 字段）：`deny`（只读，网关拒绝发送）、`approval`（默认，IRIS 须逐条经主人批准后才发送）、`allow`（IRIS 可不逐条询问直接发送）。网关只强制 `deny`；`approval` 与 `allow` 都会发送，批准流程由 IRIS 执行。`/api/provider/sources` 的 `send` 返回该值。
 - 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新实例默认 `read`；迁移时已有已登记（trusted 且策略启用）会话的实例升为 `send`。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
 - 私聊默认进入 Agent 队列。
@@ -124,7 +125,7 @@ pnpm dlx wrangler deploy --config wrangler.local.jsonc --env eu-central
 pnpm dlx wrangler deploy --config wrangler.local.jsonc --env ap-northeast
 pnpm dlx wrangler deploy --config wrangler.local.jsonc --env ap-east
 cd ..
-pnpm dlx wrangler d1 execute <数据库名> --remote --file migrations/0027_mail_settings.sql --config wrangler.local.jsonc
+pnpm dlx wrangler d1 execute <数据库名> --remote --file migrations/0029_provider_send.sql --config wrangler.local.jsonc
 (cd ui && pnpm run build)
 pnpm dlx wrangler deploy --config wrangler.local.jsonc
 ```
