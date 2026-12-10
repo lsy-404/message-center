@@ -3,7 +3,7 @@ const GRAPH = "https://graph.microsoft.com/v1.0";
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RAW_BYTES = 25 * 1024 * 1024;
 const MAX_DELTA_PAGES = 2;
-const DELTA_PAGE_SIZE = 10;
+const DELTA_PAGE_SIZE = 25;
 const INITIAL_SYNC_MS = 30 * 24 * 60 * 60_000;
 const encoder = new TextEncoder();
 
@@ -194,6 +194,34 @@ export const outlookMail = {
       else throw new OutlookMailError("mail_sync_invalid", 502);
     }
     return { items, cursor: url.href, more: true };
+  },
+
+  /** Graph change notifications for new inbox mail, renewing subscription `id` when it still exists. */
+  async subscribe(accessToken, { id, notificationUrl, clientState, expiresAt }) {
+    const expirationDateTime = new Date(expiresAt).toISOString();
+    const headers = { ...bearer(accessToken), "content-type": "application/json" };
+    let response;
+    if (id) {
+      try {
+        response = await request(graphUrl(`/subscriptions/${encodeURIComponent(input(id))}`), {
+          method: "PATCH", headers, body: JSON.stringify({ expirationDateTime }),
+        });
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
+    }
+    response ||= await request(graphUrl("/subscriptions"), {
+      method: "POST", headers,
+      body: JSON.stringify({
+        changeType: "created", notificationUrl: input(notificationUrl), resource: "me/mailFolders('inbox')/messages",
+        expirationDateTime, clientState: input(clientState),
+      }),
+    });
+    let body;
+    try { body = await response.json(); } catch { throw new OutlookMailError("mail_subscription_invalid", 502); }
+    const expires = Date.parse(body?.expirationDateTime);
+    if (typeof body?.id !== "string" || !body.id || !Number.isFinite(expires)) throw new OutlookMailError("mail_subscription_invalid", 502);
+    return { id: body.id, expiresAt: expires };
   },
 
   async getRaw(accessToken, id) {

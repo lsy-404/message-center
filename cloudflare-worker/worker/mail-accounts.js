@@ -5,8 +5,13 @@ const PROVIDERS = Object.freeze({ gmail: gmailMail, outlook: outlookMail });
 const LABELS = { gmail: "Gmail", outlook: "Outlook" };
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
-const SYNC_INTERVAL = 5 * 60_000;
+// The minute cron polls once a minute; a little under a minute keeps every tick due.
+const SYNC_INTERVAL = 50_000;
 const LEASE_DURATION = 6 * 60_000;
+const SYNC_BUDGET = 3 * 60_000;
+const PUSH_RETRY = 60 * 60_000;
+const PUSH_LIFETIME = 3 * 24 * 60 * 60_000;
+const PUSH_RENEW_BEFORE = 24 * 60 * 60_000;
 const IDENTITY_INTERVAL = 24 * 60 * 60_000;
 const IDENTITY_RETRY = 60 * 60_000;
 const MAX_ALIAS_COUNT = 20;
@@ -201,7 +206,7 @@ export async function finishMailOAuth(env, ownerId, provider, url) {
       "INSERT INTO mail_accounts (id, owner_id, provider, address, discovered_aliases, send_aliases, identity_after, credential, access_expires_at) "
       + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET address = excluded.address, "
       + "discovered_aliases = excluded.discovered_aliases, send_aliases = excluded.send_aliases, identity_after = excluded.identity_after, credential = excluded.credential, access_expires_at = excluded.access_expires_at, "
-      + "token_lease = NULL, token_lease_until = 0, sync_lease = NULL, sync_lease_until = 0, sync_after = 0, last_error = NULL, state = 'connected' "
+      + "token_lease = NULL, token_lease_until = 0, sync_lease = NULL, sync_lease_until = 0, sync_after = 0, push_after = 0, last_error = NULL, state = 'connected' "
       + "WHERE mail_accounts.owner_id = excluded.owner_id",
     ).bind(id, ownerId, provider, address, JSON.stringify(addresses([...identity.aliases, ...(existing ? knownAddresses(existing) : [])].filter((item) => mailAddress(item) !== address))),
       JSON.stringify(addresses(identity.sendAliases)), Date.now() + IDENTITY_INTERVAL, credential, Date.now() + token.expiresIn * 1000),
@@ -365,16 +370,25 @@ export async function syncMailAccounts(env, ingest, accountId) {
     try {
       const accessToken = await mailboxAccess(env, account.id, config);
       if (account.identity_after <= time) await refreshIdentity(env, account, config.adapter, accessToken);
-      const page = await config.adapter.syncInbox(accessToken, account.sync_cursor);
-      for (const item of page.items) {
-        let raw;
-        try {
-          raw = await config.adapter.getRaw(accessToken, item.id);
-        } catch (error) {
-          if (error.status === 404) continue;
-          if (error.status !== 413) throw error;
+      let page = { cursor: account.sync_cursor, more: true };
+      // A burst is read page after page in one run, each page's cursor kept, rather than one page per tick.
+      while (page.more && Date.now() - time < SYNC_BUDGET) {
+        page = await config.adapter.syncInbox(accessToken, page.cursor);
+        for (const item of page.items) {
+          let raw;
+          try {
+            raw = await config.adapter.getRaw(accessToken, item.id);
+          } catch (error) {
+            if (error.status === 404) continue;
+            if (error.status !== 413) throw error;
+          }
+          await ingest(account, item, raw);
         }
-        await ingest(account, item, raw);
+        if (!page.more) break;
+        const kept = await env.DB.prepare(
+          "UPDATE mail_accounts SET sync_cursor = ?, sync_lease_until = ? WHERE id = ? AND sync_lease = ? RETURNING id",
+        ).bind(page.cursor, Date.now() + LEASE_DURATION, account.id, lease).first();
+        if (!kept) throw new Error("mail_sync_lease_lost");
       }
       const updated = await env.DB.prepare(
         "UPDATE mail_accounts SET sync_cursor = ?, sync_after = ?, sync_lease = NULL, sync_lease_until = 0, state = 'connected', last_error = NULL "
@@ -396,6 +410,44 @@ export async function syncMailAccounts(env, ingest, accountId) {
       if (updated) await env.DB.prepare("UPDATE connector_instances SET state = 'fault' WHERE id = ?").bind(account.id).run();
     }
   }
+}
+
+/** Creates or renews the provider's new-mail notifications to `notificationUrl` for mailboxes whose turn has come. */
+export async function renewMailPush(env, notificationUrl) {
+  const providers = Object.keys(PROVIDERS).filter((provider) => PROVIDERS[provider].subscribe && providerConfig(env, provider));
+  if (!env.MAIL_TOKEN_KEY || !providers.length) return;
+  const time = Date.now();
+  const due = await env.DB.prepare(
+    `SELECT * FROM mail_accounts WHERE provider IN (${providers.map(() => "?").join(",")}) AND credential IS NOT NULL `
+    + "AND state IN ('connected', 'fault') AND push_after <= ? ORDER BY push_after LIMIT 4",
+  ).bind(...providers, time).all();
+  for (const account of due.results || []) {
+    const config = providerConfig(env, account.provider);
+    const secret = account.push_secret || stateId();
+    try {
+      const accessToken = await mailboxAccess(env, account.id, config);
+      const push = await config.adapter.subscribe(accessToken, {
+        id: account.push_id || undefined, notificationUrl, clientState: secret, expiresAt: time + PUSH_LIFETIME,
+      });
+      await env.DB.prepare("UPDATE mail_accounts SET push_id = ?, push_secret = ?, push_after = ? WHERE id = ?")
+        .bind(push.id, secret, push.expiresAt - PUSH_RENEW_BEFORE, account.id).run();
+    } catch (error) {
+      console.error("mail push subscription failed", account.provider, error?.code || error?.message, error?.status ?? "");
+      await env.DB.prepare("UPDATE mail_accounts SET push_after = ? WHERE id = ?").bind(time + PUSH_RETRY, account.id).run();
+    }
+  }
+}
+
+/** The connected mailbox a provider notification names, with the secret it must carry. */
+export function findMailPushAccount(env, subscriptionId) {
+  return env.DB.prepare(
+    "SELECT id, push_secret FROM mail_accounts WHERE push_id = ? AND credential IS NOT NULL AND state IN ('connected', 'fault')",
+  ).bind(subscriptionId).first();
+}
+
+/** Marks the mailbox due so the next tick picks up what a running sync may already have passed. */
+export function markMailDue(env, id) {
+  return env.DB.prepare("UPDATE mail_accounts SET sync_after = 0 WHERE id = ?").bind(id).run();
 }
 
 export function cleanupMailOAuth(env) {

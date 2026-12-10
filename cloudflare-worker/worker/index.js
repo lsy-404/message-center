@@ -10,7 +10,7 @@ import { availableImageRegions, prefetchMailImages, serveMailImage } from "./mai
 import { readMailSettings, saveMailSettings } from "./mail-settings.js";
 import { translateMailMessage } from "./mail-translate.js";
 import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
-import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findMailAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, recordDiscoveredAlias, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
+import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findMailAccount, findMailPushAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, markMailDue, recordDiscoveredAlias, renewMailPush, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -160,6 +160,30 @@ function trustedMediaMime(bytes) {
     if (header.includes("matroska")) return "video/x-matroska";
   }
   return "";
+}
+
+const MAIL_PUSH_PATH = "/api/mail/push/outlook";
+
+/** Microsoft Graph's new-mail notifications: the subscription handshake, then a sync of each mailbox named. */
+async function receiveMailPush(request, env, ctx, url) {
+  const validation = url.searchParams.get("validationToken");
+  if (validation !== null) {
+    if (validation.length > 2048) return fail("invalid_validation_token", 400);
+    return new Response(validation, { headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" } });
+  }
+  let body;
+  try { body = await readJson(request, 256 * 1024); } catch { return fail("invalid_notification", 400); }
+  const ids = new Set();
+  for (const notification of Array.isArray(body?.value) ? body.value.slice(0, 100) : []) {
+    if (typeof notification?.subscriptionId !== "string" || notification.subscriptionId.length > 200) continue;
+    const account = await findMailPushAccount(env, notification.subscriptionId);
+    if (account?.push_secret && await secureEqual(account.push_secret, notification.clientState)) ids.add(account.id);
+  }
+  for (const id of ids) {
+    ctx.waitUntil(markMailDue(env, id).then(() =>
+      syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw), id)));
+  }
+  return new Response(null, { status: 202 });
 }
 
 async function secureEqual(left, right) {
@@ -4611,8 +4635,9 @@ export default {
     await receiveEmail(message, env, ctx);
   },
   async scheduled(controller, env, ctx) {
-    if (controller?.cron === "*/5 * * * *") {
+    if (controller?.cron === "* * * * *") {
       ctx.waitUntil(syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw)));
+      if (env.OIDC_REDIRECT_URI) ctx.waitUntil(renewMailPush(env, new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + MAIL_PUSH_PATH));
       return;
     }
     ctx.waitUntil(Promise.all([
@@ -4692,6 +4717,7 @@ export default {
       if (request.method === "GET" && PUBLIC_PWA_FILES.has(url.pathname)) return await pwaFileResponse(request, env, url.pathname);
 
       if (url.pathname === "/api/mail/loader") return await serveMailImage(request, env, ctx);
+      if (url.pathname === MAIL_PUSH_PATH && request.method === "POST") return await receiveMailPush(request, env, ctx, url);
 
       const identity = await oidcIdentity(request, env, ctx);
       if (!identity && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html") && request.method === "GET") return redirect("/login");

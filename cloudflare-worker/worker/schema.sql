@@ -312,10 +312,14 @@ CREATE TABLE IF NOT EXISTS mail_accounts (
   sync_lease TEXT,
   sync_lease_until INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL DEFAULT 'connected' CHECK (state IN ('connected', 'fault', 'reauthorize', 'disconnected')),
-  last_error TEXT
+  last_error TEXT,
+  push_id TEXT,
+  push_secret TEXT,
+  push_after INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_mail_accounts_sync ON mail_accounts(state, sync_after);
+CREATE INDEX IF NOT EXISTS idx_mail_accounts_push ON mail_accounts(push_id);
 
 CREATE TABLE IF NOT EXISTS mail_oauth_states (
   state TEXT PRIMARY KEY,

@@ -98,7 +98,7 @@
 
 ## 接入 Gmail 和 Outlook
 
-管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每五分钟同步新来信。写邮件和回复均可选择该账户允许的发件地址；写新邮件需要至少一个已连接的邮箱。每封邮件发给一个收件人，只发送纯文本正文，不支持抄送、附件和定时发送。
+管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每分钟同步新来信；一次同步连续读完积压的各页（单次最多约 3 分钟），每读完一页即保存游标。Outlook 另有 Graph 变更通知：Worker 为每个邮箱订阅收件箱的新邮件（`POST /subscriptions`，`changeType=created`，通知地址 `https://<站点域名>/messages/api/mail/push/outlook`，有效期 3 天，到期前一天续期，失败一小时后重试），收到通知后校验 `clientState` 并立即同步该邮箱，新邮件通常几秒内到达；通知地址按 Graph 的握手原样返回 `validationToken`。写邮件和回复均可选择该账户允许的发件地址；写新邮件需要至少一个已连接的邮箱。每封邮件发给一个收件人，只发送纯文本正文，不支持抄送、附件和定时发送。
 
 - Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `https://<站点域名>/messages/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
 - Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `https://<站点域名>/messages/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。
