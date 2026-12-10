@@ -38,8 +38,19 @@
 - `OIDC_CLIENT_SECRET` 与 `SESSION_SECRET` 是 Worker secrets，不能放入 `vars`、仓库、命令参数或日志。会话密钥独立于 OIDC 客户端密钥。Cloudflare Access 可以作为额外网络边界，但不能替代 Worker 的 OIDC 会话和管理员角色验证。
 - 设备/云 relay：生产环境使用 `CONNECTOR_TOKENS` JSON secret（`connectorId -> token`）。每个请求必须同时携带 `x-connector-id` 和该实例的 bearer，实例之间不能互相冒充。迁移期若确实只接一个实例，可同时设置 `CONNECTOR_TOKEN` 与 `LEGACY_CONNECTOR_ID`；未绑定实例的旧 token 不会被接受。
 - MCP agent：`AGENT_TOKEN` bearer。
-- `CONNECTOR_TOKENS`、`CONNECTOR_TOKEN`、`AGENT_TOKEN`、`OIDC_CLIENT_SECRET` 和 `SESSION_SECRET` 都必须作为 Worker secrets 注入，源码和日志中不保存。
+- Provider 接口：`PROVIDER_TOKEN` bearer，见下节「Provider 接口」。
+- `CONNECTOR_TOKENS`、`CONNECTOR_TOKEN`、`AGENT_TOKEN`、`PROVIDER_TOKEN`、`OIDC_CLIENT_SECRET` 和 `SESSION_SECRET` 都必须作为 Worker secrets 注入，源码和日志中不保存。
 - 会话默认不可信，只有显式策略才能赋予 agent 项目、动作和回复范围。
+
+## Provider 接口
+
+供另一个系统像接入模型网关那样接入消息中心：一个基础 URL 加一个密钥，列出背后的接入实例，增量读取全部消息，并发送已由调用方主人批准的回复。它与 Agent MCP 队列不同：没有 listen/claim/consume 和租约，读取是只读的消息流，发送是直接发出，回复可以在数小时后才发生。
+
+- 鉴权：Worker secret `PROVIDER_TOKEN`（至少 32 个字符），每个请求带 `Authorization: Bearer <PROVIDER_TOKEN>`，用常量时间比较。secret 缺失、过短或 bearer 不符一律返回 401 `{"error":"unauthorized"}`（失败关闭）。用 `pnpm dlx wrangler secret put PROVIDER_TOKEN --config wrangler.local.jsonc` 写入，不要放入 `vars`、仓库、命令参数或日志。
+- 路径：`/api/provider/...`，也可带站点前缀，如 `https://host/messages/api/provider/sources`。只有 `agent_access` 不是 `none` 的接入实例可见，`none` 的实例没有来源、消息，也不能发送。
+- `GET /api/provider/sources` 返回 `{"sources":[{id, kind, channelLabel, accountLabel, displayName, state, capabilities, agentAccess, lastSeenAt}]}`，按 kind、显示名排序；`state` 与 `connector_status` 相同（`online`、`busy`、`fault`、`offline`）。
+- `GET /api/provider/messages?after=<seq>&limit=<1..200>&background=<0|1>` 返回 `{"messages":[...],"next":<seq>,"more":<bool>}`。`seq` 是 `messages` 的 SQLite `rowid`，单调递增；`after` 默认 0，`limit` 默认 100，参数非法返回 400。`next` 是本页最后一条的 `seq`（没有消息时等于 `after`），调用方保存它作下次的 `after`；`more` 表示后面还有。默认只含 `queue_class=immediate`，`background=1` 时同时含 `background`；已过滤消息和系统提示不返回。每条消息：`seq`、`id`、`source{id,kind,channelLabel}`、`conversation{id,externalId,title,type:direct|group}`、`direction`（`in` 或 `out`）、`sender{id,name}`、`text`、`contentType`、`occurredAt`（ISO）、`deliveryState`、`queueClass`、`trigger`（`direct`、`mention`、`explicit_request` 或 `null`，出站为 `null`）、`mentioned`、`authorRole`（`contact`、`owner`、`agent`，与收件箱一致）、`attachments[{id,fileName,mimeType,sizeBytes}]`。已撤回的消息 `text` 为空且不带附件。
+- `POST /api/provider/send` 请求体 `{"conversationId","text"(1..20000 字符),"clientRequestId","replyToMessageId"?}`，成功返回 `{"ok":true,"messageId","commandId","state","deliveryState"}`。`clientRequestId` 是幂等键，同一键、同一内容的重试返回原结果，内容不同返回 409 `idempotency_key_conflict`。会话不存在返回 404，实例 `agent_access` 为 `none` 或不支持 `send_text` 返回 403，请求体无效返回 400，错误体为 `{"error":"..."}`。该发送由调用方主人批准，不套用 Agent 会话策略（信任层级和 `allowedActions`），以 `provider:iris` 记为主人发送（`owner_activity` 计入），并写入审计日志；`replyToMessageId` 必须属于该会话，目前只有邮件实例按它作回复目标，其他实例忽略。
 
 ## Agent 消息触发
 

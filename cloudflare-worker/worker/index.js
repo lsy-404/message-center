@@ -186,7 +186,8 @@ async function hasRole(request, env, role) {
   if (role === "connector" && env.CONNECTOR_TOKENS !== undefined && env.CONNECTOR_TOKENS !== null) {
     return false;
   }
-  const expected = role === "connector" ? env.CONNECTOR_TOKEN : role === "agent" ? env.AGENT_TOKEN : null;
+  const expected = role === "connector" ? env.CONNECTOR_TOKEN : role === "agent" ? env.AGENT_TOKEN
+    : role === "provider" ? env.PROVIDER_TOKEN : null;
   return typeof expected === "string" && expected.length >= 32 && await secureEqual(bearer(request), expected);
 }
 
@@ -4473,6 +4474,129 @@ async function downloadMailAttachment(env, messageId, index) {
   }});
 }
 
+const PROVIDER_TRIGGERS = new Set(["direct", "mention", "explicit_request"]);
+
+function providerError(code, status) { return json({ error: code }, status); }
+
+async function providerSources(env) {
+  const rows = await env.DB.prepare(
+    "SELECT * FROM connector_instances WHERE agent_access != 'none' ORDER BY kind, display_name").all();
+  const live = await liveSignals(env);
+  return { sources: (rows.results || []).map((row) => ({ id: row.id, kind: row.kind,
+    channelLabel: row.channel_label || row.kind, accountLabel: row.account_label, displayName: row.display_name,
+    state: liveState(row, live), capabilities: safeJson(row.capabilities_json, []),
+    agentAccess: row.agent_access, lastSeenAt: row.last_seen_at })) };
+}
+
+async function providerMessages(env, params) {
+  const afterValue = params.get("after");
+  const limitValue = params.get("limit");
+  const after = afterValue === null || afterValue === "" ? 0 : Number(afterValue);
+  const limit = limitValue === null || limitValue === "" ? 100 : Number(limitValue);
+  if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200 ||
+      !new Set([null, "", "0", "1"]).has(params.get("background"))) return null;
+  const classes = params.get("background") === "1" ? "('immediate', 'background')" : "('immediate')";
+  const result = await env.DB.prepare(`
+    SELECT m.rowid AS seq, m.*, c.title AS conversation_title, c.external_id AS conversation_external_id,
+      k.kind AS connector_kind, k.channel_label AS connector_channel_label
+    FROM messages m
+    JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = m.connector_id
+    WHERE m.rowid > ? AND k.agent_access != 'none' AND m.queue_class IN ${classes}
+      AND COALESCE(json_extract(m.metadata_json, '$.presentation'), '') != 'system'
+    ORDER BY m.rowid LIMIT ?
+  `).bind(after, limit + 1).all();
+  const rows = result.results || [];
+  const more = rows.length > limit;
+  const page = more ? rows.slice(0, limit) : rows;
+  const files = new Map();
+  if (page.length) {
+    const attachments = await env.DB.prepare(`
+      SELECT id, message_id, file_name, mime_type, size_bytes FROM attachments
+      WHERE message_id IN (${page.map(() => "?").join(",")}) ORDER BY created_at
+    `).bind(...page.map((row) => row.id)).all();
+    for (const row of attachments.results || []) {
+      const list = files.get(row.message_id) || [];
+      list.push({ id: row.id, fileName: row.file_name, mimeType: row.mime_type, sizeBytes: row.size_bytes });
+      files.set(row.message_id, list);
+    }
+  }
+  const messages = page.map((row) => {
+    const metadata = safeJson(row.metadata_json, {});
+    const inbound = row.direction === "inbound";
+    const conversationType = metadata.conversationType === "group" ? "group" : "direct";
+    const trigger = inbound && PROVIDER_TRIGGERS.has(metadata.trigger) ? metadata.trigger : null;
+    const recalled = row.delivery_state === "recalled";
+    return {
+      seq: row.seq, id: row.id,
+      source: { id: row.connector_id, kind: row.connector_kind, channelLabel: row.connector_channel_label || row.connector_kind },
+      conversation: { id: row.conversation_id, externalId: row.conversation_external_id,
+        title: row.conversation_title, type: conversationType },
+      direction: inbound ? "in" : "out",
+      sender: { id: row.sender_id, name: row.sender_name },
+      text: recalled ? "" : row.body, contentType: row.content_type, occurredAt: row.occurred_at,
+      deliveryState: row.delivery_state, queueClass: row.queue_class, trigger,
+      mentioned: inbound && conversationType === "group" && trigger === "mention" && metadata.mentioned !== false,
+      authorRole: inbound ? "contact" : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
+      attachments: recalled ? [] : files.get(row.id) || [],
+    };
+  });
+  return { messages, next: page.length ? page[page.length - 1].seq : after, more };
+}
+
+async function providerSend(request, env) {
+  let body;
+  try { body = await readJson(request, 64 * 1024); } catch { return providerError("invalid_request", 400); }
+  const conversationId = body?.conversationId;
+  const clientRequestId = body?.clientRequestId;
+  const sendText = body?.text;
+  const replyToMessageId = body?.replyToMessageId;
+  if (!validId(conversationId) || !validId(clientRequestId) || typeof sendText !== "string" ||
+      !sendText.trim() || sendText.length > 20_000 ||
+      (replyToMessageId !== undefined && replyToMessageId !== null && !validId(replyToMessageId))) {
+    return providerError("invalid_request", 400);
+  }
+  const conversation = await env.DB.prepare(`
+    SELECT k.agent_access, k.capabilities_json, k.kind FROM conversations c
+    JOIN connector_instances k ON k.id = c.connector_id WHERE c.id = ?
+  `).bind(conversationId).first();
+  if (!conversation) return providerError("conversation_not_found", 404);
+  if (conversation.agent_access === "none") return providerError("source_not_accessible", 403);
+  if (!capabilitySet(conversation).has("send_text")) return providerError("connector_text_send_not_supported", 403);
+  if (replyToMessageId) {
+    const target = await env.DB.prepare("SELECT 1 AS found FROM messages WHERE id = ? AND conversation_id = ?")
+      .bind(replyToMessageId, conversationId).first();
+    if (!target) return providerError("reply_target_not_found", 404);
+  }
+  try {
+    const result = await queueOutbound(env, { conversationId, body: sendText, attachmentIds: [],
+      userId: "provider:iris", userName: "IRIS", idempotencyKey: clientRequestId,
+      ...(conversation.kind === "email" ? { replyToMessageId } : {}) });
+    const message = await env.DB.prepare("SELECT delivery_state FROM messages WHERE id = ?").bind(result.messageId).first();
+    try {
+      await audit(env, "provider:iris", "provider_send", result.messageId, { conversationId, commandId: result.commandId });
+    } catch (error) {
+      console.error(JSON.stringify({ event: "audit_write_failed", action: "provider_send",
+        message: error instanceof Error ? error.message : String(error) }));
+    }
+    return json({ ok: true, ...result, deliveryState: message?.delivery_state || result.state });
+  } catch (caught) {
+    const message = caught instanceof Error ? caught.message : String(caught);
+    return providerError(message, statusForError(message));
+  }
+}
+
+async function providerRoute(request, env, url) {
+  if (!await hasRole(request, env, "provider")) return providerError("unauthorized", 401);
+  if (url.pathname === "/api/provider/sources" && request.method === "GET") return json(await providerSources(env));
+  if (url.pathname === "/api/provider/messages" && request.method === "GET") {
+    const page = await providerMessages(env, url.searchParams);
+    return page ? json(page) : providerError("invalid_request", 400);
+  }
+  if (url.pathname === "/api/provider/send" && request.method === "POST") return providerSend(request, env);
+  return providerError("not_found", 404);
+}
+
 export { CommandSignal } from "./command-signal.js";
 
 const LEGACY_PAGES = new Set(["/", "/app", "/index.html", "/login"]);
@@ -4516,6 +4640,7 @@ export default {
       if (url.pathname === "/signed-out" && request.method === "GET") return authenticationPage("已退出 Message Center。再次访问需要登录。");
       if (url.pathname === "/api/auth/callback" && request.method === "GET") return authenticationResult(await completeOidcLogin(request, env));
       if (url.pathname === "/api/auth/logout" && request.method === "POST") return await logoutOidc(request, env);
+      if (url.pathname.startsWith("/api/provider/")) return await providerRoute(request, env, url);
       if (url.pathname === "/mcp") {
         if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
         return await mcp(request, env);
