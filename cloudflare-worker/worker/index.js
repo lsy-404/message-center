@@ -2014,6 +2014,104 @@ async function markAllRead(request, env) {
   return json({ ok: true });
 }
 
+const THREAD_PAGE_SIZE = 300;
+const THREAD_HISTORY_PAGE_SIZE = 100;
+
+async function readThreadMessages(env, scope, { before = "", limit = THREAD_PAGE_SIZE } = {}) {
+  const where = `${scope.sql} AND queue_class != 'filtered'${before
+    ? " AND (occurred_at, created_at, id) < (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)" : ""}`;
+  const binds = before ? [scope.value, before] : [scope.value];
+  const messageResult = await env.DB.prepare(`
+      SELECT m.*, a.sha256 AS sender_avatar_sha256, q.state AS agent_state,
+        k.kind AS connector_kind, k.channel_label AS connector_channel_label,
+        k.account_label AS connector_account, k.mode AS connector_mode,
+        k.capabilities_json AS connector_capabilities_json,
+        CASE WHEN m.direction = 'outbound' AND m.delivery_state = 'delivered' THEN (
+          SELECT MAX(s.completed_at) FROM commands s WHERE s.message_id = m.id
+            AND s.kind IN ('send_text', 'send_message_with_files') AND s.state = 'completed'
+        ) END AS sent_at FROM (
+      SELECT * FROM messages WHERE ${where}
+      ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ${limit + 1}
+    ) m LEFT JOIN sender_avatars a
+      ON a.connector_id = m.connector_id AND a.sender_id = m.sender_id
+    LEFT JOIN agent_queue q ON q.message_id = m.id
+    LEFT JOIN connector_instances k ON k.id = m.connector_id
+    ORDER BY m.occurred_at ASC, m.created_at ASC, m.id ASC
+  `).bind(...binds).all();
+  const rows = messageResult.results || [];
+  const hasMore = rows.length > limit;
+  if (hasMore) rows.shift();
+  const ids = rows.map((row) => row.id);
+  const attachmentMap = new Map();
+  if (ids.length) {
+    const files = await env.DB.prepare(`
+      SELECT id, message_id, external_id, file_name, mime_type, size_bytes, sha256, state, object_key
+      FROM attachments
+      WHERE message_id IN (
+        SELECT id FROM messages WHERE ${where}
+        ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ${limit + 1}
+      )
+      ORDER BY created_at
+    `).bind(...binds).all();
+    for (const row of files.results || []) {
+      const list = attachmentMap.get(row.message_id) || [];
+      list.push({ id: row.id, externalId: row.external_id, fileName: row.file_name, mimeType: row.mime_type, sizeBytes: row.size_bytes,
+        sha256: row.sha256, state: row.state, downloadable: Boolean(row.object_key) });
+      attachmentMap.set(row.message_id, list);
+    }
+  }
+  const messages = rows.map((row) => {
+    const attachments = attachmentMap.get(row.id) || [];
+    const metadata = safeJson(row.metadata_json, {});
+    const metadataAttachments = new Map((Array.isArray(metadata.attachments) ? metadata.attachments : [])
+      .map((attachment) => [String(attachment?.externalId || ""), attachment]));
+    const displayedAttachments = attachments.map((attachment) => {
+      const stored = metadataAttachments.get(attachment.externalId);
+      const { externalId, ...publicAttachment } = attachment;
+      return stored?.presentation === "sticker" && attachment.mimeType?.startsWith("image/")
+        ? { ...publicAttachment, presentation: "sticker" } : publicAttachment;
+    });
+    const reply = normalizedReplyPreview(metadata.reply);
+    const verifiedSystemPresentation = (row.connector_kind === "qq" || row.connector_kind === "wechat") &&
+      row.direction === "inbound" &&
+      metadata.presentation === "system" && row.content_type === "text" && String(row.body || "").trim().length > 0 &&
+      attachments.length === 0;
+    const recalled = row.delivery_state === "recalled";
+    const recallUntil = recallDeadline(row);
+    return {
+      id: row.id, conversationId: row.conversation_id, direction: row.direction,
+      connectorId: row.connector_id, accountLabel: row.connector_account,
+      channelLabel: row.connector_channel_label || row.connector_kind,
+      senderName: row.sender_name, body: recalled ? "" : row.body, contentType: row.content_type,
+      senderAvatarPath: row.sender_avatar_sha256
+        ? `${BASE_PATH}/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
+      deliveryState: row.delivery_state, queueClass: row.queue_class, occurredAt: row.occurred_at,
+      authorRole: row.direction !== "outbound" ? "contact"
+        : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
+      agentRead: row.agent_state ? row.agent_state !== "pending" : null,
+      attachments: recalled ? [] : displayedAttachments,
+      ...(row.direction === "outbound" && row.delivery_state === "queued" ? { recallable: true } : {}),
+      ...(recallUntil ? { recallUntil } : {}),
+      ...(metadata.recallError && row.delivery_state === "delivered" ? { recallError: String(metadata.recallError) } : {}),
+      ...(clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
+      ...(reply ? { reply } : {}),
+      ...(row.direction === "outbound" && row.delivery_state === "failed" && row.created_by &&
+        !String(row.created_by).startsWith("agent:") && row.connector_kind !== "email" ? { retryable: true } : {}),
+      ...(verifiedSystemPresentation ? { presentation: "system" } : {}),
+    };
+  });
+  return { messages, hasMore };
+}
+
+async function readOlderMessages(env, conversationId, contactId, before) {
+  const contact = contactId ? (await readContacts(env)).find((item) => item.id === contactId) : null;
+  if (!before || !(contact || conversationId)) return { messages: [], hasMore: false };
+  const scope = contact
+    ? { sql: "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)", value: contact.id }
+    : { sql: "conversation_id = ?", value: conversationId };
+  return readThreadMessages(env, scope, { before, limit: THREAD_HISTORY_PAGE_SIZE });
+}
+
 async function readInbox(env, selectedConversationId, selectedContactId) {
   const connectorsResult = await env.DB.prepare(`
     SELECT * FROM connector_instances ORDER BY kind, display_name
@@ -2071,85 +2169,8 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
   const scope = contact
     ? { sql: "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)", value: contact.id }
     : { sql: "conversation_id = ?", value: selected };
-  let messages = [];
-  if (selected) {
-    const messageResult = await env.DB.prepare(`
-        SELECT m.*, a.sha256 AS sender_avatar_sha256, q.state AS agent_state,
-          k.kind AS connector_kind, k.channel_label AS connector_channel_label,
-          k.account_label AS connector_account, k.mode AS connector_mode,
-          k.capabilities_json AS connector_capabilities_json,
-          CASE WHEN m.direction = 'outbound' AND m.delivery_state = 'delivered' THEN (
-            SELECT MAX(s.completed_at) FROM commands s WHERE s.message_id = m.id
-              AND s.kind IN ('send_text', 'send_message_with_files') AND s.state = 'completed'
-          ) END AS sent_at FROM (
-        SELECT * FROM messages WHERE ${scope.sql} AND queue_class != 'filtered'
-        ORDER BY occurred_at DESC, created_at DESC LIMIT 300
-      ) m LEFT JOIN sender_avatars a
-        ON a.connector_id = m.connector_id AND a.sender_id = m.sender_id
-      LEFT JOIN agent_queue q ON q.message_id = m.id
-      LEFT JOIN connector_instances k ON k.id = m.connector_id
-      ORDER BY m.occurred_at ASC, m.created_at ASC
-    `).bind(scope.value).all();
-    const ids = (messageResult.results || []).map((row) => row.id);
-    const attachmentMap = new Map();
-    if (ids.length) {
-      const files = await env.DB.prepare(`
-        SELECT id, message_id, external_id, file_name, mime_type, size_bytes, sha256, state, object_key
-        FROM attachments
-        WHERE message_id IN (
-          SELECT id FROM messages WHERE ${scope.sql} AND queue_class != 'filtered'
-          ORDER BY occurred_at DESC, created_at DESC LIMIT 300
-        )
-        ORDER BY created_at
-      `).bind(scope.value).all();
-      for (const row of files.results || []) {
-        const list = attachmentMap.get(row.message_id) || [];
-        list.push({ id: row.id, externalId: row.external_id, fileName: row.file_name, mimeType: row.mime_type, sizeBytes: row.size_bytes,
-          sha256: row.sha256, state: row.state, downloadable: Boolean(row.object_key) });
-        attachmentMap.set(row.message_id, list);
-      }
-    }
-    messages = (messageResult.results || []).map((row) => {
-      const attachments = attachmentMap.get(row.id) || [];
-      const metadata = safeJson(row.metadata_json, {});
-      const metadataAttachments = new Map((Array.isArray(metadata.attachments) ? metadata.attachments : [])
-        .map((attachment) => [String(attachment?.externalId || ""), attachment]));
-      const displayedAttachments = attachments.map((attachment) => {
-        const stored = metadataAttachments.get(attachment.externalId);
-        const { externalId, ...publicAttachment } = attachment;
-        return stored?.presentation === "sticker" && attachment.mimeType?.startsWith("image/")
-          ? { ...publicAttachment, presentation: "sticker" } : publicAttachment;
-      });
-      const reply = normalizedReplyPreview(metadata.reply);
-      const verifiedSystemPresentation = (row.connector_kind === "qq" || row.connector_kind === "wechat") &&
-        row.direction === "inbound" &&
-        metadata.presentation === "system" && row.content_type === "text" && String(row.body || "").trim().length > 0 &&
-        attachments.length === 0;
-      const recalled = row.delivery_state === "recalled";
-      const recallUntil = recallDeadline(row);
-      return {
-        id: row.id, conversationId: row.conversation_id, direction: row.direction,
-        connectorId: row.connector_id, accountLabel: row.connector_account,
-        channelLabel: row.connector_channel_label || row.connector_kind,
-        senderName: row.sender_name, body: recalled ? "" : row.body, contentType: row.content_type,
-        senderAvatarPath: row.sender_avatar_sha256
-          ? `${BASE_PATH}/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
-        deliveryState: row.delivery_state, queueClass: row.queue_class, occurredAt: row.occurred_at,
-        authorRole: row.direction !== "outbound" ? "contact"
-          : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
-        agentRead: row.agent_state ? row.agent_state !== "pending" : null,
-        attachments: recalled ? [] : displayedAttachments,
-        ...(row.direction === "outbound" && row.delivery_state === "queued" ? { recallable: true } : {}),
-        ...(recallUntil ? { recallUntil } : {}),
-        ...(metadata.recallError && row.delivery_state === "delivered" ? { recallError: String(metadata.recallError) } : {}),
-        ...(clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
-        ...(reply ? { reply } : {}),
-        ...(row.direction === "outbound" && row.delivery_state === "failed" && row.created_by &&
-          !String(row.created_by).startsWith("agent:") && row.connector_kind !== "email" ? { retryable: true } : {}),
-        ...(verifiedSystemPresentation ? { presentation: "system" } : {}),
-      };
-    });
-  }
+  const { messages, hasMore: hasMoreMessages } = selected
+    ? await readThreadMessages(env, scope) : { messages: [], hasMore: false };
   const selectedConversation = conversations.find((item) => item.id === selected);
   let members = [];
   if (selectedConversation?.conversationType === "group" &&
@@ -2162,7 +2183,7 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     members = (memberRows.results || []).map((row) => row.sender_name);
   }
   const filteredTotal = await env.DB.prepare("SELECT COUNT(*) AS total FROM messages WHERE queue_class = 'filtered'").first();
-  return { connectors, conversations, contacts, messages, members, selectedConversationId: selected,
+  return { connectors, conversations, contacts, messages, hasMoreMessages, members, selectedConversationId: selected,
     filteredCount: count(filteredTotal?.total) };
 }
 
@@ -4826,6 +4847,10 @@ export default {
       }
       if (url.pathname === "/api/inbox" && request.method === "GET") {
         return json({ ok: true, ...(await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"))) });
+      }
+      if (url.pathname === "/api/messages" && request.method === "GET") {
+        return json({ ok: true, ...(await readOlderMessages(env, url.searchParams.get("conversationId"),
+          url.searchParams.get("contactId"), url.searchParams.get("before"))) });
       }
       if (url.pathname === "/api/filtered" && request.method === "GET") {
         return json({ ok: true, messages: await readFilteredMessages(env) });

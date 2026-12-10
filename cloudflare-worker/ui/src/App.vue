@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useVirtualizer } from '@tanstack/vue-virtual'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue'
 import AppIcon from './AppIcon.vue'
@@ -187,6 +188,7 @@ type Snapshot = {
   conversations: Conversation[]
   contacts: Contact[]
   messages: Message[]
+  hasMoreMessages: boolean
   members: string[]
   selectedConversationId: string | null
   filteredCount: number
@@ -200,14 +202,7 @@ type AvatarRetryState = {
   phase: 'failed' | 'loading' | 'loaded'
 }
 
-type MessageScrollState = {
-  nearBottom: boolean
-  scrollTop: number
-  anchorMessageId: string | null
-  anchorOffset: number
-}
-
-const emptySnapshot = (): Snapshot => ({ connectors: [], conversations: [], contacts: [], messages: [], members: [], selectedConversationId: null, filteredCount: 0 })
+const emptySnapshot = (): Snapshot => ({ connectors: [], conversations: [], contacts: [], messages: [], hasMoreMessages: false, members: [], selectedConversationId: null, filteredCount: 0 })
 const snapshot = ref<Snapshot>(emptySnapshot())
 const initialConversationId = new URLSearchParams(window.location.search).get('conversation') || ''
 const selectedId = ref(initialConversationId)
@@ -249,6 +244,9 @@ const liveSignal = createLiveSignal(() => { if (refreshAllowed()) refreshLoop?.w
 let toastTimer: number | undefined
 let clockTimer: number | undefined
 let pendingScrollToBottomId: string | null = null
+let threadScopeKey = ''
+let historyPrefetchReady = false
+const historyLoading = ref(false)
 const draftCache = new Map<string, string>()
 const stagedCache = new Map<string, StagedAttachment[]>()
 const sendingConversationIds = ref(new Set<string>())
@@ -486,7 +484,7 @@ watch([activeFilter, activeConnectorId, conversationSearch, unreadOnly, conversa
 
 const threadEntries = computed(() => buildThreadEntries(snapshot.value.messages, nowTick.value))
 
-const threadRows = computed(() => threadEntries.value.map((entry) => {
+function threadRow(entry: (typeof threadEntries.value)[number]) {
   if (entry.kind === 'day') return entry
   const blocks = parseMessageBody(messageBody(entry.message)).filter((block) =>
     !entry.message.reply || block.type !== 'quote' || block.author || block.text,
@@ -508,7 +506,33 @@ const threadRows = computed(() => threadEntries.value.map((entry) => {
     systemPresentation: explicitSystemText ? 'system' : solo?.type === 'notice' ? 'notice' : '',
     bare: solo?.type === 'card' || solo?.type === 'money',
   }
+}
+
+const messageScrollEl = ref<HTMLElement | null>(null)
+const THREAD_PADDING_START = 20
+const THREAD_PADDING_END = 24
+const HISTORY_PREFETCH_DISTANCE = 15
+const threadVirtualizer = useVirtualizer(computed(() => ({
+  count: threadEntries.value.length,
+  getScrollElement: () => messageScrollEl.value,
+  getItemKey: (index: number) => threadEntries.value[index]?.key ?? index,
+  estimateSize: () => 120,
+  overscan: 8,
+  paddingStart: THREAD_PADDING_START,
+  paddingEnd: THREAD_PADDING_END,
+  anchorTo: 'end' as const,
+  followOnAppend: true,
+  scrollEndThreshold: 80,
+})))
+const virtualThreadRows = computed(() => threadVirtualizer.value.getVirtualItems().flatMap((item) => {
+  const entry = threadEntries.value[item.index]
+  return entry ? [{ key: item.key, index: item.index, start: item.start, row: threadRow(entry) }] : []
 }))
+const threadTotalSize = computed(() => threadVirtualizer.value.getTotalSize())
+
+function measureThreadRow(element: unknown) {
+  threadVirtualizer.value.measureElement(element as Element | null)
+}
 
 const hasKnownConversationActivity = computed(() => Boolean(
   selectedConversation.value?.lastMessageAt || selectedConversation.value?.lastMessagePreview?.trim(),
@@ -693,32 +717,6 @@ function conversationPreview(conversation: ConversationListItem) {
   const preview = previewText(conversation.lastMessagePreview)
   if (preview) return preview
   return conversation.lastMessageAt ? '最近消息尚未同步' : '暂无消息'
-}
-
-function captureMessageScroll(thread: HTMLElement): MessageScrollState {
-  const bounds = thread.getBoundingClientRect()
-  const anchor = [...thread.querySelectorAll<HTMLElement>('.message-row')]
-    .find((row) => row.getBoundingClientRect().bottom > bounds.top + 1)
-  return {
-    nearBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80,
-    scrollTop: thread.scrollTop,
-    anchorMessageId: anchor?.dataset.messageId || null,
-    anchorOffset: anchor ? anchor.getBoundingClientRect().top - bounds.top : 0,
-  }
-}
-
-function restoreMessageScroll(thread: HTMLElement, state: MessageScrollState | null) {
-  if (!state) return
-  const anchor = state.anchorMessageId
-    ? [...thread.querySelectorAll<HTMLElement>('.message-row')]
-      .find((row) => row.dataset.messageId === state.anchorMessageId)
-    : null
-  if (anchor) {
-    const nextOffset = anchor.getBoundingClientRect().top - thread.getBoundingClientRect().top
-    thread.scrollTop += nextOffset - state.anchorOffset
-    return
-  }
-  thread.scrollTop = Math.min(state.scrollTop, Math.max(0, thread.scrollHeight - thread.clientHeight))
 }
 
 function formatBytes(value?: number | null) {
@@ -1130,15 +1128,26 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
         ? selectedConversationId : ''
       if (reloadConversationId || !selectedConversationId) { body.messages = []; body.members = [] }
     }
-    const priorThread = document.querySelector<HTMLElement>('.message-scroll')
     const priorSelectedId = selectedId.value
-    const scrollState = priorThread ? captureMessageScroll(priorThread) : null
     const nextSelectedId = body.selectedConversationId || ''
     const selectionChanged = nextSelectedId !== priorSelectedId
     if (selectionChanged) {
       storeComposer()
       selectedId.value = nextSelectedId
       restoreComposer(nextSelectedId)
+    }
+    const scopeKey = `${selectedContactId.value}|${nextSelectedId}`
+    const priorMessages = snapshot.value.messages
+    const sameThread = threadScopeKey === scopeKey && priorMessages.length > 0 && body.messages.length > 0
+    if (sameThread) {
+      const oldest = body.messages[0]
+      const overlap = priorMessages.findIndex((message) => message.id === oldest.id)
+      const older = overlap >= 0 ? priorMessages.slice(0, overlap)
+        : priorMessages.filter((message) => message.occurredAt < oldest.occurredAt)
+      if (older.length) {
+        body.messages = [...older, ...body.messages]
+        body.hasMoreMessages = snapshot.value.hasMoreMessages
+      }
     }
     const currentImageKeys = new Set(body.messages.flatMap((message) =>
       message.attachments.filter(isImage).map((file) => `${message.id}:${file.id}`),
@@ -1153,20 +1162,18 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       return
     }
     snapshot.value = body
+    threadScopeKey = scopeKey
     await nextTick()
     if (!inboxReads.isActive(request)) return
     if (reloadConversationId) {
       void load(reloadConversationId, true)
       return
     }
-    const thread = document.querySelector<HTMLElement>('.message-scroll')
     const shouldForceScroll = forceScrollToBottom || pendingScrollToBottomId === nextSelectedId
-    if (thread) {
-      if (!silent || selectionChanged || shouldForceScroll || scrollState?.nearBottom !== false) {
-        thread.scrollTop = thread.scrollHeight
-      } else {
-        restoreMessageScroll(thread, scrollState)
-      }
+    if (!sameThread || selectionChanged || shouldForceScroll) {
+      historyPrefetchReady = false
+      threadVirtualizer.value.scrollToEnd()
+      window.requestAnimationFrame(() => { historyPrefetchReady = true; prefetchHistory() })
     }
     if (shouldForceScroll && pendingScrollToBottomId === nextSelectedId) pendingScrollToBottomId = null
   } catch (error) {
@@ -1186,6 +1193,40 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
   }
 }
 
+async function loadOlderMessages() {
+  const first = snapshot.value.messages[0]
+  if (!first || historyLoading.value || !snapshot.value.hasMoreMessages || document.hidden || !navigator.onLine) return
+  const scopeKey = threadScopeKey
+  const query = new URLSearchParams({ conversationId: selectedId.value, before: first.id })
+  if (selectedContactId.value) query.set('contactId', selectedContactId.value)
+  historyLoading.value = true
+  try {
+    const body = await api<{ messages: Message[]; hasMore: boolean }>(`/api/messages?${query}`)
+    if (threadScopeKey !== scopeKey || `${selectedContactId.value}|${selectedId.value}` !== scopeKey) return
+    const known = new Set(snapshot.value.messages.map((message) => message.id))
+    const older = body.messages.filter((message) => !known.has(message.id))
+    snapshot.value = {
+      ...snapshot.value,
+      messages: [...older, ...snapshot.value.messages],
+      hasMoreMessages: body.hasMore && body.messages.length > 0,
+    }
+  } catch {
+    // The next scroll near the top retries.
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+function prefetchHistory() {
+  const startIndex = threadVirtualizer.value.range?.startIndex ?? Infinity
+  if (historyPrefetchReady && startIndex <= HISTORY_PREFETCH_DISTANCE) void loadOlderMessages()
+}
+
+watch(
+  () => [threadVirtualizer.value.range?.startIndex, snapshot.value.hasMoreMessages, historyLoading.value],
+  prefetchHistory,
+)
+
 async function selectConversation(conversation: Conversation, openMobileThread = true, contactId = '') {
   const folder = contactId ? null : conversationFolderOf(conversation)
   if (folder && folderScopeKinds.value.includes(folder.scopeKind) && !conversationListPath.value.length) {
@@ -1204,6 +1245,7 @@ async function selectConversation(conversation: Conversation, openMobileThread =
   loadedAttachmentImages.value = new Set()
   detailLoading.value = true
   snapshot.value.messages = []
+  snapshot.value.hasMoreMessages = false
   try {
     await load(conversation.id)
   } catch (error) {
@@ -1290,6 +1332,7 @@ function applyConversationSelection(conversations: Conversation[]) {
     selectedId.value = ''
     restoreComposer('')
     snapshot.value.messages = []
+    snapshot.value.hasMoreMessages = false
     detailLoading.value = false
   }
 }
@@ -3162,8 +3205,16 @@ onUnmounted(() => {
           </template>
         </section>
 
-        <div class="message-scroll" :class="{ busy: detailLoading }" role="log" aria-label="消息记录" :aria-busy="detailLoading">
-          <template v-for="entry in threadRows" :key="entry.key">
+        <div ref="messageScrollEl" class="message-scroll" :class="{ busy: detailLoading }" role="log" aria-label="消息记录" :aria-busy="detailLoading">
+          <div class="thread-virtual" :style="{ height: `${threadTotalSize}px` }">
+          <div
+            v-for="{ key, index, start, row: entry } in virtualThreadRows"
+            :key="String(key)"
+            :ref="measureThreadRow"
+            class="thread-item"
+            :data-index="index"
+            :style="{ transform: `translateY(${start}px)` }"
+          >
             <div v-if="entry.kind === 'day'" class="day-divider">
               <time :datetime="entry.dateTime">{{ entry.label }}</time>
             </div>
@@ -3329,7 +3380,8 @@ onUnmounted(() => {
                 </p>
               </div>
             </article>
-          </template>
+          </div>
+          </div>
 
           <div v-if="!snapshot.messages.length && !detailLoading" class="empty-state thread-empty">
             <span class="empty-glyph"><AppIcon name="chat" :size="22" /></span>

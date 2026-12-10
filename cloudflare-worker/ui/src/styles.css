@@ -641,12 +641,15 @@ button { color: inherit; }
 .message-scroll {
   position: relative;
   min-height: 0;
-  padding: 20px clamp(16px, 4vw, 56px) 24px;
+  padding: 0 clamp(16px, 4vw, 56px);
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
 }
 .message-scroll.busy { min-height: 180px; }
+.thread-virtual { position: relative; width: 100%; }
+.thread-item { position: absolute; top: 0; left: 0; width: 100%; }
 
 .day-divider { display: flex; justify-content: center; margin: 6px 0 14px; }
 .day-divider time {
@@ -1205,7 +1208,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px sol
   .thread-header { flex-wrap: wrap; gap: 6px 10px; padding-inline: 10px 14px; }
   .thread-title { flex-basis: 120px; }
   .thread-avatar { width: 36px; height: 36px; }
-  .message-scroll { padding: 16px 14px 20px; }
+  .message-scroll { padding: 0 14px; }
   .message-row { max-width: 90%; }
   .message-block { max-width: calc(100% - 34px); }
   .message-avatar { width: 26px; height: 26px; flex-basis: 26px; margin-right: 6px; font-size: 9.5px; }
