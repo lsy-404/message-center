@@ -4572,8 +4572,8 @@ async function providerMessages(env, params) {
   if (page.length) {
     const attachments = await env.DB.prepare(`
       SELECT id, message_id, file_name, mime_type, size_bytes FROM attachments
-      WHERE message_id IN (${page.map(() => "?").join(",")}) ORDER BY created_at
-    `).bind(...page.map((row) => row.id)).all();
+      WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at
+    `).bind(JSON.stringify(page.map((row) => row.id))).all();
     for (const row of attachments.results || []) {
       const list = files.get(row.message_id) || [];
       list.push({ id: row.id, fileName: row.file_name, mimeType: row.mime_type, sizeBytes: row.size_bytes });
