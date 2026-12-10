@@ -1,4 +1,5 @@
 import PostalMime from "postal-mime";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { liveSignals, openCommandSignal, openOwnerSignal, signalAbort, signalCommand, signalOwner } from "./command-signal.js";
 import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } from "./message-filter.js";
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
@@ -10,7 +11,7 @@ import { availableImageRegions, prefetchMailImages, serveMailImage } from "./mai
 import { readMailSettings, saveMailSettings } from "./mail-settings.js";
 import { translateMailMessage } from "./mail-translate.js";
 import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
-import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findMailAccount, findMailPushAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, markMailDue, recordDiscoveredAlias, renewMailPush, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
+import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findGmailPushAccount, findMailAccount, findMailPushAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, markMailDue, recordDiscoveredAlias, renewMailPush, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -162,10 +163,16 @@ function trustedMediaMime(bytes) {
   return "";
 }
 
-const MAIL_PUSH_PATH = "/api/mail/push/outlook";
+const OUTLOOK_PUSH_PATH = "/api/mail/push/outlook";
+const GMAIL_PUSH_PATH = "/api/mail/push/gmail";
+
+function syncMailboxNow(env, ctx, id) {
+  ctx.waitUntil(markMailDue(env, id).then(() =>
+    syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw), id)));
+}
 
 /** Microsoft Graph's new-mail notifications: the subscription handshake, then a sync of each mailbox named. */
-async function receiveMailPush(request, env, ctx, url) {
+async function receiveOutlookPush(request, env, ctx, url) {
   const validation = url.searchParams.get("validationToken");
   if (validation !== null) {
     if (validation.length > 2048) return fail("invalid_validation_token", 400);
@@ -179,11 +186,35 @@ async function receiveMailPush(request, env, ctx, url) {
     const account = await findMailPushAccount(env, notification.subscriptionId);
     if (account?.push_secret && await secureEqual(account.push_secret, notification.clientState)) ids.add(account.id);
   }
-  for (const id of ids) {
-    ctx.waitUntil(markMailDue(env, id).then(() =>
-      syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw), id)));
-  }
+  for (const id of ids) syncMailboxNow(env, ctx, id);
   return new Response(null, { status: 202 });
+}
+
+const GOOGLE_KEYS = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
+
+/** A Pub/Sub push of a Gmail change, carrying Google's ID token for the push service account and this endpoint. */
+async function receiveGmailPush(request, env, ctx) {
+  const token = (request.headers.get("authorization") || "").match(/^Bearer ([A-Za-z0-9._-]+)$/)?.[1];
+  if (!token || !env.GMAIL_PUSH_SERVICE_ACCOUNT || !env.OIDC_REDIRECT_URI) return fail("unauthorized", 401);
+  try {
+    const { payload } = await jwtVerify(token, GOOGLE_KEYS, {
+      issuer: ["https://accounts.google.com", "accounts.google.com"],
+      audience: new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + GMAIL_PUSH_PATH,
+    });
+    if (payload.email !== env.GMAIL_PUSH_SERVICE_ACCOUNT || payload.email_verified !== true) return fail("unauthorized", 401);
+  } catch {
+    return fail("unauthorized", 401);
+  }
+  let address = "";
+  try {
+    const body = await readJson(request, 64 * 1024);
+    address = JSON.parse(atob(String(body?.message?.data || ""))).emailAddress;
+  } catch {
+    return new Response(null, { status: 204 });
+  }
+  const account = typeof address === "string" ? await findGmailPushAccount(env, address) : null;
+  if (account) syncMailboxNow(env, ctx, account.id);
+  return new Response(null, { status: 204 });
 }
 
 async function secureEqual(left, right) {
@@ -4637,7 +4668,10 @@ export default {
   async scheduled(controller, env, ctx) {
     if (controller?.cron === "* * * * *") {
       ctx.waitUntil(syncMailAccounts(env, (account, item, raw) => ingestAccountMail(env, ctx, account, item, raw)));
-      if (env.OIDC_REDIRECT_URI) ctx.waitUntil(renewMailPush(env, new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + MAIL_PUSH_PATH));
+      ctx.waitUntil(renewMailPush(env, {
+        outlookUrl: env.OIDC_REDIRECT_URI ? new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + OUTLOOK_PUSH_PATH : "",
+        topicName: env.GMAIL_PUSH_TOPIC || "",
+      }));
       return;
     }
     ctx.waitUntil(Promise.all([
@@ -4717,7 +4751,8 @@ export default {
       if (request.method === "GET" && PUBLIC_PWA_FILES.has(url.pathname)) return await pwaFileResponse(request, env, url.pathname);
 
       if (url.pathname === "/api/mail/loader") return await serveMailImage(request, env, ctx);
-      if (url.pathname === MAIL_PUSH_PATH && request.method === "POST") return await receiveMailPush(request, env, ctx, url);
+      if (url.pathname === OUTLOOK_PUSH_PATH && request.method === "POST") return await receiveOutlookPush(request, env, ctx, url);
+      if (url.pathname === GMAIL_PUSH_PATH && request.method === "POST") return await receiveGmailPush(request, env, ctx);
 
       const identity = await oidcIdentity(request, env, ctx);
       if (!identity && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html") && request.method === "GET") return redirect("/login");

@@ -98,7 +98,17 @@
 
 ## 接入 Gmail 和 Outlook
 
-管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每分钟同步新来信；一次同步连续读完积压的各页（单次最多约 3 分钟），每读完一页即保存游标。Outlook 另有 Graph 变更通知：Worker 为每个邮箱订阅收件箱的新邮件（`POST /subscriptions`，`changeType=created`，通知地址 `https://<站点域名>/messages/api/mail/push/outlook`，有效期 3 天，到期前一天续期，失败一小时后重试），收到通知后校验 `clientState` 并立即同步该邮箱，新邮件通常几秒内到达；通知地址按 Graph 的握手原样返回 `validationToken`。写邮件和回复均可选择该账户允许的发件地址；写新邮件需要至少一个已连接的邮箱。每封邮件发给一个收件人，只发送纯文本正文，不支持抄送、附件和定时发送。
+管理员在「接入管理」连接邮箱并授权。每个邮箱有独立连接；首次同步最近 30 天的收件箱，此后每分钟同步新来信；一次同步连续读完积压的各页（单次最多约 3 分钟），每读完一页即保存游标。写邮件和回复均可选择该账户允许的发件地址；写新邮件需要至少一个已连接的邮箱。每封邮件发给一个收件人，只发送纯文本正文，不支持抄送、附件和定时发送。
+
+Outlook 另有 Graph 变更通知：Worker 为每个邮箱订阅收件箱的新邮件（`POST /subscriptions`，`changeType=created`，通知地址 `https://<站点域名>/messages/api/mail/push/outlook`，有效期 3 天，到期前一天续期，失败一小时后重试），收到通知后校验 `clientState` 并立即同步该邮箱，新邮件通常几秒内到达；通知地址按 Graph 的握手原样返回 `validationToken`。Gmail 经 Cloud Pub/Sub 推送：Worker 每 6 天对每个 Gmail 邮箱调用 `users.watch`（收件箱，主题为 `GMAIL_PUSH_TOPIC`），Pub/Sub 推送订阅把变更 POST 到 `https://<站点域名>/messages/api/mail/push/gmail`，带以 `GMAIL_PUSH_SERVICE_ACCOUNT` 签发、受众为该地址的 Google ID 令牌；Worker 用 Google 公钥校验令牌、签发者、受众和服务账号后按通知里的邮箱地址立即同步。`GMAIL_PUSH_TOPIC` 与 `GMAIL_PUSH_SERVICE_ACCOUNT` 写在 `wrangler.local.jsonc` 的 `vars`，未设置时 Gmail 只按分钟同步。在 OAuth 客户端所在项目中设置（无需密钥）：
+
+```bash
+gcloud services enable pubsub.googleapis.com
+gcloud pubsub topics create gmail-push
+gcloud pubsub topics add-iam-policy-binding gmail-push --member=serviceAccount:gmail-api-push@system.gserviceaccount.com --role=roles/pubsub.publisher
+gcloud iam service-accounts create gmail-push
+gcloud pubsub subscriptions create gmail-push-worker --topic=gmail-push --ack-deadline=10 --push-endpoint=https://<站点域名>/messages/api/mail/push/gmail --push-auth-service-account=gmail-push@<项目>.iam.gserviceaccount.com --push-auth-token-audience=https://<站点域名>/messages/api/mail/push/gmail
+```
 
 - Gmail：在 Google Cloud 项目启用 Gmail API，创建 Web OAuth 客户端并登记站点回调 `https://<站点域名>/messages/api/mail/oauth/gmail/callback`。授权范围为 `gmail.readonly` 和 `gmail.send`。如果 OAuth 应用保持外部 Testing 状态，Google 的刷新令牌通常七天到期，届时需要重新授权。
 - Outlook：在 Microsoft Entra 注册 Web 应用，选择支持个人 Microsoft 帐户的帐户类型和站点回调 `https://<站点域名>/messages/api/mail/oauth/outlook/callback`。授权范围为委派的 `User.Read`、`Mail.Read`、`Mail.Send` 和 `offline_access`。

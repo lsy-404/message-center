@@ -197,7 +197,7 @@ export const outlookMail = {
   },
 
   /** Graph change notifications for new inbox mail, renewing subscription `id` when it still exists. */
-  async subscribe(accessToken, { id, notificationUrl, clientState, expiresAt }) {
+  async subscribe(accessToken, { id, outlookUrl: notificationUrl, clientState, expiresAt }) {
     const expirationDateTime = new Date(expiresAt).toISOString();
     const headers = { ...bearer(accessToken), "content-type": "application/json" };
     let response;

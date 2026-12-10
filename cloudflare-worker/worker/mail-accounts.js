@@ -412,9 +412,11 @@ export async function syncMailAccounts(env, ingest, accountId) {
   }
 }
 
-/** Creates or renews the provider's new-mail notifications to `notificationUrl` for mailboxes whose turn has come. */
-export async function renewMailPush(env, notificationUrl) {
-  const providers = Object.keys(PROVIDERS).filter((provider) => PROVIDERS[provider].subscribe && providerConfig(env, provider));
+/** Creates or renews new-mail notifications for mailboxes whose turn has come, for each provider `targets` has a
+ * destination for (`outlookUrl` for Graph, `topicName` for Gmail's Pub/Sub). */
+export async function renewMailPush(env, targets) {
+  const providers = Object.keys(PROVIDERS).filter((provider) => PROVIDERS[provider].subscribe && providerConfig(env, provider)
+    && (provider === "gmail" ? targets.topicName : targets.outlookUrl));
   if (!env.MAIL_TOKEN_KEY || !providers.length) return;
   const time = Date.now();
   const due = await env.DB.prepare(
@@ -427,7 +429,7 @@ export async function renewMailPush(env, notificationUrl) {
     try {
       const accessToken = await mailboxAccess(env, account.id, config);
       const push = await config.adapter.subscribe(accessToken, {
-        id: account.push_id || undefined, notificationUrl, clientState: secret, expiresAt: time + PUSH_LIFETIME,
+        ...targets, id: account.push_id || undefined, clientState: secret, expiresAt: time + PUSH_LIFETIME,
       });
       await env.DB.prepare("UPDATE mail_accounts SET push_id = ?, push_secret = ?, push_after = ? WHERE id = ?")
         .bind(push.id, secret, push.expiresAt - PUSH_RENEW_BEFORE, account.id).run();
@@ -438,11 +440,19 @@ export async function renewMailPush(env, notificationUrl) {
   }
 }
 
-/** The connected mailbox a provider notification names, with the secret it must carry. */
+/** The connected mailbox a Graph notification names, with the secret it must carry. */
 export function findMailPushAccount(env, subscriptionId) {
   return env.DB.prepare(
-    "SELECT id, push_secret FROM mail_accounts WHERE push_id = ? AND credential IS NOT NULL AND state IN ('connected', 'fault')",
+    "SELECT id, push_secret FROM mail_accounts WHERE provider = 'outlook' AND push_id = ? AND credential IS NOT NULL "
+    + "AND state IN ('connected', 'fault')",
   ).bind(subscriptionId).first();
+}
+
+/** The connected Gmail mailbox at `address`, which Gmail's notifications name. */
+export function findGmailPushAccount(env, address) {
+  return env.DB.prepare(
+    "SELECT id FROM mail_accounts WHERE provider = 'gmail' AND address = ? AND credential IS NOT NULL AND state IN ('connected', 'fault')",
+  ).bind(mailAddress(address)).first();
 }
 
 /** Marks the mailbox due so the next tick picks up what a running sync may already have passed. */

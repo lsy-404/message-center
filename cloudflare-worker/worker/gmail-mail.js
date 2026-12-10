@@ -244,6 +244,17 @@ export const gmailMail = {
     return { items: pageItems, cursor: nextCursor, more: Boolean(moreItems || hasMorePages) };
   },
 
+  /** New inbox mail announced on the Pub/Sub topic `topicName`; Gmail keeps a watch about seven days. */
+  async subscribe(accessToken, { topicName }) {
+    const result = await gmailRequest("/watch", accessToken, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ topicName: required(topicName), labelIds: ["INBOX"], labelFilterBehavior: "include" }),
+    });
+    const expires = Number(result.expiration);
+    if (!Number.isFinite(expires) || expires <= 0) throw new GmailMailError("gmail_invalid_response");
+    return { id: "watch", expiresAt: expires };
+  },
+
   async getRaw(accessToken, id) {
     const response = await providerFetch(`${GMAIL_API}/messages/${encodeURIComponent(required(id))}?format=raw`, {
       headers: { authorization: `Bearer ${required(accessToken)}` },
