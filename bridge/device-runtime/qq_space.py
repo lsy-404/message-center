@@ -10,7 +10,7 @@ from desktop_tree import AdapterError, control_in, find, text_of, walk
 
 FOLDER = re.compile(r"^\d+\s*个文件$")
 SIZE = re.compile(r"^([\d.]+)\s*([KMGT]?)B$", re.I)
-PAGE_SCROLLS = 5
+PAGE_SCROLLS = 3
 MAX_NOTCHES = 1200
 
 
@@ -184,12 +184,14 @@ class GroupSpace:
             raise AdapterError("group_space_changed")
         self.desktop.xdotool("mousemove", str(x), str(y), "click", "--repeat", str(times), "--delay", "42", "5",
                              "mousemove", str(x), str(rect["y"] + 14))
-        time.sleep(0.53)
-        tree = self.current()
-        positions = [node["bounds"]["y"] for _, node in entries(tree, 0)]
-        if any(b - a < 55 for a, b in zip(positions, positions[1:])):
+        time.sleep(0.34)
+        for _ in range(3):
             tree = self.current()
-        return tree
+            positions = [node["bounds"]["y"] for _, node in entries(tree, 0)]
+            if all(b - a >= 55 for a, b in zip(positions, positions[1:])):
+                return tree
+            time.sleep(0.1)
+        raise AdapterError("group_space_changed")
 
     def seek(self, notches, after, limit):
         # QQ fetches the next block only after the wheel stops near the end of the current one.
@@ -233,6 +235,9 @@ class GroupSpace:
         cursor, target = request.get("cursor") or "", request.get("download")
         limit = int(request["maxMediaBytes"])
         session = request.get("session")
+        # Name search avoids replaying every scroll for a file from a later page.
+        if target and cursor and not folder and not session and len(target["name"]) <= 100:
+            query, cursor = target["name"], ""
         tree = self.resume(session["window"], folder, query) if session else self.open()
         self.bounds = tree["bounds"]
         labels = [label(n) for n in walk(tree) if n.get("role") == "static"]
@@ -264,14 +269,17 @@ class GroupSpace:
                 seen.update(row_id(item) for item, _ in rows[:boundary + 1])
                 after = ""
             current = [row_id(item) for item, _ in rows]
-            if not rows or current == previous:
-                if previous is None:
-                    break
+            if previous is not None and (current == previous or not set(previous).intersection(current)):
+                time.sleep(0.2)
                 tree = self.current()
                 rows = list(entries(tree, limit))
                 current = [row_id(item) for item, _ in rows]
-                if not rows or current == previous:
+                if current == previous:
                     break
+                if not set(previous).intersection(current):
+                    raise AdapterError("group_space_changed")
+            if not rows:
+                break
             previous = current
             for item, node in rows:
                 identity = row_id(item)

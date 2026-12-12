@@ -2656,9 +2656,7 @@ def fetch(request, config):
         target = state["conversations"].get(request.get("conversationExternalId"))
         if not target:
             return {"ok": False, "error": "conversation_unknown"}
-        window_id, tree = open_client(desktop, driver)
         check_account(desktop, driver, request)
-        desktop.activate(window_id)
         if kind == "image":
             picture = {}
             listed = re.search(r":m(\d+)$", str(request.get("messageExternalId") or ""))
@@ -2673,8 +2671,6 @@ def fetch(request, config):
                 save_state(state)
                 if staged:
                     return {"ok": True, "attachment": staged}
-                if request.get("open") is False:
-                    return {"ok": False, "error": "media_not_on_node"}
                 picture = {"md5": found.get("md5")} if found.get("md5") else {}
             if driver == "wechat" and listed and state.get("wechatKeys"):
                 # WeChat keeps every received picture's thumbnail, and the original once downloaded, on disk.
@@ -2685,16 +2681,18 @@ def fetch(request, config):
                     picture = {}
             if picture.get("path"):
                 return {"ok": True, "attachment": stage_cached_picture(desktop, request, picture)}
-            if request.get("open") is False:
-                return {"ok": False, "error": "media_not_on_node"}
-            return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request,
-                                                              picture.get("md5"))}
-        downloaded = wechat_received_file(desktop, file_name) if driver == "wechat" else None
-        if downloaded:
-            return {"ok": True, "attachment": stage_media(request, desktop.read_file(downloaded), file_name,
-                                                          "application/octet-stream")}
+        else:
+            downloaded = wechat_received_file(desktop, file_name) if driver == "wechat" else None
+            if downloaded:
+                return {"ok": True, "attachment": stage_media(request, desktop.read_file(downloaded), file_name,
+                                                              "application/octet-stream")}
         if request.get("open") is False:
             return {"ok": False, "error": "media_not_on_node"}
+        window_id, tree = open_client(desktop, driver, target["name"])
+        desktop.activate(window_id)
+        if kind == "image":
+            return {"ok": True, "attachment": capture_picture(desktop, driver, window_id, tree, target, request,
+                                                              picture.get("md5"))}
         tree = open_conversation(desktop, driver, window_id, tree, target["name"], bool(target.get("folder")))
         desktop.park_pointer(window_id)
         time.sleep(0.5)

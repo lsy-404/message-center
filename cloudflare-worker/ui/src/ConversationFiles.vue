@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FluentButton } from '@platform-kit/fluent/vue'
 import { appPath } from './base'
 import GroupSpace from './GroupSpace.vue'
+import FilePreview from './FilePreview.vue'
 
 type Entry = {
   id: string, name: string, sender: string, at: string, size: number | null,
@@ -23,14 +24,17 @@ const items = ref<Entry[]>([])
 const next = ref<number | null>(null)
 const loading = ref(false)
 const error = ref('')
-const text = ref('')
-const preview = ref('')
+const preview = ref<Entry | null>(null)
+const list = ref<HTMLElement | null>(null)
+let savedScroll = 0
+function openPreview(item: Entry) { savedScroll = list.value?.scrollTop || 0; preview.value = item }
+async function closePreview() { preview.value = null; await nextTick(); if (list.value) list.value.scrollTop = savedScroll }
 const url = (id: string) => appPath('/api/files/' + encodeURIComponent(id))
 const pending = (item: Entry) => !item.file && ['pending', 'leased'].includes(item.state || '')
 const waiting = computed(() => items.value.some(pending))
 const date = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' })
 const size = (n: number) => n < 1024 ? n + ' B' : n < 1048576 ? Math.ceil(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
-const readable = (row: Entry) => row.file && (row.size ?? Infinity) <= 1048576 && /\.(txt|md|csv|json|log|srt)$/i.test(row.name)
+const previewable = (row: Entry) => row.file && /\.(txt|md|csv|json|log|srt|png|jpe?g|gif|webp|pdf)$/i.test(row.name)
 let generation = 0
 let timer: number | undefined
 let poll: number | undefined
@@ -79,17 +83,6 @@ async function retrieve(row: Entry) {
     error.value = '无法取回文件，请检查 QQ 连接或打开原生客户端。'
   }
 }
-async function readText(row: Entry) {
-  if (!row.file) return
-  preview.value = row.name
-  text.value = '正在打开…'
-  try {
-    const res = await fetch(url(row.file), { cache: 'no-store', redirect: 'error' })
-    if (!res.ok) throw new Error()
-    const value = await res.text()
-    if (preview.value === row.name) text.value = value
-  } catch { text.value = '无法预览，请下载后打开。' }
-}
 
 watch(() => props.conversation, () => {
   generation++
@@ -97,7 +90,7 @@ watch(() => props.conversation, () => {
   clearTimeout(poll)
   tab.value = 'files'
   openedSpace.value = false
-  preview.value = ''
+  preview.value = null
   search.value = ''
   clearTimeout(timer)
   items.value = []
@@ -119,10 +112,10 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
 </script>
 
 <template>
-  <dialog ref="dialog" aria-label="群文件" @cancel.prevent="preview ? preview = '' : emit('close')">
+  <dialog ref="dialog" aria-label="群文件" @cancel.prevent="preview ? closePreview() : emit('close')">
     <header>
-      <strong>{{ preview || '群文件' }}</strong>
-      <FluentButton tone="subtle" @click="preview ? preview = '' : emit('close')">{{ preview ? '返回' : '关闭' }}</FluentButton>
+      <strong>{{ preview?.name || '群文件' }}</strong>
+      <FluentButton tone="subtle" @click="preview ? closePreview() : emit('close')">{{ preview ? '返回' : '关闭' }}</FluentButton>
     </header>
     <nav v-if="!preview" aria-label="群文件视图">
       <button type="button" :aria-pressed="tab === 'files'" @click="tab = 'files'">聊天文件</button>
@@ -130,13 +123,13 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
       <small v-if="tab === 'files'">读取群空间会打开 QQ，可能标为已读</small>
     </nav>
     <GroupSpace v-if="openedSpace" v-show="!preview && tab === 'space'" :api="api" :conversation="conversation" :native-available="nativeAvailable" @native="emit('native')" />
-    <pre v-if="preview">{{ text }}</pre>
-    <template v-else-if="tab === 'files'">
-      <div class="tools">
+    <FilePreview v-if="preview && preview.file" :id="preview.file" :name="preview.name" :size="preview.size" />
+    <template v-if="tab === 'files'">
+      <div v-show="!preview" class="tools">
         <input v-model="search" type="search" maxlength="160" placeholder="搜索文件名或发送人" aria-label="搜索文件名或发送人">
         <FluentButton @click="load()">刷新</FluentButton>
       </div>
-      <div class="rows" :aria-busy="loading">
+      <div ref="list" v-show="!preview" class="rows" :aria-busy="loading">
         <p v-if="error" role="alert">{{ error }}</p>
         <p v-else-if="!items.length">{{ loading ? '正在读取…' : '没有找到匹配的群文件' }}</p>
         <article v-for="item in items" :key="item.file || item.id">
@@ -145,7 +138,7 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
             <small>{{ item.sender }} · {{ date.format(new Date(item.at)) }}{{ item.size == null ? '' : ' · ' + size(item.size) }}</small>
           </button>
           <div class="buttons">
-            <FluentButton v-if="readable(item)" tone="subtle" @click="readText(item)">预览</FluentButton>
+            <FluentButton v-if="previewable(item)" tone="subtle" @click="openPreview(item)">预览</FluentButton>
             <a v-if="item.file" :href="url(item.file)" :download="item.name">下载</a>
             <FluentButton v-else-if="item.canFetch" :disabled="pending(item)" @click="retrieve(item)">{{ pending(item) ? '取回中…' : item.state === 'failed' ? '重试取回' : '取回' }}</FluentButton>
             <small v-else>仅原生查看</small>
@@ -154,7 +147,7 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
         </article>
         <FluentButton v-if="next !== null" :busy="loading" @click="load(next)">更多文件</FluentButton>
       </div>
-      <footer><small>来自已同步的群消息。取回文件可能会打开 QQ 会话并标为已读。</small>
+      <footer v-show="!preview"><small>来自已同步的群消息。取回文件可能会打开 QQ 会话并标为已读。</small>
         <FluentButton v-if="nativeAvailable" @click="emit('native')">打开原生 QQ</FluentButton>
       </footer>
     </template>

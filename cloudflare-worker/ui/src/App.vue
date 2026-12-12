@@ -320,8 +320,7 @@ function resetHistory() {
   historyError.value = false
 }
 watch(() => [selectedContactId.value, selectedId.value], resetHistory, { flush: 'sync' })
-const draftCache = new Map<string, string>()
-const stagedCache = new Map<string, DraftFile[]>()
+const draftCache = new Map<string, { body: string, files: DraftFile[], mentions: string[] }>()
 const acceptedMessages = ref(new Map<string, Message>())
 const avatarRetryStates = ref(new Map<string, AvatarRetryState>())
 const loadedAttachmentImages = ref(new Set<string>())
@@ -966,17 +965,22 @@ function advanceAvatarRetries(conversations: Conversation[], messages: Message[]
 
 function storeComposer() {
   if (!selectedId.value) return
-  if (draft.value) draftCache.set(selectedId.value, draft.value)
-  else draftCache.delete(selectedId.value)
-  if (staged.value.length) stagedCache.set(selectedId.value, [...staged.value])
-  else stagedCache.delete(selectedId.value)
+  if (!draft.value && !staged.value.length) {
+    draftCache.delete(selectedId.value)
+    return
+  }
+  draftCache.set(selectedId.value, {
+    body: draft.value, files: [...staged.value],
+    mentions: rememberedMentions.value.filter((name) => draft.value.includes('@' + name)),
+  })
 }
 
 function restoreComposer(conversationId: string) {
-  rememberedMentions.value = []
+  const saved = draftCache.get(conversationId)
   mentionPicker.value = null
-  draft.value = draftCache.get(conversationId) || ''
-  staged.value = [...(stagedCache.get(conversationId) || [])]
+  draft.value = saved?.body ?? ''
+  staged.value = [...(saved?.files ?? [])]
+  rememberedMentions.value = [...(saved?.mentions ?? [])]
 }
 
 function notify(message: string) {
@@ -2751,7 +2755,9 @@ async function processLocalSends(conversationId: string) {
           item.files = [await stageSticker(item.sticker)]
           updateLocalSendMessage(item)
         }
-        const pendingRequest = item.request ?? await getPendingSendRequestKey(conversationId, item.body, item.files.map((file) => file.id))
+        const pendingRequest = item.request ?? await getPendingSendRequestKey(
+          conversationId, JSON.stringify([item.body, item.mentions]), item.files.map((file) => file.id),
+        )
         item.request = pendingRequest
         const accepted = await api<{ ok: boolean, messageId?: string, commandId?: string, state?: string }>('/api/messages/send', {
           method: 'POST',
@@ -2881,7 +2887,6 @@ function send() {
   staged.value = []
   rememberedMentions.value = []
   draftCache.delete(conversation.id)
-  stagedCache.delete(conversation.id)
 }
 
 const MENTION_TRIGGER = /(^|\s)@([^\s@]{0,64})$/

@@ -3,7 +3,7 @@ const FINGERPRINT_RE = /^[a-f0-9]{64}$/
 const REQUEST_ID_RE = /^web-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 
 export async function getPendingSendRequestKey(conversationId, body, attachmentIds,
-  storage = globalThis.localStorage, cryptoProvider = globalThis.crypto) {
+  storage = globalThis.sessionStorage, cryptoProvider = globalThis.crypto) {
   if (typeof conversationId !== 'string' || !conversationId
       || typeof body !== 'string'
       || !Array.isArray(attachmentIds)
@@ -36,7 +36,7 @@ export async function getPendingSendRequestKey(conversationId, body, attachmentI
 }
 
 export function clearPendingSendRequestKey(fingerprint, clientRequestId,
-  storage = globalThis.localStorage) {
+  storage = globalThis.sessionStorage) {
   if (!FINGERPRINT_RE.test(fingerprint) || !REQUEST_ID_RE.test(clientRequestId)
       || !storage || typeof storage.getItem !== 'function'
       || typeof storage.removeItem !== 'function') {

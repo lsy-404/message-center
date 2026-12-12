@@ -3369,6 +3369,7 @@ async function leaseCommands(request, env, url) {
   const limit = Math.max(1, Math.min(Number(url.searchParams.get("limit") || 10), 25));
   const kind = url.searchParams.get("kind") === "fetch_media" ? "fetch_media" : "";
   const sending = url.searchParams.get("outbound") === "1";
+  const background = kind === "fetch_media" && url.searchParams.get("background") === "1";
   if (!validId(connectorId) || !await connectorRow(env, connectorId)) throw new Error("connector_not_found");
   const leaseToken = crypto.randomUUID();
   const stamp = now();
@@ -3380,6 +3381,7 @@ async function leaseCommands(request, env, url) {
     WHERE id IN (
       SELECT id FROM commands WHERE connector_id = ? AND (? = '' OR kind = ?)
       ${sending ? "AND kind != 'fetch_media'" : ""}
+      ${background ? "AND json_extract(payload_json, '$.open') = 0" : ""}
       AND (state = 'pending' OR (state = 'leased' AND lease_expires_at < ?))
       ORDER BY CASE WHEN kind = 'fetch_media' THEN 1 ELSE 0 END, created_at ASC, id ASC LIMIT ?
     ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at, created_at
@@ -3532,6 +3534,15 @@ async function requestMediaFetch(env, identity, messageId, open) {
 }
 
 async function completeMediaFetch(env, commandId, connectorId, leaseToken, command, body) {
+  const payload = safeJson(command.payload_json, {});
+  if (body.deferred === true && payload.open === false && !body.ok && !body.result) {
+    const released = await env.DB.prepare(`
+      UPDATE commands SET state = 'pending', lease_token = NULL, lease_expires_at = NULL
+      WHERE id = ? AND connector_id = ? AND state = 'leased' AND lease_token = ?
+    `).bind(commandId, connectorId, leaseToken).run();
+    if (!count(released.meta?.changes)) throw new Error("invalid_command_lease");
+    return json({ ok: true, state: "pending" });
+  }
   const stamp = now();
   const attachment = body.ok === true && body.result && typeof body.result.attachment === "object"
     ? body.result.attachment : null;
@@ -3544,7 +3555,6 @@ async function completeMediaFetch(env, commandId, connectorId, leaseToken, comma
   if (!attachment) return json({ ok: true, state: "failed" });
   const message = await env.DB.prepare("SELECT id, body, external_id, metadata_json FROM messages WHERE id = ?")
     .bind(command.message_id).first();
-  const payload = safeJson(command.payload_json, {});
   const externalId = String(attachment.externalId || "").slice(0, 200);
   const linked = await env.DB.prepare(`
     UPDATE attachments SET message_id = ?, state = 'received'
@@ -3679,7 +3689,8 @@ async function downloadFile(request, env, ctx, fileId) {
       return fail("forbidden", 403);
     }
   }
-  const object = await env.FILES.get(row.object_key);
+  const metadataOnly = request.method === "HEAD";
+  const object = metadataOnly ? await env.FILES.head(row.object_key) : await env.FILES.get(row.object_key);
   if (!object) return fail("file_object_not_found", 404);
   const storedMime = String(row.mime_type || "").toLowerCase();
   const inlineImage = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]).has(storedMime);
@@ -3687,7 +3698,7 @@ async function downloadFile(request, env, ctx, fileId) {
   const renderableType = inlineImage || new Set([
     "image/heic", "video/mp4", "video/quicktime", "video/webm", "video/x-msvideo", "video/x-matroska",
   ]).has(storedMime);
-  return new Response(object.body, { headers: {
+  return new Response(metadataOnly ? null : object.body, { headers: {
     "content-type": renderableType ? storedMime : "application/octet-stream", "content-length": String(row.size_bytes),
     "content-disposition": `${disposition}; filename*=UTF-8''${encodeURIComponent(row.file_name)}`,
     "x-content-sha256": row.sha256, "cache-control": "private, no-store", "x-content-type-options": "nosniff",
@@ -5003,7 +5014,7 @@ export default {
       const completion = url.pathname.match(/^\/api\/connectors\/commands\/([a-zA-Z0-9._:-]+)\/complete$/);
       if (completion && request.method === "POST") return await completeCommand(request, env, completion[1]);
       const fileDownload = url.pathname.match(/^\/api\/files\/([a-zA-Z0-9._:-]+)$/);
-      if (fileDownload && request.method === "GET") return await downloadFile(request, env, ctx, fileDownload[1]);
+      if (fileDownload && ["GET", "HEAD"].includes(request.method)) return await downloadFile(request, env, ctx, fileDownload[1]);
 
       if (request.method === "GET" && PUBLIC_PWA_FILES.has(url.pathname)) return await pwaFileResponse(request, env, url.pathname);
 

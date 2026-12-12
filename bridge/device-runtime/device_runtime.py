@@ -296,7 +296,8 @@ class Relay:
         self.db = db or open_database(config["database"])
         self.adapter_call = adapter_call or (
             lambda req: run_adapter(config["adapter"], req, timeout=adapter_timeout_for_request(req),
-                                    abort=self.scan_cancel if req.get("op") == "scan" else
+                                    abort=self.read_cancel if req.get("op") == "scan" or (
+                                        req.get("op") == "fetch" and req.get("open") is False) else
                                     self.active.abort if self.active else None))
         self.http_call = http_call or self.request
         self.base = config["serviceUrl"].rstrip("/")
@@ -356,7 +357,7 @@ class Relay:
         self.space_session = None
         self.signal_lock = threading.Lock()
         self.signal_wake = threading.Event()
-        self.scan_cancel = threading.Event()
+        self.read_cancel = threading.Event()
         self.burst_until = 0
 
     def start_signals(self):
@@ -365,12 +366,16 @@ class Relay:
             self.signals[connector["id"]] = signal_thread
             signal_thread.start()
 
+    def yield_background_reads(self, connector_id):
+        if (self.health.get(connector_id)
+                and time.monotonic() - self.last_scan[connector_id] < self.scan_interval[connector_id] + 25):
+            self.read_cancel.set()
+
     def on_signal(self, connector_id, outbound=False):
         with self.signal_lock:
             self.signalled.add(connector_id)
-            if (outbound and self.health.get(connector_id)
-                    and time.monotonic() - self.last_scan[connector_id] < self.scan_interval[connector_id] + 25):
-                self.scan_cancel.set()
+            if outbound:
+                self.yield_background_reads(connector_id)
         self.signal_wake.set()
 
     def on_space(self, connector_id, frame):
@@ -380,6 +385,7 @@ class Relay:
             if self.space_request:
                 return False
             self.space_request = (connector_id, frame, time.monotonic())
+            self.yield_background_reads(connector_id)
         self.signal_wake.set()
         return True
 
@@ -1037,8 +1043,7 @@ class Relay:
                        {"connectorId": self.connector, "leaseToken": command["leaseToken"], **result})
 
     def fetch_media(self, command, profile):
-        """Runs an owner-requested fetch of a chat's image or file and uploads it for the target message. Fetching
-        sends nothing, so a failure is final and never ambiguous, and the lease it was just given is long enough."""
+        """Only automatic reads can yield their lease when a send arrives."""
         payload = command.get("payload") or {}
         outcome = {"ok": False, "error": "fetch_failed"}
         try:
@@ -1062,6 +1067,9 @@ class Relay:
                     pass
             else:
                 outcome = {"ok": False, "error": str(result.get("error", "fetch_failed"))[:100]}
+        except OperationAborted:
+            outcome = ({"deferred": True} if payload.get("open") is False
+                       else {"ok": False, "error": "operation_aborted"})
         except Exception as error:
             outcome = {"ok": False, "error": str(error)[:100] or "fetch_failed"}
         self.complete(command, outcome)
@@ -1292,7 +1300,7 @@ class Relay:
         if self.signal_wake.is_set():
             with self.signal_lock:
                 self.signal_wake.clear()
-                self.scan_cancel.clear()
+                self.read_cancel.clear()
             self.poll_commands(signalled_only=True)
             with self.signal_lock:
                 space = self.space_request
@@ -1307,6 +1315,7 @@ class Relay:
                         self.space_request = None
                 with contextlib.suppress(SignalClosed):
                     self.signals[connector_id].reply_space(frame["id"], result)
+                self.on_signal(connector_id)
 
     def continuing_burst(self):
         if not self.burst_until:
@@ -1377,7 +1386,8 @@ class Relay:
             path = "/api/connectors/commands?connectorId=" + urllib.parse.quote(self.connector, safe="") + "&limit=1"
             try:
                 for _ in range(FETCH_ROUNDS_PER_POLL):
-                    query = path + "&outbound=1" if time.monotonic() < self.burst_until else path
+                    interactive = self.space_request or time.monotonic() < self.burst_until
+                    query = path + "&outbound=1" if interactive else path
                     commands = self.http_call("GET", query, None).get("commands", [])
                     if not commands:
                         break
@@ -1388,12 +1398,18 @@ class Relay:
                             self.burst_until = min(time.monotonic() + BURST_IDLE_SECONDS,
                                                    self.last_scan[connector_id] + self.scan_interval[connector_id] + 20)
                         continue
-                    # Fetches send nothing and the inbox waits on them, so those queued are run together.
-                    commands += self.http_call("GET", path.replace("limit=1", "kind=fetch_media&limit={}".format(
-                        PARALLEL_FETCHES - 1)), None).get("commands", [])
-                    with self.operation("fetch", commands[0]["id"]), \
-                            concurrent.futures.ThreadPoolExecutor(len(commands)) as pool:
+                    if (commands[0].get("payload") or {}).get("open") is not False:
+                        with self.operation("fetch", commands[0]["id"]):
+                            self.fetch_media(commands[0], connector["profile"])
+                        continue
+                    # Only reads that cannot drive the desktop may share the profile concurrently.
+                    background = path.replace("limit=1", "kind=fetch_media&background=1&limit={}".format(
+                        PARALLEL_FETCHES - 1))
+                    commands += self.http_call("GET", background, None).get("commands", [])
+                    with concurrent.futures.ThreadPoolExecutor(len(commands)) as pool:
                         list(pool.map(lambda item: self.fetch_media(item, connector["profile"]), commands))
+                    if self.read_cancel.is_set():
+                        break
                 else:
                     self.on_signal(connector_id)
                 self.succeeded(connector_id)
