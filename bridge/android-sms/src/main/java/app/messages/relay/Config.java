@@ -1,0 +1,60 @@
+package app.messages.relay;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+final class Config {
+    record Line(String id, String token, String label, int slot, int subId, String base) {}
+    static SharedPreferences prefs(Context c) { return c.getSharedPreferences("relay", Context.MODE_PRIVATE); }
+    static boolean permitted(Context c) {
+        for (String p : new String[]{Manifest.permission.READ_PHONE_STATE, Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS, Manifest.permission.POST_NOTIFICATIONS})
+            if (c.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
+        return true;
+    }
+    static boolean enabled(Context c) { return prefs(c).getBoolean("enabled", false); }
+    static List<Line> lines(Context c) {
+        try { return parse(c, prefs(c).getString("configuration", ""), false); }
+        catch (Exception e) { return new ArrayList<>(); }
+    }
+    static boolean active(Context c, Line line) {
+        if (c.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return false;
+        try {
+            List<SubscriptionInfo> list = c.getSystemService(SubscriptionManager.class).getActiveSubscriptionInfoList();
+            if (list != null) for (SubscriptionInfo info : list)
+                if (info.getSimSlotIndex() == line.slot() && info.getSubscriptionId() == line.subId()) return true;
+        } catch (SecurityException ignored) { }
+        return false;
+    }
+    static List<Line> parse(Context c, String raw, boolean requireActive) throws Exception {
+        JSONObject obj = new JSONObject(raw);
+        String base = obj.getString("base");
+        URI uri = new URI(base);
+        if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null || !"/messages".equals(uri.getRawPath()) || uri.getPort() != -1 || !uri.toASCIIString().equals(base)) throw new IllegalArgumentException();
+        JSONArray array = obj.getJSONArray("lines");
+        if (array.length() < 1 || array.length() > 2) throw new IllegalArgumentException();
+        List<Line> result = new ArrayList<>();
+        Set<String> ids = new HashSet<>(), tokens = new HashSet<>();
+        Set<Integer> slots = new HashSet<>(), subs = new HashSet<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            String id = item.getString("id"), token = item.getString("token"), label = item.getString("label");
+            int slot = item.getInt("slot"), sub = item.getInt("subId");
+            if (!id.matches("sms-[A-Za-z0-9_-]{4,80}") || !token.matches("[A-Za-z0-9_-]{43}") || label.isBlank() || label.length() > 80 || slot < 0 || slot > 1 || sub < 0 || !ids.add(id) || !tokens.add(token) || !slots.add(slot) || !subs.add(sub)) throw new IllegalArgumentException();
+            Line line = new Line(id, token, label, slot, sub, base);
+            if (requireActive && !active(c, line)) throw new IllegalArgumentException();
+            result.add(line);
+        }
+        return result;
+    }
+}

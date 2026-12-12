@@ -282,6 +282,45 @@ const scopedConversations = computed(() => snapshot.value.conversations.filter((
 const mailUnread = computed(() => unreadTotal(mailConversations.value))
 const smsConnectors = computed(() => snapshot.value.connectors.filter((item) => conversationViewFor(item.kind) === 'sms'))
 const smsReachable = computed(() => smsConnectors.value.some((item) => item.state === 'online' || item.state === 'busy'))
+const smsSendConnectors = computed(() => smsConnectors.value.filter((item) => item.kind === 'sms' && item.capabilities.includes('send_text') && item.capabilities.includes('start_sms')))
+const newSmsOpen = ref(false)
+const newSmsConnector = ref('')
+const newSmsNumber = ref('')
+const newSmsBusy = ref(false)
+
+async function openNewSms() {
+  if (newSmsBusy.value) return
+  const raw = newSmsNumber.value
+  const number = raw.replace(/[ ()-]/g, '')
+  if (!/^[+0-9 ()-]+$/.test(raw) || !/^\+?[0-9]{3,15}$/.test(number)) {
+    notify('请输入 3 至 15 位电话号码，可在开头使用 +。')
+    return
+  }
+  if (!smsSendConnectors.value.some((item) => item.id === newSmsConnector.value)) {
+    notify('请选择短信线路。')
+    return
+  }
+  newSmsBusy.value = true
+  try {
+    const result = await api<{ conversationId: string }>('/api/sms/conversations', postJson('POST', {
+      connectorId: newSmsConnector.value, number,
+    }))
+    cancelInboxRead()
+    storeComposer()
+    selectedContactId.value = ''
+    selectedId.value = result.conversationId
+    restoreComposer(result.conversationId)
+    mobileThread.value = true
+    newSmsOpen.value = false
+    newSmsNumber.value = ''
+    await load(result.conversationId)
+  } catch (error) {
+    notify(`打开短信会话失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    newSmsBusy.value = false
+  }
+}
+
 const SMS_CONNECTION_ERRORS: Record<string, string> = {
   messages_db_unavailable: '找不到 Mac 上的「信息」数据库。请确认桥接以已登录「信息」的 macOS 用户运行。',
   messages_permission_denied: '桥接无法读取「信息」数据库。请开启运行桥接的程序的「完全磁盘访问权限」。',
@@ -3480,9 +3519,25 @@ onUnmounted(() => {
         <aside v-if="activeView === 'sms' && !loading" class="sms-connection" aria-label="短信接入">
           <div class="sms-connection-heading">
             <strong>短信与 iMessage</strong>
+            <button v-if="smsSendConnectors.length" type="button" class="header-text-button" @click="newSmsOpen = !newSmsOpen">新建短信</button>
             <button type="button" class="header-text-button" @click="showConnectorManagement">接入管理</button>
           </div>
-          <p v-if="!smsConnectors.length">还没有连接信息设备。打开已登录「信息」的 Mac，启动消息桥接，并为运行桥接的程序开启「完全磁盘访问权限」。</p>
+          <form v-if="newSmsOpen" class="new-sms-form" @submit.prevent="openNewSms">
+            <label>发送线路
+              <select v-model="newSmsConnector" required>
+                <option value="" disabled>选择线路</option>
+                <option v-for="connector in smsSendConnectors" :key="connector.id" :value="connector.id">{{ connector.accountLabel || connector.displayName }}</option>
+              </select>
+            </label>
+            <label>电话号码
+              <input v-model="newSmsNumber" type="tel" autocomplete="off" placeholder="输入电话号码" required>
+            </label>
+            <div class="new-sms-actions">
+              <button type="button" class="panel-button" @click="newSmsOpen = false">取消</button>
+              <button type="submit" class="panel-button primary" :disabled="newSmsBusy">打开会话</button>
+            </div>
+          </form>
+          <p v-if="!smsConnectors.length">还没有接入短信线路。请在手机或 Mac 上启动短信同步。</p>
           <template v-else>
             <ul>
               <li v-for="connector in smsConnectors" :key="connector.id">
@@ -3491,7 +3546,7 @@ onUnmounted(() => {
                 <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
               </li>
             </ul>
-            <p v-if="!smsReachable">可以查看已同步的消息。检查 Mac 是否在线、消息桥接是否运行，以及「完全磁盘访问权限」是否已开启。</p>
+            <p v-if="!smsReachable">可以查看已同步的消息。请检查手机或 Mac 的网络和短信同步状态。</p>
           </template>
         </aside>
         <details v-if="visibleSuggestions.length && !conversationListPath.length" class="contact-suggestions">
@@ -3952,6 +4007,11 @@ onUnmounted(() => {
         </div>
 
         <footer class="composer">
+          <div v-if="selectedConversationConnector?.kind === 'sms' && canSendText" class="sms-sender" role="status">
+            <strong>{{ selectedConversationConnector.accountLabel }}</strong>
+            <span v-if="!selectedConversationConnector.capabilities.includes('start_sms')">仅回复已有短信。Mac 由系统选卡，发送前请在「信息」中确认会话线路。</span>
+            <span v-else>由此卡发送，可能产生短信费。</span>
+          </div>
           <div v-if="composerQueue[0]?.failed" class="queue-blocked" role="status">
             <AppIcon name="warning" :size="14" />
             <span>{{ composerQueue[0].paused ? '已暂停' : composerQueue[0].uploads ? '附件上传失败' : '未确认提交' }} · {{ composerQueue.length }} 条待处理</span>

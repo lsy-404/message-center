@@ -5,6 +5,7 @@
 ## 目录
 
 - `cloudflare-worker/`：生产 Worker、D1 schema、R2 附件接口、登录 UI、连接器协议和远程 MCP。
+- [Android 短信](./bridge/android-sms/README.md) 支持绑定双卡收发新短信。Mac 信息可按本方号码分流，回复限线路匹配的既有单人短信会话。
 - `bridge/device-runtime/`：Python 3.9 设备端 HTTPS 运行器，串行调度连接实例，并持久化队列、游标和发送结果；自带读取 wechat-selkies 容器中官方微信/QQ Linux 客户端的设备适配器。
 - `bridge/`：通用策略、MCP、连接器进程边界与其他主机渠道的 relay。
 

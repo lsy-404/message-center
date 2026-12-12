@@ -1265,3 +1265,13 @@ button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px sol
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+.new-sms-form { display: grid; gap: 8px; margin: 10px 0; }
+.new-sms-form label { display: grid; gap: 4px; }
+.new-sms-form select, .new-sms-form input { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; font: inherit; }
+.new-sms-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.sms-connection-heading { flex-wrap: wrap; }
+
+.sms-sender { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 6px; font-size: 12px; line-height: 1.5; }
+.sms-sender span { opacity: .8; }

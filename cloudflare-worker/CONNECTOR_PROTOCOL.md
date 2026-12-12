@@ -5,6 +5,7 @@
 ## 鉴权与传输
 
 - Worker secret `CONNECTOR_TOKENS` 是 `connectorId -> token` 的非空 JSON 对象，map 中的 token 必须彼此不同。relay 的每个请求都使用 `Authorization: Bearer <该实例 token>` 并携带 `x-connector-id: <connectorId>`；一个实例的 token 不能声明另一个实例 ID。
+- 配置 `SMS_CONNECTOR_TOKENS` 后，以 `sms-` 开头的实例单独从这个映射鉴权，只能注册成 `sms`。新建的短信线路默认仅供所有者使用。短信适配器声明 `send_text` 可回复已知号码，另有 `start_sms` 才能新建号码会话。
 - 生产环境必须使用 `CONNECTOR_TOKENS`。迁移期仅当同时配置 `CONNECTOR_TOKEN` 与唯一的 `LEGACY_CONNECTOR_ID` 时才接受单 token；它不能注册或操作其他实例。一旦 map 存在，即使 JSON 无效、缺少目标 ID 或同时保留旧 token，也不会回退到旧 token。
 - 带 JSON body 的 connector 路由先按 `x-connector-id` 鉴权，再读取 body，并要求 body 中的 `id` / `connectorId` 与请求头完全一致。GET 命令领取的查询参数和附件下载目标同样必须与已认证实例一致。
 - relay 只需向 Worker 发起出站 HTTPS，无需开放设备入站端口，也不会抢占桌面鼠标或焦点。

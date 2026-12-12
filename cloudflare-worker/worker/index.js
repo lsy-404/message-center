@@ -23,7 +23,7 @@ const JSON_HEADERS = {
 const CAPABILITIES = new Set([
   "receive_text", "send_text", "receive_files", "send_files",
   "receive_images", "send_images", "receive_video", "send_video",
-  "threads", "reactions", "recall",
+  "threads", "reactions", "recall", "start_sms",
 ]);
 const RECALL_WINDOW_MS = 2 * 60 * 1000;
 const MCP_VERSIONS = new Set(["2025-11-25", "2025-06-18", "2025-03-26"]);
@@ -249,12 +249,13 @@ async function hasRole(request, env, role) {
 
 export async function hasConnectorRole(request, env, connectorId) {
   if (!validId(connectorId)) return false;
-  if (env.CONNECTOR_TOKENS === undefined || env.CONNECTOR_TOKENS === null) {
+  const raw = connectorId.startsWith("sms-") && env.SMS_CONNECTOR_TOKENS != null
+    ? env.SMS_CONNECTOR_TOKENS : env.CONNECTOR_TOKENS;
+  if (raw == null) {
     const legacyConnectorId = String(env.LEGACY_CONNECTOR_ID || "");
     if (!validId(legacyConnectorId) || connectorId !== legacyConnectorId) return false;
     return hasRole(request, env, "connector");
   }
-  const raw = env.CONNECTOR_TOKENS;
   let tokens = null;
   if (typeof raw === "string" && raw.length <= 256 * 1024) {
     const parsed = safeJson(raw, null);
@@ -273,7 +274,7 @@ export async function hasConnectorRole(request, env, connectorId) {
   }
   const configured = tokens && Object.prototype.hasOwnProperty.call(tokens, connectorId)
     ? tokens[connectorId] : "";
-  const valid = typeof configured === "string";
+  const valid = typeof configured === "string" && configured.length >= 32;
   const expected = valid ? configured : "0".repeat(32);
   const equal = await secureEqual(bearer(request), expected);
   return valid && equal;
@@ -405,6 +406,7 @@ async function registerConnector(request, env) {
   const id = String(body.id || "");
   if (id !== authenticatedConnectorId) return fail("connector_id_mismatch", 403);
   const kind = String(body.kind || "").trim().toLowerCase();
+  if (id.startsWith("sms-") && env.SMS_CONNECTOR_TOKENS != null && kind !== "sms") throw new Error("invalid_connector_registration");
   const channelLabel = String(body.channelLabel || "").trim();
   const accountLabel = String(body.accountLabel || "").trim();
   const displayName = String(body.displayName || "").trim();
@@ -475,8 +477,8 @@ async function registerConnector(request, env) {
   registrationStatements.push(env.DB.prepare(`
     INSERT INTO connector_instances (
       id, kind, channel_label, account_label, display_name, note, mode, state, capabilities_json,
-      configuration_json, last_seen_at, created_at, updated_at, native_desktop
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'offline', ?, '{}', NULL, ?, ?, ?)
+      configuration_json, last_seen_at, created_at, updated_at, native_desktop, agent_access, provider_send
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'offline', ?, '{}', NULL, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, channel_label = excluded.channel_label, account_label = excluded.account_label,
       display_name = excluded.display_name, note = excluded.note, mode = excluded.mode,
       capabilities_json = excluded.capabilities_json, updated_at = excluded.updated_at,
@@ -484,6 +486,7 @@ async function registerConnector(request, env) {
   `).bind(
     id, kind, channelLabel.slice(0, 80), accountLabel.slice(0, 200), displayName.slice(0, 200), note.slice(0, 1000), mode,
     JSON.stringify(capabilities), stamp, stamp, nativeDesktop,
+    kind === "sms" ? "none" : "read", kind === "sms" ? "deny" : "approval",
   ));
   await env.DB.batch(registrationStatements);
   await audit(env, `connector:${id}`, "connector_registered", id, { kind, accountLabel, capabilities });
@@ -2280,6 +2283,7 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
     SELECT c.*, COALESCE(p.display_name, c.title) AS profile_title,
       COALESCE(NULLIF(p.channel_label, ''), NULLIF(k.channel_label, ''), k.kind) AS conversation_channel_label,
       COALESCE(p.conversation_type, 'unknown') AS conversation_type,
+      CASE WHEN k.kind = 'sms' THEN EXISTS (SELECT 1 FROM messages gm WHERE gm.conversation_id = c.id AND json_extract(gm.metadata_json, '$.conversationType') = 'group') ELSE 0 END AS sms_group,
       COALESCE(p.placement, 'unknown') AS placement,
       COALESCE(p.is_pinned, 0) AS is_pinned,
       COALESCE(p.is_muted, 0) AS is_muted,
@@ -2342,7 +2346,9 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
       ? `${BASE_PATH}/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,
     lastMessagePreview: row.last_message_preview, lastMessageAt: row.last_message_at,
     connectorState: liveState({ id: row.connector_id, state: row.connector_state, last_seen_at: row.connector_last_seen }, live),
-    capabilities: safeJson(row.capabilities_json, []),
+    capabilities: row.connector_kind === "sms" && !smsConversationSendable(row.external_id, row.conversation_type, row.sms_group)
+      ? safeJson(row.capabilities_json, []).filter((item) => !item.startsWith("send_"))
+      : safeJson(row.capabilities_json, []),
   }));
   const selectable = conversations.filter((item) => channel === "sms"
     ? ["sms", "imessage"].includes(item.connectorKind)
@@ -2929,6 +2935,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
   const [existing, conversation] = await Promise.all([readExisting(), env.DB.prepare(`
     SELECT c.*, k.capabilities_json, k.mode AS connector_mode, k.kind AS connector_kind,
       COALESCE(p.conversation_type, 'unknown') AS conversation_type,
+      CASE WHEN k.kind = 'sms' THEN EXISTS (SELECT 1 FROM messages gm WHERE gm.conversation_id = c.id AND json_extract(gm.metadata_json, '$.conversationType') = 'group') ELSE 0 END AS sms_group,
       owner.sender_id AS owner_id, owner.sender_name AS owner_name
     FROM conversations c
     JOIN connector_instances k ON k.id = c.connector_id
@@ -2944,6 +2951,9 @@ async function queueOutbound(env, input, retryDepth = 0) {
   if (existing) return existing;
   if (!conversation) throw new Error("conversation_not_found");
   const capabilities = capabilitySet(conversation);
+  if (conversation.connector_kind === "sms" && !smsConversationSendable(conversation.external_id, conversation.conversation_type, conversation.sms_group)) {
+    throw new Error("invalid_sms_conversation");
+  }
   if (body && !capabilities.has("send_text")) throw new Error("connector_text_send_not_supported");
   const emailDelivery = conversation.connector_kind === "email" &&
       (conversation.connector_id === EMAIL_CONNECTOR_ID || /^mail-(gmail|outlook)-/.test(conversation.connector_id))
@@ -3096,6 +3106,47 @@ async function queueOutbound(env, input, retryDepth = 0) {
   if (typeof input.ctx?.waitUntil === "function") input.ctx.waitUntil(announced);
   else await announced;
   return { messageId, commandId, state: "pending" };
+}
+
+function normalizeSmsNumber(value) {
+  const raw = String(value || "");
+  if (!/^[+0-9 ()-]+$/.test(raw)) throw new Error("invalid_sms_number");
+  const number = raw.replace(/[ ()-]/g, "");
+  if (!/^\+?[0-9]{3,15}$/.test(number)) throw new Error("invalid_sms_number");
+  return number;
+}
+
+function smsConversationSendable(externalId, conversationType, isGroup = false) {
+  return /^sms:\+?[0-9]{3,15}$/.test(String(externalId || "")) && conversationType !== "group" && !isGroup;
+}
+
+async function createSmsConversation(request, env) {
+  const body = await readJson(request, 4096);
+  const connectorId = String(body.connectorId || "");
+  const number = normalizeSmsNumber(body.number);
+  if (!validId(connectorId)) throw new Error("invalid_connector_id");
+  const connector = await env.DB.prepare("SELECT kind, capabilities_json FROM connector_instances WHERE id = ?").bind(connectorId).first();
+  const capabilities = connector && capabilitySet(connector);
+  if (connector?.kind !== "sms" || !capabilities.has("send_text") || !capabilities.has("start_sms")) {
+    throw new Error("connector_text_send_not_supported");
+  }
+  const externalId = "sms:" + number;
+  const stamp = now();
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO conversations (
+      id, connector_id, external_id, title, avatar_label, trust_tier, agent_policy_json,
+      unread_count, last_message_preview, last_message_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 'untrusted', '{}', 0, '', NULL, ?, ?)
+  `).bind(crypto.randomUUID(), connectorId, externalId, number, number.slice(0, 2), stamp, stamp).run();
+  const conversation = await env.DB.prepare(`
+    SELECT c.id, COALESCE(p.conversation_type, 'unknown') AS conversation_type,
+      EXISTS (SELECT 1 FROM messages gm WHERE gm.conversation_id = c.id AND json_extract(gm.metadata_json, '$.conversationType') = 'group') AS sms_group
+    FROM conversations c LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id
+      AND p.conversation_external_id = c.external_id
+    WHERE c.connector_id = ? AND c.external_id = ?
+  `).bind(connectorId, externalId).first();
+  if (!conversation || !smsConversationSendable(externalId, conversation.conversation_type, conversation.sms_group)) throw new Error("invalid_sms_conversation");
+  return json({ ok: true, conversationId: conversation.id }, 201);
 }
 
 async function sendHumanMessage(request, env, identity, ctx) {
@@ -5122,6 +5173,7 @@ export default {
       if (url.pathname === "/api/files" && request.method === "POST") return await stageHumanFile(request, env, identity);
       const stagedFile = url.pathname.match(/^\/api\/files\/([a-zA-Z0-9._:-]+)$/);
       if (stagedFile && request.method === "DELETE") return await discardHumanFile(env, ctx, identity, stagedFile[1]);
+      if (url.pathname === "/api/sms/conversations" && request.method === "POST") return await createSmsConversation(request, env);
       if (url.pathname === "/api/messages/send" && request.method === "POST") return await sendHumanMessage(request, env, identity, ctx);
       const retryRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/retry$/);
       if (retryRoute && request.method === "POST") return await retryHumanSend(env, identity, retryRoute[1]);

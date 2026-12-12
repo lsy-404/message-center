@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from apple_messages_adapter import MESSAGES_SERVICES, normalize_address
+from apple_messages_adapter import MESSAGES_SERVICES, normalize_address, normalize_aliases, canonical_phone
 from command_signal import CommandSignal, SignalClosed
 from conversation_profiles import sync_profiles, sync_sender_avatars
 import network
@@ -316,6 +316,7 @@ class Relay:
         if len({item["token"] for item in self.connectors}) != len(self.connectors):
             raise ValueError("connector_tokens_must_be_unique")
         messages_lines = set()
+        messages_aliases = set()
         for connector in self.connectors:
             if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{7,199}", connector["id"]) or
                     len(connector["token"]) < 32):
@@ -330,7 +331,15 @@ class Relay:
                 if ("messagesAddress" not in connector or (raw_address is not None and line[1] is None)
                         or line in messages_lines):
                     raise ValueError("invalid_messages_line_configuration")
-                if connector.get("receiveOnly", True) is not True or native_desktop is not None:
+                aliases = normalize_aliases(connector.get("messagesAddressAliases", []))
+                if aliases and raw_address is None:
+                    raise ValueError("invalid_messages_line_configuration")
+                if any(alias in messages_aliases for alias in aliases):
+                    raise ValueError("invalid_messages_line_configuration")
+                messages_aliases.update(aliases)
+                send_enabled = connector.get("receiveOnly", True) is False
+                if (native_desktop is not None or not isinstance(connector.get("receiveOnly", True), bool)
+                        or (send_enabled and (connector["kind"] != "sms" or not canonical_phone(raw_address)))):
                     raise ValueError("messages_receive_only")
                 messages_lines.add(line)
         self.connector_by_id = {item["id"]: item for item in self.connectors}
@@ -728,6 +737,7 @@ class Relay:
                                         "maxMediaBytes": remaining, "history": bool(history)}
         if driver in MESSAGES_SERVICES:
             scan_request["messagesAddress"] = connector["messagesAddress"]
+            scan_request["messagesAddressAliases"] = connector.get("messagesAddressAliases", [])
         try:
             result = self.adapter_call(scan_request)
         except OperationAborted:
@@ -1126,8 +1136,11 @@ class Relay:
         try:
             connector = self.connector_by_id[self.connector]
             driver = connector.get("kind")
-            if driver not in {"qq", "wechat"}:
+            if driver not in {"qq", "wechat", "sms"}:
                 raise RuntimeError("unsupported_connector_driver")
+            if driver == "sms" and (connector.get("receiveOnly", True) is not False
+                    or command.get("kind") != "send_text" or payload.get("attachments") or payload.get("mentions")):
+                raise RuntimeError("unsupported_connector_command")
             try:
                 attachments = payload.get("attachments") or []
                 if len(attachments) == 1:
@@ -1158,6 +1171,9 @@ class Relay:
                                     "mentions": payload.get("mentions") or [],
                                     "confirmed": True, "targetConfirmed": True,
                                     "attachments": downloaded})
+                if driver == "sms":
+                    request["messagesAddress"] = connector["messagesAddress"]
+                    request["messagesAddressAliases"] = connector.get("messagesAddressAliases", [])
                 result = self.adapter_call(request)
             if result.get("ok") is True and isinstance(result.get("receipt"), str) and result.get("receipt"):
                 outcome = {"ok": True, "result": {"receipt": result["receipt"]}}
@@ -1246,6 +1262,8 @@ class Relay:
                 capabilities = ["receive_text"]
                 if connector.get("kind") not in MESSAGES_SERVICES:
                     capabilities.append("receive_images")
+                if connector.get("kind") == "sms" and connector.get("receiveOnly", True) is False:
+                    capabilities.append("send_text")
                 if connector.get("kind") not in MESSAGES_SERVICES and connector.get("receiveOnly") is not True:
                     # Files arrive only through owner-requested fetches, which are commands.
                     capabilities.extend(["send_text", "send_files", "send_images", "receive_files", "recall"])
@@ -1384,7 +1402,8 @@ class Relay:
         for connector in self.connectors:
             self.select_connector(connector)
             connector_id = self.connector
-            if (connector.get("kind") in MESSAGES_SERVICES or connector.get("receiveOnly") is True
+            if (connector.get("kind") == "imessage" or connector.get("receiveOnly") is True
+                    or (connector.get("kind") == "sms" and connector.get("receiveOnly", True) is True)
                     or not self.eligible(connector_id)
                     or not self.health.get(connector_id)
                     or time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30
