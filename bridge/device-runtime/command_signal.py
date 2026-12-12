@@ -33,13 +33,14 @@ class CommandSignal(threading.Thread):
     operation. `connected` is true while the socket is open. `request` carries a JSON API call over the socket and
     returns the Worker's response."""
 
-    def __init__(self, base, connector_id, token, on_signal, on_abort=None):
+    def __init__(self, base, connector_id, token, on_signal, on_abort=None, on_space=None):
         super().__init__(name="command-signal-" + connector_id, daemon=True)
         self.url = urllib.parse.urlsplit(base)
         self.connector_id = connector_id
         self.token = token
         self.on_signal = on_signal
         self.on_abort = on_abort
+        self.on_space = on_space
         self.connected = False
         self.sock = None
         self.send_lock = threading.Lock()
@@ -101,12 +102,25 @@ class CommandSignal(threading.Thread):
             raise SignalClosed("disconnected")
         return result
 
+    def reply_space(self, request_id, result):
+        with self.cond:
+            sock = self.sock
+        if sock is not None:
+            frame = {"t": "space-result", "id": request_id, "result": result}
+            self.send(sock, 0x1, json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
     def deliver(self, payload):
         try:
             frame = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return
-        if not isinstance(frame, dict) or frame.get("t") != "res":
+        if not isinstance(frame, dict):
+            return
+        if frame.get("t") == "space" and self.on_space and isinstance(frame.get("id"), str):
+            if not self.on_space(self.connector_id, frame):
+                self.reply_space(frame["id"], {"ok": False, "error": "group_space_busy"})
+            return
+        if frame.get("t") != "res":
             return
         status, body = frame.get("status"), frame.get("body", "")
         if type(status) is not int or not isinstance(body, str):
@@ -184,7 +198,9 @@ class CommandSignal(threading.Thread):
                 continue
             opcode, payload = self.read_message(sock)
             last_seen = time.monotonic()
-            if opcode == 0x1 and payload == b"command":
+            if opcode == 0x1 and payload == b"outbound":
+                self.on_signal(self.connector_id, outbound=True)
+            elif opcode == 0x1 and payload == b"command":
                 self.on_signal(self.connector_id)
             elif opcode == 0x1 and payload.startswith(b"abort:") and self.on_abort is not None:
                 self.on_abort(self.connector_id, payload[6:].decode("ascii", "replace"))

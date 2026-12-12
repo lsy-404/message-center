@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FluentButton } from '@platform-kit/fluent/vue'
 import { appPath } from './base'
+import GroupSpace from './GroupSpace.vue'
 
 type Entry = {
   id: string, name: string, sender: string, at: string, size: number | null,
@@ -14,6 +15,9 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [], locate: [id: string], native: [] }>()
 const dialog = ref<HTMLDialogElement>()
+const tab = ref<'files' | 'space'>('files')
+const openedSpace = ref(false)
+function openSpace() { openedSpace.value = true; tab.value = 'space' }
 const search = ref('')
 const items = ref<Entry[]>([])
 const next = ref<number | null>(null)
@@ -87,6 +91,20 @@ async function readText(row: Entry) {
   } catch { text.value = '无法预览，请下载后打开。' }
 }
 
+watch(() => props.conversation, () => {
+  generation++
+  clearTimeout(timer)
+  clearTimeout(poll)
+  tab.value = 'files'
+  openedSpace.value = false
+  preview.value = ''
+  search.value = ''
+  clearTimeout(timer)
+  items.value = []
+  next.value = null
+  error.value = ''
+  void load()
+}, { flush: 'sync' })
 watch(search, () => {
   generation++
   clearTimeout(timer)
@@ -95,7 +113,7 @@ watch(search, () => {
   next.value = null
   loading.value = true
   timer = window.setTimeout(() => void load(), 250)
-})
+}, { flush: 'sync' })
 onMounted(() => { dialog.value?.showModal(); void load() })
 onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeout(poll) })
 </script>
@@ -106,8 +124,14 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
       <strong>{{ preview || '群文件' }}</strong>
       <FluentButton tone="subtle" @click="preview ? preview = '' : emit('close')">{{ preview ? '返回' : '关闭' }}</FluentButton>
     </header>
+    <nav v-if="!preview" aria-label="群文件视图">
+      <button type="button" :aria-pressed="tab === 'files'" @click="tab = 'files'">聊天文件</button>
+      <button type="button" :aria-pressed="tab === 'space'" @click="openSpace">群空间</button>
+      <small v-if="tab === 'files'">读取群空间会打开 QQ，可能标为已读</small>
+    </nav>
+    <GroupSpace v-if="openedSpace" v-show="!preview && tab === 'space'" :api="api" :conversation="conversation" :native-available="nativeAvailable" @native="emit('native')" />
     <pre v-if="preview">{{ text }}</pre>
-    <template v-else>
+    <template v-else-if="tab === 'files'">
       <div class="tools">
         <input v-model="search" type="search" maxlength="160" placeholder="搜索文件名或发送人" aria-label="搜索文件名或发送人">
         <FluentButton @click="load()">刷新</FluentButton>
@@ -140,6 +164,10 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
 <style scoped>
 dialog { width: min(660px, 94vw); max-height: 86dvh; border: 1px solid var(--stroke-divider); border-radius: 12px; background: var(--layer-default); color: var(--text-primary); padding: 0; box-shadow: 0 15px 60px rgb(0 0 0 / 20%); }
 dialog[open] { display: flex; flex-direction: column; }
+nav { display: flex; gap: 8px; padding: 12px 18px 8px; align-items: center; flex-wrap: wrap; }
+nav small { flex: 1 1 145px; }
+nav button { padding: 7px 14px; border: 1px solid var(--stroke-divider); border-radius: 6px; background: var(--fluent-control); color: inherit; cursor: pointer; }
+nav button[aria-pressed='true'] { color: var(--accent-aa-text); border-color: var(--accent-aa-text); font-weight: 600; }
 dialog::backdrop { background: rgb(0 0 0 / 32%); }
 header, .tools, article, footer, .buttons { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 header, footer, .tools { padding: 14px 18px; }

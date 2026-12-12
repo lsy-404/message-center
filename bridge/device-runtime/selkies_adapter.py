@@ -32,6 +32,7 @@ import zlib
 
 import network
 from qq_store import clean_name
+from desktop_tree import AdapterError, control_in, find, text_of, walk
 
 REQUEST_TIMEOUT = 15
 MAX_REMEMBERED = 300
@@ -64,10 +65,8 @@ WECHAT_STORE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wechat
 STATE_BASE = os.path.splitext(os.path.abspath(__file__))[0]
 
 APPS = {
-    "wechat": {"app_id": "wechat", "sign_in": ("扫码登录", "当前登录用户", "需在手机上完成登录"), "folder": "折叠的聊天", "prefix": "wx",
-               "park": "文件传输"},
-    "qq": {"app_id": "QQ", "sign_in": ("手机QQ扫码登录", "输入QQ密码"), "folder": "群助手", "prefix": "qq",
-           "park": "我的手机"},
+    "wechat": {"app_id": "wechat", "sign_in": ("扫码登录", "当前登录用户", "需在手机上完成登录"), "folder": "折叠的聊天", "prefix": "wx"},
+    "qq": {"app_id": "QQ", "sign_in": ("手机QQ扫码登录", "输入QQ密码"), "folder": "群助手", "prefix": "qq"},
 }
 # A login page that signs in with one press of a saved account, as a client shows after a start that failed to sign in.
 LOGIN_BUTTONS = {"qq": {"登录", "进入QQ"}, "wechat": {"进入微信", "進入微信", "登录", "Enter Weixin", "Enter WeChat"}}
@@ -152,10 +151,6 @@ SAFE_FILE_NAME = re.compile(r"^[^/\\\x00-\x1f]{1,200}$")
 # QQ's small [表情] faces are under media_nodes' size floor, so only these previews are fetched on their own.
 # A picture still loading is a flat placeholder, which compresses to almost nothing.
 BLANK_PICTURE_BYTES = 1024
-
-
-class AdapterError(Exception):
-    pass
 
 
 def digest(value):
@@ -317,10 +312,32 @@ class Desktop:
     def press(self, control):
         self.click(control["bounds"])
 
+    def direct_press(self, window_id, control, repeat=1):
+        bounds = control.get("bounds")
+        if not bounds or self.call("/desktop").get("focus") != window_id:
+            raise AdapterError("window_not_focused")
+        x, y = (bounds["x"] + bounds["w"] // 2, bounds["y"] + bounds["h"] // 2)
+        self.xdotool("mousemove", str(int(x)), str(int(y)), "click", "--repeat", str(repeat), "--delay", "90", "1")
+
+    def focus_composer(self, window_id, control):
+        env = self.call("/desktop")
+        window = next((w for w in env["windows"] if w["id"] == window_id), None)
+        if not window or env.get("focus") != window_id:
+            raise AdapterError("window_not_focused")
+        if control.get("states", {}).get("focused") and window.get("pid"):
+            pid = self.exec("sh", "-c", "xdotool getwindowfocus getwindowpid 2>/dev/null || true").strip()
+            if pid == str(window["pid"]):
+                return
+        self.direct_press(window_id, control)
+        self.focus_pointer_window()
+
     def press_to_type(self, control):
         """Clicks a text field and makes sure typed keys reach it: the desktop's window manager can show a window as
         active while the X keyboard focus stays on its wallpaper, so the window under the pointer is focused directly."""
         self.press(control)
+        self.focus_pointer_window()
+
+    def focus_pointer_window(self):
         self.exec("sh", "-c", 'eval "$(xdotool getmouselocation --shell)"; '
                               '[ "$(xdotool getwindowfocus)" = "$WINDOW" ] || xdotool windowfocus --sync "$WINDOW"')
 
@@ -340,7 +357,7 @@ class Desktop:
         """Types short ASCII and pastes anything else: `xdotool type` maps other characters to spare keycodes one at a
         time, Chromium-based clients such as QQ drop the characters that land on keycodes they reserve, and long text
         would outlast the input timeout at the typing delay."""
-        if text.isascii() and len(text) <= 200:
+        if text.isascii() and text.isprintable() and len(text) <= 16:
             self.type_keys(text)
             return
         self.exec("sh", "-c", 'printf %s "$1" | xclip -selection clipboard -i >/dev/null 2>&1 && '
@@ -446,30 +463,6 @@ def title_spot(window, tree):
                    and b["y"] < spot["y"] + spot["h"] and spot["y"] < b["y"] + b["h"] for b in controls):
             return spot
     raise AdapterError("window_title_covered")
-
-
-def control_in(tree, pattern):
-    """The first control in `tree` whose ``role "name"`` line matches `pattern`, as Pelorus `look` writes it."""
-    for node in walk(tree):
-        name = node.get("name")
-        line = "{} \"{}\"".format(node.get("role"), name) if name else str(node.get("role"))
-        if node.get("bounds") and re.match(pattern, line):
-            return node
-    return None
-
-
-def walk(node):
-    yield node
-    for child in node.get("children") or []:
-        yield from walk(child)
-
-
-def text_of(node):
-    return (node.get("name") or node.get("text") or "").strip()
-
-
-def find(tree, predicate):
-    return next((node for node in walk(tree) if predicate(node)), None)
 
 
 def type_into(desktop, text, control=None, replace=False):
@@ -716,22 +709,23 @@ def check_account(desktop, driver, request):
         raise AdapterError("account_mismatch")
 
 
-def open_client(desktop, driver):
-    """The client's main window, signed in, maximized and showing its main chat list."""
+def open_client(desktop, driver, target=None):
+    """Keep a verified foreground conversation in place. Otherwise locate the main chat list."""
     app = APPS[driver]
 
     def client_windows():
         return [w for w in desktop.call("/desktop").get("windows") or []
                 if w.get("app_id") == app["app_id"] and w.get("type") == "normal" and w.get("mapped")]
 
-    def main_window():
-        windows = client_windows()
+    def main_window(windows):
         windows.sort(key=lambda w: -(w["rect"][2] * w["rect"][3]))
         for window in windows:
             window_id = int(window["id"])
             tree = desktop.tree(window_id)
             if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
                 raise AdapterError("client_signed_out")
+            if target and window.get("focused") and not window.get("minimized") and chat_input(driver, tree, target)[0]:
+                return window_id, tree
             if main_rows(driver, tree) is None and not in_folder(driver, tree):
                 tab = desktop.control(window_id, r'toggle button "消息' if driver == "qq" else r'button "(WeChat|微信)"')
                 if not tab:
@@ -754,16 +748,19 @@ def open_client(desktop, driver):
                 return window_id, tree
         return None
 
-    if not client_windows() and not restore_from_tray(desktop, driver):
-        raise AdapterError("client_not_running")
-    found = main_window()
+    windows = client_windows()
+    if not windows:
+        if not restore_from_tray(desktop, driver):
+            raise AdapterError("client_not_running")
+        windows = client_windows()
+    found = main_window(windows)
     # A chat opened in a window of its own can leave the main window hidden in the tray.
     if found is None and restore_from_tray(desktop, driver):
-        found = main_window()
+        found = main_window(client_windows())
     if found is None:
         recover_sign_in(desktop, driver, client_windows())
         raise AdapterError("chat_list_hidden")
-    if driver == "qq":
+    if driver == "qq" and not (target and chat_input(driver, found[1], target)[0]):
         close_chat_windows(desktop, client_windows(), found[0])
     return found
 
@@ -1186,12 +1183,10 @@ def scan(request, config):
             "more": more}
 
 
-def chat_input(driver, tree, name, loose=False):
-    """The open chat's input when the open chat is `name`: (node, current text). `loose` also accepts an input named
-    with `name` as a prefix, for a row the list shows with a shorter name than the chat (文件传输 / 文件传输助手);
-    it is only used right after clicking that exact row."""
+def chat_input(driver, tree, name):
+    """Match the full chat title, including the WeChat transfer assistant's expanded label."""
     def named(node_name):
-        return node_name == name or (loose and isinstance(node_name, str) and node_name.startswith(name))
+        return node_name == name or (driver == "wechat" and name == "文件传输" and node_name == "文件传输助手")
     if driver == "wechat":
         node = find(tree, lambda n: n.get("role") == "text" and (n.get("states") or {}).get("editable")
                     and n.get("name") != "搜索" and named(n.get("name")))
@@ -1282,9 +1277,7 @@ def open_conversation(desktop, driver, window_id, tree, name, folded):
                 not stable_click(desktop, window_id, row_locator(driver, list_name, name)):
             raise AdapterError("conversation_not_found")
     else:
-        # QQ's search results hold still while the chat list reorders, so chats are always opened from search.
-        # The search box is QQ's only entry; it loses its "搜索" name once text has been typed and cleared.
-        # Activating the maximized window moves nothing, so the tree read before it still places the controls.
+        # QQ search results stay still while the chat list reorders.
         search = control_in(tree, r'entry\b')
         if not search:
             raise AdapterError("conversation_not_found")
@@ -1294,7 +1287,9 @@ def open_conversation(desktop, driver, window_id, tree, name, folded):
             results[:] = [n for n in walk(desktop.tree(window_id)) if n.get("role") == "list item" and n.get("bounds")]
             return any(qq_result_match(n, name) == "exact" for n in results)
         for query in qq_search_queries(name):
-            type_into(desktop, query, search, replace=True)
+            desktop.direct_press(window_id, search)
+            desktop.focus_pointer_window()
+            type_into(desktop, query, replace=True)
             wait_for(exact_listed, 3, every=0.1)
             exact = [n for n in results if qq_result_match(n, name) == "exact"]
             truncated = [n for n in results if qq_result_match(n, name) == "truncated"]
@@ -1305,11 +1300,11 @@ def open_conversation(desktop, driver, window_id, tree, name, folded):
             # Escape would hide the client to the tray, so the search text is cleared by hand.
             clear_input(desktop)
             raise AdapterError("conversation_not_found")
-        desktop.click(match["bounds"])
+        desktop.direct_press(window_id, match)
 
     def opened():
         tree = desktop.tree(window_id)
-        return tree if chat_input(driver, tree, name, loose=True)[0] is not None else None
+        return tree if chat_input(driver, tree, name)[0] is not None else None
     tree = wait_for(opened, 4, every=0.1)
     if tree is None:
         raise AdapterError("conversation_open_failed")
@@ -1367,10 +1362,10 @@ def pick_mention(desktop, driver, window_id, name):
 
 
 def type_text(desktop, driver, window_id, tree, name, body, mentions=()):
-    node, _ = chat_input(driver, tree, name, loose=True)
+    node, _ = chat_input(driver, tree, name)
     if node is None or not node.get("bounds"):
         raise AdapterError("input_not_found")
-    desktop.press_to_type(node)
+    desktop.focus_composer(window_id, node)
     for is_mention, text in mention_parts(body, mentions):
         if is_mention:
             desktop.type_keys("@")
@@ -1379,13 +1374,8 @@ def type_text(desktop, driver, window_id, tree, name, body, mentions=()):
             pick_mention(desktop, driver, window_id, text)
             time.sleep(0.2)
             continue
-        lines = text.split("\n")
-        if lines[0]:
-            desktop.write(lines[0])
-        for line in lines[1:]:
-            desktop.key("shift+Return")
-            if line:
-                desktop.write(line)
+        if text:
+            desktop.write(text)
 
 
 def clear_input(desktop):
@@ -1423,41 +1413,46 @@ def dialog_windows(desktop):
     return {int(w["id"]): w for w in desktop.windows() if w.get("type") == "dialog" and w.get("mapped")}
 
 
-def pick_file(desktop, driver, window_id, button, path):
-    """Opens the chat's file picker with the toolbar `button` and chooses `path` in it. WeChat's picker is a Qt dialog
-    with an accessible file name field; QQ's is a GTK dialog without accessibility, driven from its location bar."""
-    control = desktop.control(window_id, r'button "{}"'.format(re.escape(button)))
+def new_file_dialog(desktop, driver, window_id, before):
+    def opened():
+        return next((key for key, win in dialog_windows(desktop).items() if key not in before
+                     and (driver != "qq" or win.get("parent") == window_id)), None)
+    dialog = wait_for(opened, 5, every=0.1)
+    if dialog is None:
+        raise AdapterError("file_dialog_missing")
+    if desktop.call("/desktop").get("focus") != dialog:
+        desktop.activate(dialog)
+    if desktop.call("/desktop").get("focus") != dialog:
+        raise AdapterError("window_not_focused")
+    return dialog
+
+
+def pick_file(desktop, driver, window_id, control, path):
+    """Choose a file through the focused Qt name field or the QQ GTK location bar."""
     if not control:
         raise AdapterError("file_button_not_found")
     before = set(dialog_windows(desktop))
-    desktop.press(control)
-    dialog = None
-    for _ in range(10):
-        time.sleep(0.5)
-        opened = [key for key in dialog_windows(desktop) if key not in before]
-        if opened:
-            dialog = opened[0]
-            break
-    if dialog is None:
-        raise AdapterError("file_dialog_missing")
+    desktop.direct_press(window_id, control)
+    dialog = new_file_dialog(desktop, driver, window_id, before)
     if driver == "wechat":
-        field = desktop.control(dialog, r'text "文件名称')
-        if field:
-            type_into(desktop, path, field, replace=True)
-            desktop.key("Return")
+        field = wait_for(lambda: desktop.control(dialog, r'text "文件名称'), 2, every=0.1)
+        if not field:
+            raise AdapterError("file_field_missing")
+        desktop.focus_composer(dialog, field)
+        type_into(desktop, path, replace=True)
     else:
-        desktop.activate(dialog)
         desktop.key("ctrl+l")
-        time.sleep(0.4)
+        time.sleep(0.2)
+        if desktop.call("/desktop").get("focus") != dialog:
+            raise AdapterError("window_not_focused")
         desktop.write(path)
-        time.sleep(0.3)
-        desktop.key("Return")
-    for _ in range(10):
-        time.sleep(0.5)
-        if dialog not in dialog_windows(desktop):
-            return
-    desktop.tool("window", action="close", window=dialog)
-    raise AdapterError("file_not_chosen")
+        time.sleep(0.2)
+    if desktop.call("/desktop").get("focus") != dialog:
+        raise AdapterError("window_not_focused")
+    desktop.key("Return")
+    if not wait_for(lambda: dialog not in dialog_windows(desktop), 5, every=0.1):
+        desktop.tool("window", action="close", window=dialog)
+        raise AdapterError("file_not_chosen")
 
 
 def message_tail(driver, tree):
@@ -1499,48 +1494,46 @@ def qq_file_confirmation(tree, name, file_name):
                for n in walk(tree))
 
 
-def send_file(desktop, driver, window_id, name, attachment, path):
-    """Puts one file in the chat and sends it. Returns the tail to verify against; raises AdapterError before the
-    file is sent and returns normally once the client was told to send it."""
-    tree = desktop.tree(window_id)
+def send_file(desktop, driver, window_id, tree, name, attachment, path):
+    """Submit one file only after verifying the native selection and its recipient."""
+    node, draft = chat_input(driver, tree, name)
+    if node is None or collapse(draft) or not plain_draft(driver, node, draft):
+        raise AdapterError("input_mismatch")
     before = message_tail(driver, tree)
     as_image = attachment["mimeType"] in IMAGE_TYPES
     if driver == "wechat":
-        pick_file(desktop, driver, window_id, "发送文件", path)
-        time.sleep(0.8)
-        node, held = chat_input(driver, desktop.tree(window_id), name, loose=True)
-        if node is None or collapse(held) != "￼":
-            clear_input(desktop)
-            raise AdapterError("input_mismatch")
-        desktop.key("Return")
-        return before, as_image
-    image_button = as_image and desktop.control(window_id, r'button "图片"')
-    if image_button:
-        pick_file(desktop, driver, window_id, "图片", path)
-        time.sleep(0.8)
-        node, _ = chat_input(driver, desktop.tree(window_id), name, loose=True)
-        held = "".join(text_of(n) or (n.get("text") or "") for n in walk(node) if n.get("role") == "paragraph") \
-            if node else ""
-        if node is None or re.sub(r"[\s​]", "", held) != "￼":
-            clear_input(desktop)
-            raise AdapterError("input_mismatch")
-        send_button = desktop.control(window_id, r'button "发送"')
-        if not send_button:
-            clear_input(desktop)
-            raise AdapterError("send_button_not_found")
-        desktop.press(send_button)
-        return before, True
-    pick_file(desktop, driver, window_id, "文件", path)
-    time.sleep(1)
-    tree = desktop.tree(window_id)
-    send_button = desktop.control(window_id, r'button "发送\(\d+\)"')
-    if not send_button or not qq_file_confirmation(tree, name, attachment["fileName"]):
-        close = desktop.control(window_id, r'button "关闭"')
-        if close:
-            desktop.press(close)
+        control = control_in(tree, r'button "发送文件"')
+    else:
+        control = control_in(tree, r'button "图片"') if as_image else None
+        as_image = bool(control)
+        control = control or control_in(tree, r'button "文件"')
+    pick_file(desktop, driver, window_id, control, path)
+
+    def ready():
+        current = desktop.tree(window_id)
+        if driver == "qq" and not as_image:
+            if qq_file_confirmation(current, name, attachment["fileName"]):
+                return control_in(current, r'button "发送\(1\)"')
+            return None
+        node, held = chat_input(driver, current, name)
+        if not node:
+            return None
+        if driver == "wechat":
+            return node if collapse(held) == "\ufffc" else None
+        held = "".join(text_of(n) or (n.get("text") or "") for n in walk(node) if n.get("role") == "paragraph")
+        if re.sub(r"[\s\u200b]", "", held) == "\ufffc":
+            return control_in(current, r'button "发送"')
+
+    control = wait_for(ready, 4, every=0.1)
+    if not control:
         raise AdapterError("file_confirmation_mismatch")
-    desktop.press(send_button)
-    return before, False
+    if driver == "wechat":
+        if desktop.call("/desktop").get("focus") != window_id:
+            raise AdapterError("window_not_focused")
+        desktop.key("Return")
+    else:
+        desktop.direct_press(window_id, control)
+    return before, as_image
 
 
 def wait_for(check, seconds, every=0.3):
@@ -1586,7 +1579,7 @@ def put_back_draft(desktop, driver, window_id, name, draft):
     """Types a draft set aside for the send back into the chat input, when the input is still empty."""
     try:
         tree = desktop.tree(window_id)
-        node, current = chat_input(driver, tree, name, loose=True)
+        node, current = chat_input(driver, tree, name)
         if node is None or collapse(current):
             return
         type_text(desktop, driver, window_id, tree, name, draft)
@@ -1637,29 +1630,39 @@ def deliver(request, config, held):
             return refused("conversation_unknown")
         name = target["name"]
         staged = outgoing_files(entry, attachments, request.get("commandId")) if attachments else []
-        window_id, tree = open_client(desktop, driver)
         check_account(desktop, driver, request)
-        # open_conversation raises the window when it has to open the chat; an open chat's input is checked after typing.
+        window_id, tree = open_client(desktop, driver, name)
+        desktop.activate(window_id)
         tree = open_conversation(desktop, driver, window_id, tree, name, bool(target.get("folder")))
-        node, draft = chat_input(driver, tree, name, loose=True)
+        node, draft = chat_input(driver, tree, name)
+        if not node:
+            return refused("input_not_found")
+        if not plain_draft(driver, node, draft):
+            return refused("draft_present")
         if collapse(draft):
-            if not plain_draft(driver, node, draft):
-                return refused("draft_present")
-            desktop.press_to_type(node)
+            desktop.focus_composer(window_id, node)
             clear_input(desktop)
 
             def emptied():
                 current = desktop.tree(window_id)
-                return None if collapse(chat_input(driver, current, name, loose=True)[1]) else current
+                field, text = chat_input(driver, current, name)
+                return current if field and not collapse(text) else None
             tree = wait_for(emptied, 2, every=0.1)
             if not tree:
                 return refused("draft_present")
             held.append((desktop, driver, window_id, name, draft))
         for attachment, path in staged:
-            before, as_image = send_file(desktop, driver, window_id, name, attachment, path)
+            before, as_image = send_file(desktop, driver, window_id, tree, name, attachment, path)
             dispatched = True
-            if not wait_for(lambda: file_landed(driver, message_tail(driver, desktop.tree(window_id)), before,
-                                                attachment, as_image), FILE_SEND_WAIT_S):
+
+            def landed_file():
+                current = desktop.tree(window_id)
+                if chat_input(driver, current, name)[0] and file_landed(
+                        driver, message_tail(driver, current), before, attachment, as_image):
+                    return current
+
+            tree = wait_for(landed_file, FILE_SEND_WAIT_S, every=0.2)
+            if not tree:
                 return {"ok": False, "error": "send_unverified"}
         now = int(time.time() * 1000)
         if not body:
@@ -1668,8 +1671,6 @@ def deliver(request, config, held):
             save_state(state)
             return {"ok": True, "receipt": "{}:{}:{}".format(conversation, digest(json.dumps(
                 [a["fileName"] for a in attachments], ensure_ascii=False)), now)}
-        if staged:
-            tree = desktop.tree(window_id)
         before_text, before_count = last_message(driver, tree)
         try:
             type_text(desktop, driver, window_id, tree, name, body, mentions)
@@ -1680,7 +1681,7 @@ def deliver(request, config, held):
 
         def typed_in():
             current = desktop.tree(window_id)
-            node, typed = chat_input(driver, current, name, loose=True)
+            node, typed = chat_input(driver, current, name)
             if node is None:
                 return None
             if not mentions:
@@ -1700,14 +1701,16 @@ def deliver(request, config, held):
     try:
         send_button = control_in(tree, r'button "发送"') if driver == "qq" else None
         if send_button:
-            desktop.press(send_button)
-        else:
+            desktop.direct_press(window_id, send_button)
+        elif driver == "wechat" and desktop.call("/desktop").get("focus") == window_id:
             desktop.key("Return")
+        else:
+            return refused("send_control_missing")
         deadline = time.time() + 5
         while time.time() < deadline:
             time.sleep(0.1)
             tree = desktop.tree(window_id)
-            node, remaining = chat_input(driver, tree, name, loose=True)
+            node, remaining = chat_input(driver, tree, name)
             last, count = last_message(driver, tree)
             fresh = collapse(before_text) != collapse(body) or count != before_count
             landed = collapse(last) == collapse(body) or (
@@ -1793,7 +1796,7 @@ def pat(request, config):
         window_id, tree = open_client(desktop, driver)
         check_account(desktop, driver, request)
         tree = open_conversation(desktop, driver, window_id, tree, name, bool(target.get("folder")))
-        _, draft = chat_input(driver, tree, name, loose=True)
+        _, draft = chat_input(driver, tree, name)
         if collapse(draft):
             return {"ok": False, "dispatched": False, "error": "draft_present"}
         before_text, before_count = last_message(driver, tree)
@@ -1831,7 +1834,7 @@ def pat(request, config):
             state["recent"].setdefault(conversation, []).append({"t": digest(collapse(notice)), "at": now})
             save_state(state)
             return {"ok": True, "receipt": "{}:{}:{}".format(conversation, digest(notice), now)}
-        _, draft = chat_input(driver, desktop.tree(window_id), name, loose=True)
+        _, draft = chat_input(driver, desktop.tree(window_id), name)
         if collapse(draft):
             # The click took the menu's other entry and left a mention in the input.
             clear_input(desktop)
@@ -2130,16 +2133,26 @@ def wechat_received_file(desktop, file_name):
     return result.stdout.decode("utf-8", "replace") or None
 
 
-def save_file_as(desktop, driver, window_id, node, entry, file_name):
-    """Saves a file message through its context menu's 另存为 into the outgoing folder; returns the host path."""
+def save_file_as(desktop, driver, window_id, node, entry, file_name, limit):
+    """Read a private copy selected through the client’s 另存为 menu."""
     host = os.path.expanduser(str(entry.get("outgoingDirectory") or ""))
     inside = str(entry.get("containerOutgoingDirectory") or "").rstrip("/")
     if not host or not os.path.isabs(host) or not inside.startswith("/"):
         raise AdapterError("attachments_unconfigured")
-    folder = "fetch-" + secrets.token_hex(6)
-    os.makedirs(os.path.join(host, folder), mode=0o777)
-    os.chmod(os.path.join(host, folder), 0o777)
-    bounds = node["bounds"]
+    if not SAFE_FILE_NAME.fullmatch(file_name) or file_name in (".", ".."):
+        raise AdapterError("invalid_filename")
+    with tempfile.TemporaryDirectory(prefix="fetch-", dir=host) as directory:
+        os.chmod(directory, 0o777)
+        path = os.path.join(directory, file_name)
+        target = "{}/{}/{}".format(inside, os.path.basename(directory), file_name)
+        save_dialog(desktop, driver, window_id, node["bounds"], path, target)
+        with open(path, "rb") as handle:
+            return handle.read(limit + 1)
+
+
+def save_dialog(desktop, driver, window_id, bounds, path, target):
+    if desktop.call("/desktop").get("focus") != window_id:
+        raise AdapterError("window_not_focused")
     before = set(dialog_windows(desktop))
     desktop.click(bounds, button="right")
     time.sleep(0.8)
@@ -2150,34 +2163,26 @@ def save_file_as(desktop, driver, window_id, node, entry, file_name):
         desktop.click({"x": bounds["x"] + bounds["w"] / 2, "y": 18, "w": 0, "h": 0})
         raise AdapterError("save_menu_missing")
     desktop.press(save_item)
-    dialog = None
-    for _ in range(10):
-        time.sleep(0.5)
-        opened = [key for key in dialog_windows(desktop) if key not in before]
-        if opened:
-            dialog = opened[0]
-            break
-    if dialog is None:
-        raise AdapterError("file_dialog_missing")
-    target = "{}/{}/{}".format(inside, folder, file_name)
+    dialog = new_file_dialog(desktop, driver, window_id, before)
     field = None
     if driver == "wechat":
-        field = desktop.control(dialog, r'text "文件名')
-    else:
-        desktop.activate(dialog)
+        field = wait_for(lambda: desktop.control(dialog, r'text "文件名'), 2, every=0.1)
+        if not field:
+            raise AdapterError("file_field_missing")
     type_into(desktop, target, field, replace=True)
+    if desktop.call("/desktop").get("focus") != dialog:
+        raise AdapterError("window_not_focused")
     desktop.key("Return")
-    path = os.path.join(host, folder, file_name)
     previous = -1
     for _ in range(120):
         time.sleep(0.5)
         if dialog in dialog_windows(desktop) and _ == 10:
             desktop.tool("window", action="close", window=dialog)
             raise AdapterError("file_not_saved")
-        if os.path.isfile(path):
+        if os.path.isfile(path) and not os.path.islink(path):
             size = os.path.getsize(path)
             if size > 0 and size == previous:
-                return path
+                return
             previous = size
     raise AdapterError("file_not_saved")
 
@@ -2696,15 +2701,51 @@ def fetch(request, config):
         nodes = media_nodes(driver, desktop.tree(window_id), kind, file_name)
         if not nodes:
             return {"ok": False, "error": "media_not_visible"}
-        path = save_file_as(desktop, driver, window_id, nodes[-1], entry, file_name)
-        with open(path, "rb") as handle:
-            data = handle.read()
-        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        data = save_file_as(desktop, driver, window_id, nodes[-1], entry, file_name, int(request["maxMediaBytes"]))
         return {"ok": True, "attachment": stage_media(request, data, file_name, "application/octet-stream")}
     except AdapterError as error:
         return {"ok": False, "error": str(error)}
     except OSError:
         return {"ok": False, "error": "media_staging_failed"}
+
+
+def group_space(request, config):
+    from qq_space import GroupSpace
+    if request.get("driver") != "qq":
+        return {"ok": False, "error": "group_space_unavailable"}
+    try:
+        desktop, entry = container(config, request.get("profile"))
+        if request.get("releaseWindow"):
+            window = request["releaseWindow"]
+            if GroupSpace.minimized(desktop, window):
+                desktop.tool("window", action="close", window=window)
+            return {"ok": True}
+        target = load_state(request["profile"])["conversations"].get(request.get("conversationExternalId"))
+        if not target:
+            raise AdapterError("conversation_unknown")
+        check_account(desktop, "qq", request)
+        name = target["name"]
+        window_id, tree = None, None
+        session = request.get("session")
+        if session and not GroupSpace.minimized(desktop, session["window"]):
+            request.pop("session")
+        if not request.get("session"):
+            window_id, tree = open_client(desktop, "qq", name)
+            desktop.activate(window_id)
+            tree = open_conversation(desktop, "qq", window_id, tree, name, bool(target.get("folder")))
+            if chat_input("qq", tree, name)[0] is None:
+                raise AdapterError("group_space_changed")
+        with GroupSpace(desktop, name, window_id, tree) as space:
+            result = space.read(request)
+            if not request.get("download"):
+                return result
+            node, file_name = result
+            data = save_file_as(desktop, "qq", space.window, node, entry, file_name, int(request["maxMediaBytes"]))
+            return {"ok": True, "attachment": stage_media(request, data, file_name, "application/octet-stream")}
+    except AdapterError as error:
+        return {"ok": False, "error": str(error)}
+    except OSError:
+        return {"ok": False, "error": "group_space_unavailable"}
 
 
 def handle(request):
@@ -2723,6 +2764,8 @@ def handle(request):
         return recall(request, config)
     if operation == "fetch":
         return fetch(request, config)
+    if operation == "group_space":
+        return group_space(request, config)
     if operation != "scan":
         return {"ok": False, "error": "operation_unsupported"}
     try:

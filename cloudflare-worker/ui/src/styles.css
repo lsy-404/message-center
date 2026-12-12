@@ -898,6 +898,8 @@ button { color: inherit; }
 
 /* Composer */
 
+.queue-blocked { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-bottom: 8px; font-size: 12px; color: var(--text-secondary); }
+.queue-blocked span { flex: 1; }
 .composer { padding: 10px clamp(14px, 4vw, 52px) 14px; border-top: 1px solid var(--stroke-divider); background: var(--layer-default); }
 .staged-files { display: flex; gap: 6px; margin-bottom: 8px; overflow-x: auto; }
 .staged-files button {

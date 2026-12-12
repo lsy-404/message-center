@@ -316,7 +316,6 @@ function resetHistory() {
 watch(() => [selectedContactId.value, selectedId.value], resetHistory, { flush: 'sync' })
 const draftCache = new Map<string, string>()
 const stagedCache = new Map<string, StagedAttachment[]>()
-const sendingConversationIds = ref(new Set<string>())
 const acceptedMessages = ref(new Map<string, Message>())
 const uploadingConversationIds = ref(new Set<string>())
 const avatarRetryStates = ref(new Map<string, AvatarRetryState>())
@@ -576,7 +575,9 @@ const threadEntries = computed(() => {
       && !messages.some((item) => item.id === message.id),
   )
   const ordered = pending.length
-    ? [...messages, ...pending].sort((left, right) => left.occurredAt.localeCompare(right.occurredAt))
+    ? [...messages, ...pending].sort((left, right) =>
+        Number(left.deliveryState?.startsWith('local_') ?? false) - Number(right.deliveryState?.startsWith('local_') ?? false)
+        || left.occurredAt.localeCompare(right.occurredAt))
     : messages
   return buildThreadEntries(ordered, nowTick.value)
 })
@@ -660,7 +661,6 @@ const canSend = computed(() => {
   const hasText = Boolean(draft.value.trim())
   const hasFiles = staged.value.length > 0 || uploadingConversationIds.value.has(selectedId.value)
   return Boolean(selectedConversation.value)
-    && !sendingConversationIds.value.has(selectedId.value)
     && (hasText || hasFiles)
     && (!hasText || (canSendText.value && draft.value.length <= maxTextLength))
     && (!hasFiles || (canSendFiles.value
@@ -756,6 +756,9 @@ function deliveryStateInfo(message: Message): StatusInfo | null {
     return { label: `撤回失败：${message.recallError}`, tone: 'warning', icon: 'warning' }
   }
   return ({
+    local_waiting: { label: '等待提交', tone: 'muted', icon: 'clock' },
+    local_failed: { label: '提交失败', tone: 'danger', icon: 'error' },
+    local_paused: { label: '已暂停', tone: 'warning', icon: 'warning' },
     queued: { label: '等待发送', tone: 'muted', icon: 'clock' },
     recalling: { label: '撤回中', tone: 'muted', icon: 'clock' },
     delivered: { label: '已发送', tone: 'success', icon: 'check' },
@@ -2471,49 +2474,20 @@ function toggleStickers() {
   if (stickerOpen.value && !stickersLoading.value) void loadStickers()
 }
 
-async function pickSticker(sticker: Sticker) {
+function pickSticker(sticker: Sticker) {
   stickerOpen.value = false
   const conversation = selectedConversation.value
-  if (!conversation || sendingConversationIds.value.has(conversation.id)
-      || uploadingConversationIds.value.has(conversation.id)) return
-  const targetConversationId = conversation.id
-  sendingConversationIds.value = new Set([...sendingConversationIds.value, targetConversationId])
-  try {
-    const response = await fetch(sticker.path, { credentials: 'same-origin' })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const form = new FormData()
-    form.append('file', new File([await response.blob()], sticker.fileName, { type: sticker.mimeType }))
-    const { attachment } = await api<{ attachment: StagedAttachment }>('/api/files', { method: 'POST', body: form })
-    try {
-      await api('/api/messages/send', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          conversationId: targetConversationId,
-          body: '',
-          attachmentIds: [attachment.id],
-          clientRequestId: `web-${crypto.randomUUID()}`,
-        }),
-      })
-    } catch (error) {
-      await api(`/api/files/${encodeURIComponent(attachment.id)}`, { method: 'DELETE' }).catch(() => {})
-      throw error
-    }
-  } catch (error) {
-    notify(`表情发送失败：${error instanceof Error ? error.message : String(error)}`)
-    return
-  } finally {
-    const remaining = new Set(sendingConversationIds.value)
-    remaining.delete(targetConversationId)
-    sendingConversationIds.value = remaining
-  }
-  notify('已加入发送队列')
-  if (selectedId.value === targetConversationId) pendingScrollToBottomId = targetConversationId
-  try {
-    await load(selectedId.value, true, selectedId.value === targetConversationId)
-  } catch {
-    notify('已加入发送队列，列表稍后自动刷新')
-  }
+  if (!conversation || !canSendImages.value || uploadingConversationIds.value.has(conversation.id)) return
+  void enqueueSend({ conversation, sticker, body: '', mentions: [], files: [] })
+}
+
+async function stageSticker(sticker: Sticker) {
+  const response = await fetch(sticker.path, { credentials: 'same-origin' })
+  if (!response.ok) throw new Error('sticker_unavailable')
+  const form = new FormData()
+  form.append('file', new File([await response.blob()], sticker.fileName, { type: sticker.mimeType }))
+  const { attachment } = await api<{ attachment: StagedAttachment }>('/api/files', { method: 'POST', body: form })
+  return attachment
 }
 
 const packManageOpen = ref(false)
@@ -2703,90 +2677,157 @@ async function removeStaged(index: number) {
   }
 }
 
-async function send() {
+type LocalSend = {
+  id: string
+  conversation: Conversation
+  body: string
+  mentions: string[]
+  files: StagedAttachment[]
+  sticker?: Sticker
+  occurredAt: string
+  failed: boolean
+  paused?: boolean
+  request?: { fingerprint: string, clientRequestId: string }
+}
+const localSends = ref<LocalSend[]>([])
+const processingSends = new Set<string>()
+const composerQueue = computed(() => localSends.value.filter((item) => item.conversation.id === selectedId.value))
+
+function updateLocalSendMessage(item: LocalSend) {
+  const pending = new Map(acceptedMessages.value)
+  pending.set(item.id, {
+    id: item.id, conversationId: item.conversation.id, connectorId: item.conversation.connectorId,
+    channelLabel: channelLabel(item.conversation), accountLabel: connectorAccount(item.conversation.connectorId),
+    direction: 'outbound', senderName: '我', authorRole: 'owner', body: item.sticker ? '[表情]' : item.body,
+    occurredAt: item.occurredAt, contentType: item.files.length ? 'mixed' : 'text',
+    deliveryState: item.failed ? (item.paused ? 'local_paused' : 'local_failed') : 'local_waiting', attachments: item.files,
+  })
+  acceptedMessages.value = pending
+}
+
+async function processLocalSends(conversationId: string) {
+  if (processingSends.has(conversationId)) return
+  processingSends.add(conversationId)
+  try {
+    while (true) {
+      const item = localSends.value.find((entry) => entry.conversation.id === conversationId)
+      if (!item || item.failed) break
+      try {
+        if (item.sticker && !item.files.length) {
+          item.files = [await stageSticker(item.sticker)]
+          updateLocalSendMessage(item)
+        }
+        const pendingRequest = item.request ?? await getPendingSendRequestKey(conversationId, item.body, item.files.map((file) => file.id))
+        item.request = pendingRequest
+        const accepted = await api<{ ok: boolean, messageId?: string, commandId?: string, state?: string }>('/api/messages/send', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            conversationId, body: item.body, attachmentIds: item.files.map((file) => file.id),
+            ...(item.mentions.length ? { mentions: item.mentions } : {}),
+            clientRequestId: pendingRequest.clientRequestId,
+          }),
+        })
+        const state = accepted.state
+        if (!isAcceptedSendResponse(accepted)) throw new Error('send_acceptance_unconfirmed')
+        try {
+          clearPendingSendRequestKey(pendingRequest.fingerprint, pendingRequest.clientRequestId)
+        } catch {
+          notify('消息已提交，浏览器未能清理发送记录。')
+        }
+        const pending = new Map(acceptedMessages.value)
+        const localMessage = pending.get(item.id)
+        pending.delete(item.id)
+        if (localMessage && !snapshot.value.messages.some((message) => message.id === accepted.messageId)) {
+          pending.set(accepted.messageId!, {
+            ...localMessage, id: accepted.messageId!,
+            deliveryState: state === 'completed' ? 'delivered' : state === 'manual_review' ? 'uncertain'
+              : state === 'pending' || state === 'leased' ? 'queued' : state || 'queued',
+          })
+        }
+        acceptedMessages.value = pending
+        localSends.value = localSends.value.filter((entry) => entry.id !== item.id)
+        refreshLoop?.wake()
+      } catch (error) {
+        item.failed = true
+        updateLocalSendMessage(item)
+        notify(`发送失败：${error instanceof Error ? error.message : String(error)}`)
+        break
+      }
+    }
+  } finally {
+    processingSends.delete(conversationId)
+  }
+}
+
+function retryLocalSend(message: Pick<Message, 'id'>) {
+  const item = localSends.value.find((entry) => entry.id === message.id)
+  if (!item || !item.failed) return
+  item.failed = false
+  item.paused = false
+  updateLocalSendMessage(item)
+  void processLocalSends(item.conversation.id)
+}
+
+function removeLocalSend(message: Pick<Message, 'id'>) {
+  const item = localSends.value.find((entry) => entry.id === message.id)
+  if (!item || !item.failed) return
+  if (!window.confirm('提交结果可能尚未确认，消息可能已经发送。移除本地记录后，后续消息将暂停，确定移除吗？')) return
+  try {
+    if (item.request) clearPendingSendRequestKey(item.request.fingerprint, item.request.clientRequestId)
+  } catch (error) {
+    notify(`无法移除：${error instanceof Error ? error.message : String(error)}`)
+    return
+  }
+  localSends.value = localSends.value.filter((entry) => entry.id !== item.id)
+  const pending = new Map(acceptedMessages.value)
+  pending.delete(item.id)
+  acceptedMessages.value = pending
+  const next = localSends.value.find((entry) => entry.conversation.id === item.conversation.id)
+  if (next) {
+    next.failed = true
+    next.paused = true
+    updateLocalSendMessage(next)
+  }
+}
+
+function warnPendingSends(event: BeforeUnloadEvent) {
+  if (!localSends.value.length) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+async function enqueueSend(input: Pick<LocalSend, 'conversation' | 'body' | 'mentions' | 'files' | 'sticker'>) {
+  const item: LocalSend = {
+    ...input, id: 'local-' + crypto.randomUUID(), occurredAt: new Date().toISOString(), failed: false,
+  }
+  const { conversation } = item
+  localSends.value = [...localSends.value, item]
+  updateLocalSendMessage(item)
+  void processLocalSends(conversation.id)
+  if (!historicalThread.value) {
+    pendingScrollToBottomId = conversation.id
+    await nextTick()
+    if (!overlayPane.value && !historicalThread.value && selectedId.value === conversation.id) threadVirtualizer.value.scrollToEnd()
+  }
+}
+
+function send() {
   const conversation = selectedConversation.value
-  if (!conversation || !canSend.value || sendingConversationIds.value.has(conversation.id)) return
+  if (!conversation || !canSend.value) return
   if (uploadingConversationIds.value.has(conversation.id)) {
     sendAfterUpload.value = conversation.id
     return
   }
-  const targetConversationId = conversation.id
-  const sentDraft = draft.value
-  const sentMentions = mentionable.value
-    ? rememberedMentions.value.filter((name) => sentDraft.includes(`@${name}`)) : []
-  const sentFiles = [...staged.value]
-  const occurredAt = new Date().toISOString()
-  sendingConversationIds.value = new Set([...sendingConversationIds.value, targetConversationId])
-  try {
-    const pendingRequest = await getPendingSendRequestKey(
-      targetConversationId, sentDraft, sentFiles.map((file) => file.id),
-    )
-    const accepted = await api<{
-      ok: boolean
-      messageId?: string
-      commandId?: string
-      state?: string
-    }>('/api/messages/send', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        conversationId: conversation.id,
-        body: sentDraft,
-        attachmentIds: sentFiles.map((file) => file.id),
-        ...(sentMentions.length ? { mentions: sentMentions } : {}),
-        clientRequestId: pendingRequest.clientRequestId,
-      }),
-    })
-    const state = accepted.state
-    if (!isAcceptedSendResponse(accepted)) throw new Error('send_acceptance_unconfirmed')
-    const messageId = accepted.messageId
-    if (!snapshot.value.messages.some((message) => message.id === messageId)) {
-      const pending = new Map(acceptedMessages.value)
-      pending.set(messageId, {
-        id: messageId, conversationId: targetConversationId, connectorId: conversation.connectorId,
-        channelLabel: channelLabel(conversation), accountLabel: connectorAccount(conversation.connectorId),
-        direction: 'outbound', senderName: '我', authorRole: 'owner',
-        body: sentDraft, occurredAt, contentType: sentFiles.length ? 'mixed' : 'text',
-        deliveryState: state === 'pending' ? 'queued' : state || 'queued', attachments: sentFiles,
-      })
-      acceptedMessages.value = pending
-    }
-    try {
-      clearPendingSendRequestKey(pendingRequest.fingerprint, pendingRequest.clientRequestId)
-    } catch {
-      // The accepted command remains recoverable with this request key.
-    }
-  } catch (error) {
-    notify(`发送失败：${error instanceof Error ? error.message : String(error)}`)
-    return
-  } finally {
-    const remaining = new Set(sendingConversationIds.value)
-    remaining.delete(targetConversationId)
-    sendingConversationIds.value = remaining
-  }
-  if (draftCache.get(targetConversationId) === sentDraft) draftCache.delete(targetConversationId)
-  const sentFileIds = new Set(sentFiles.map((file) => file.id))
-  const cachedFiles = stagedCache.get(targetConversationId)
-  if (cachedFiles) {
-    const remaining = cachedFiles.filter((file) => !sentFileIds.has(file.id))
-    if (remaining.length) stagedCache.set(targetConversationId, remaining)
-    else stagedCache.delete(targetConversationId)
-  }
-  if (selectedId.value === targetConversationId) {
-    if (draft.value === sentDraft) {
-      draft.value = ''
-      rememberedMentions.value = []
-    }
-    staged.value = staged.value.filter((file) => !sentFileIds.has(file.id))
-  }
-  if (selectedId.value === targetConversationId && !historicalThread.value) {
-    pendingScrollToBottomId = targetConversationId
-    await nextTick()
-    if (!overlayPane.value && !historicalThread.value && selectedId.value === targetConversationId) threadVirtualizer.value.scrollToEnd()
-  } else {
-    notify('已加入发送队列')
-  }
-  refreshLoop?.wake()
+  void enqueueSend({
+    conversation, body: draft.value, files: [...staged.value],
+    mentions: mentionable.value ? rememberedMentions.value.filter((name) => draft.value.includes('@' + name)) : [],
+  })
+  draft.value = ''
+  staged.value = []
+  rememberedMentions.value = []
+  draftCache.delete(conversation.id)
+  stagedCache.delete(conversation.id)
 }
 
 const MENTION_TRIGGER = /(^|\s)@([^\s@]{0,64})$/
@@ -3109,6 +3150,7 @@ function clearMailResultParams(params: URLSearchParams) {
 }
 
 onMounted(() => {
+  window.addEventListener('beforeunload', warnPendingSends)
   window.addEventListener('message', onTerminalMessage)
   window.addEventListener('popstate', onTerminalPopState)
   navigator.serviceWorker?.addEventListener('message', onNotificationMessage)
@@ -3167,6 +3209,7 @@ onMounted(() => {
 onUnmounted(() => {
   sendAfterUpload.value = ''
   clearThreadLocation()
+  window.removeEventListener('beforeunload', warnPendingSends)
   window.removeEventListener('message', onTerminalMessage)
   window.removeEventListener('popstate', onTerminalPopState)
   navigator.serviceWorker?.removeEventListener('message', onNotificationMessage)
@@ -3825,12 +3868,16 @@ onUnmounted(() => {
                 <p v-if="entry.delivery || entry.aiRead" class="message-status">
                   <span v-if="entry.delivery" class="message-delivery-state" :class="`tone-${entry.delivery.tone}`"><AppIcon :name="entry.delivery.icon" :size="12" />{{ entry.delivery.label }}</span>
                   <button
-                    v-if="entry.message.retryable"
+                    v-if="entry.message.retryable || entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
                     type="button"
                     class="message-retry"
                     :disabled="retryingMessageIds.has(entry.message.id)"
-                    @click="retrySend(entry.message)"
-                  ><AppIcon name="refresh" :size="12" />重试</button>
+                    @click="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused' ? retryLocalSend(entry.message) : retrySend(entry.message)"
+                  ><AppIcon name="refresh" :size="12" />{{ entry.message.deliveryState === 'local_paused' ? '继续发送' : '重试' }}</button>
+                  <button
+                    v-if="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
+                    type="button" class="message-retry" @click="removeLocalSend(entry.message)"
+                  >移除</button>
                   <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
                 </p>
               </div>
@@ -3838,7 +3885,7 @@ onUnmounted(() => {
           </div>
           </div>
 
-          <div v-if="!snapshot.messages.length && !detailLoading" class="empty-state thread-empty">
+          <div v-if="!threadEntries.length && !detailLoading" class="empty-state thread-empty">
             <span class="empty-glyph"><AppIcon name="chat" :size="22" /></span>
             <p>{{ hasKnownConversationActivity ? '消息内容尚未同步' : '暂无消息' }}</p>
           </div>
@@ -3846,6 +3893,12 @@ onUnmounted(() => {
         </div>
 
         <footer class="composer">
+          <div v-if="composerQueue[0]?.failed" class="queue-blocked" role="status">
+            <AppIcon name="warning" :size="14" />
+            <span>{{ composerQueue[0].paused ? '已暂停' : '未确认提交' }} · {{ composerQueue.length }} 条待处理</span>
+            <button type="button" class="message-retry" @click="retryLocalSend(composerQueue[0])">{{ composerQueue[0].paused ? '继续发送' : '重试' }}</button>
+            <button type="button" class="message-retry" @click="removeLocalSend(composerQueue[0])">移除首条</button>
+          </div>
           <div v-if="staged.length" class="staged-files" aria-label="待发送附件">
             <button
               v-for="(file, index) in staged"
@@ -4046,8 +4099,8 @@ onUnmounted(() => {
                 aria-live="polite"
               >{{ draft.length }}/{{ maxTextLength }}</span>
               <FluentButton v-if="sendAfterUpload" type="button" @click="sendAfterUpload = ''">取消发送</FluentButton>
-              <FluentButton v-else class="accent-button" tone="primary" type="button" :disabled="!canSend" @click="send">
-                <AppIcon name="send" :size="16" /><span>{{ sendingConversationIds.has(selectedId) ? '提交中…' : '发送' }}</span>
+              <FluentButton v-else class="accent-button" tone="primary" type="button" :disabled="!canSend" @mousedown.prevent @click="send">
+                <AppIcon name="send" :size="16" /><span>发送</span>
               </FluentButton>
             </div>
           </div>

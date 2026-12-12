@@ -3,7 +3,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { liveSignals, openCommandSignal, openOwnerSignal, signalAbort, signalCommand, signalOwner } from "./command-signal.js";
 import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } from "./message-filter.js";
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
-import { conversationFiles } from "./conversation-files.js";
+import { conversationFiles, groupSpace } from "./conversation-files.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
 import { BASE_PATH, loginTarget, readMailLoginTarget } from "./base-path.js";
@@ -2857,20 +2857,6 @@ function isMentionableGroup(conversation) {
   return conversation.conversation_type === "group" && (conversation.connector_kind === "qq" || conversation.connector_kind === "wechat");
 }
 
-const SELF_REPORTING_KINDS = new Set(["qq", "wechat"]);
-
-async function connectorSelf(env, connectorId, conversationId) {
-  // The account's name can differ per group (a group card), so the same conversation comes first, then a direct chat.
-  const latest = (where, ...binds) => env.DB.prepare(`
-    SELECT sender_id, sender_name FROM messages
-    WHERE direction = 'outbound' AND connector_id = ? AND created_by IS NULL AND sender_id IS NOT NULL ${where}
-    ORDER BY occurred_at DESC LIMIT 1
-  `).bind(connectorId, ...binds).first();
-  return await latest("AND conversation_id = ?", conversationId)
-    || await latest("AND json_extract(metadata_json, '$.conversationType') = 'direct'")
-    || await latest("");
-}
-
 async function queueOutbound(env, input, retryDepth = 0) {
   const body = String(input.body || "").replace(/\u0000/g, "").trim();
   const attachmentIds = input.attachmentIds.map(String);
@@ -2931,17 +2917,25 @@ async function queueOutbound(env, input, retryDepth = 0) {
     }
     return { existing: await readExisting(), released: false };
   };
-  const existing = await readExisting();
-  if (existing) return existing;
-  const conversation = await env.DB.prepare(`
+  // A group card takes precedence over the account's name from other chats.
+  const latestSelf = (where) => `SELECT id FROM messages WHERE direction = 'outbound' AND connector_id = c.connector_id
+    AND created_by IS NULL AND sender_id IS NOT NULL ${where} ORDER BY occurred_at DESC LIMIT 1`;
+  const [existing, conversation] = await Promise.all([readExisting(), env.DB.prepare(`
     SELECT c.*, k.capabilities_json, k.mode AS connector_mode, k.kind AS connector_kind,
-      COALESCE(p.conversation_type, 'unknown') AS conversation_type
+      COALESCE(p.conversation_type, 'unknown') AS conversation_type,
+      owner.sender_id AS owner_id, owner.sender_name AS owner_name
     FROM conversations c
     JOIN connector_instances k ON k.id = c.connector_id
     LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id
       AND p.conversation_external_id = c.external_id
+    LEFT JOIN messages owner ON owner.id = CASE WHEN ? AND k.kind IN ('qq','wechat') THEN COALESCE(
+      (${latestSelf("AND conversation_id = c.id")}),
+      (${latestSelf("AND json_extract(metadata_json, '$.conversationType') = 'direct'")}),
+      (${latestSelf("")})
+    ) END
     WHERE c.id = ?
-  `).bind(input.conversationId).first();
+  `).bind(Number(!String(input.userId).startsWith("agent:")), input.conversationId).first()]);
+  if (existing) return existing;
   if (!conversation) throw new Error("conversation_not_found");
   const capabilities = capabilitySet(conversation);
   if (body && !capabilities.has("send_text")) throw new Error("connector_text_send_not_supported");
@@ -3048,12 +3042,8 @@ async function queueOutbound(env, input, retryDepth = 0) {
   }
   const messageId = crypto.randomUUID();
   const commandId = crypto.randomUUID();
-  // The owner's sends show as the account the client reports for its own messages, so they match the ones sent
-  // from the phone; the agent keeps its own name.
-  const self = !String(input.userId).startsWith("agent:") && SELF_REPORTING_KINDS.has(conversation.connector_kind)
-    ? await connectorSelf(env, conversation.connector_id, input.conversationId) : null;
-  const senderId = self?.sender_id || input.userId;
-  const senderName = String(self?.sender_name || input.userName).slice(0, 200);
+  const senderId = conversation.owner_id || input.userId;
+  const senderName = String(conversation.owner_name || input.userName).slice(0, 200);
   const messageInsert = input.leaseGuard
     ? env.DB.prepare(`
       INSERT INTO messages (
@@ -3127,7 +3117,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
     if (concurrent) return concurrent;
     throw error;
   }
-  const wake = emailDelivery ? Promise.resolve() : signalCommand(env, conversation.connector_id);
+  const wake = emailDelivery ? Promise.resolve() : signalCommand(env, conversation.connector_id, true);
   try {
     await audit(env, input.userId, "outbound_queued", messageId, { commandId, connectorId: conversation.connector_id });
   } catch (error) {
@@ -3189,7 +3179,7 @@ async function retryHumanSend(env, identity, messageId) {
   ]);
   if (!count(inserted?.meta?.changes)) throw new Error("message_not_retryable");
   await audit(env, identity.id, "outbound_retried", messageId, { commandId, failedCommandId: failed.id });
-  await signalCommand(env, failed.connector_id);
+  await signalCommand(env, failed.connector_id, true);
   return json({ ok: true, messageId, commandId, state: "pending" }, 202);
 }
 
@@ -3378,6 +3368,7 @@ async function leaseCommands(request, env, url) {
   if (connectorId !== authenticatedConnectorId) return fail("connector_id_mismatch", 403);
   const limit = Math.max(1, Math.min(Number(url.searchParams.get("limit") || 10), 25));
   const kind = url.searchParams.get("kind") === "fetch_media" ? "fetch_media" : "";
+  const sending = url.searchParams.get("outbound") === "1";
   if (!validId(connectorId) || !await connectorRow(env, connectorId)) throw new Error("connector_not_found");
   const leaseToken = crypto.randomUUID();
   const stamp = now();
@@ -3388,6 +3379,7 @@ async function leaseCommands(request, env, url) {
     UPDATE commands SET state = 'leased', lease_token = ?, lease_expires_at = ?, attempts = attempts + 1
     WHERE id IN (
       SELECT id FROM commands WHERE connector_id = ? AND (? = '' OR kind = ?)
+      ${sending ? "AND kind != 'fetch_media'" : ""}
       AND (state = 'pending' OR (state = 'leased' AND lease_expires_at < ?))
       ORDER BY CASE WHEN kind = 'fetch_media' THEN 1 ELSE 0 END, created_at ASC, id ASC LIMIT ?
     ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at, created_at
@@ -3410,13 +3402,36 @@ async function renewCommandLease(request, env, commandId) {
   if (connectorId !== authenticatedConnectorId) return fail("connector_id_mismatch", 403);
   const leaseToken = String(body.leaseToken || "");
   if (!validId(connectorId) || !validId(commandId) || !validId(leaseToken)) throw new Error("invalid_command_lease_renewal");
-  const renewed = await env.DB.prepare(`
+  const renew = env.DB.prepare(`
     UPDATE commands
     SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+15 minutes')
     WHERE id = ? AND connector_id = ? AND state = 'leased' AND lease_token = ?
       AND lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     RETURNING lease_expires_at
-  `).bind(commandId, connectorId, leaseToken).first();
+  `).bind(commandId, connectorId, leaseToken);
+  const activity = body.operationId;
+  if (activity !== undefined && !validId(activity)) throw new Error("invalid_activity");
+  let renewed;
+  if (activity) {
+    const [lease, busy] = await env.DB.batch([
+      renew,
+      env.DB.prepare(`
+        UPDATE connector_instances SET activity_json = (
+          SELECT json_object('id', ?, 'kind', CASE kind WHEN 'pat' THEN 'pat'
+            WHEN 'recall_message' THEN 'recall' ELSE 'send' END,
+            'startedAt', ?, 'messageId', message_id, 'commandId', id) FROM commands WHERE id = ?
+        ) WHERE id = ? AND EXISTS (
+          SELECT 1 FROM commands WHERE id = ? AND connector_id = ? AND state = 'leased'
+            AND lease_token = ? AND lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        )
+      `).bind(activity, now(), commandId, connectorId, commandId, connectorId, leaseToken),
+    ]);
+    renewed = lease.results?.[0];
+    if (!busy.meta?.changes) throw new Error("invalid_command_lease");
+    await signalOwner(env);
+  } else {
+    renewed = await renew.first();
+  }
   if (!renewed) throw new Error("invalid_command_lease");
   return json({ ok: true, leaseExpiresAt: renewed.lease_expires_at });
 }
@@ -3615,6 +3630,14 @@ async function completeCommand(request, env, commandId) {
         .bind(command.message_id, deliveryState, commandId, connectorId, state, leaseToken)
       : env.DB.prepare(`UPDATE attachments SET state = ? WHERE message_id = ? AND ${completionPredicate}`)
         .bind(deliveryState, command.message_id, commandId, connectorId, state, leaseToken),
+    env.DB.prepare(`
+      UPDATE connector_instances SET activity_json = NULL
+      WHERE id = ? AND json_extract(activity_json, '$.commandId') = ? AND ${completionPredicate}
+    `).bind(connectorId, commandId, commandId, connectorId, state, leaseToken),
+    env.DB.prepare(`
+      INSERT INTO audit_log (occurred_at, actor, action, target_id, details_json)
+      SELECT ?, ?, 'command_completed', ?, ? WHERE ${completionPredicate}
+    `).bind(stamp, `connector:${connectorId}`, commandId, JSON.stringify({ state }), commandId, connectorId, state, leaseToken),
     ...(recall ? [env.DB.prepare(`${RECALLED_PREVIEW_SQL} AND ${completionPredicate}`)
       .bind(command.conversation_id, command.message_id, command.message_id, commandId, connectorId, state, leaseToken)] : []),
     env.DB.prepare(`
@@ -3625,7 +3648,6 @@ async function completeCommand(request, env, commandId) {
   if (!count(results[0]?.meta?.changes) || !count(results.at(-1)?.meta?.changes)) {
     throw new Error("invalid_command_lease");
   }
-  await audit(env, `connector:${connectorId}`, "command_completed", commandId, { state });
   await signalOwner(env);
   return json({ ok: true, state });
 }
@@ -5070,6 +5092,10 @@ export default {
       if (url.pathname === "/api/messages" && request.method === "GET") {
         return json({ ok: true, ...(await readOlderMessages(env, url.searchParams.get("conversationId"),
           url.searchParams.get("contactId"), url.searchParams.get("before"), url.searchParams.get("channel"), url.searchParams.get("around"))) });
+      }
+      const groupSpaceRoute = url.pathname.match(/^\/api\/conversations\/([^/]+)\/group-space$/);
+      if (groupSpaceRoute && request.method === "POST") {
+        return await groupSpace(env, decodeURIComponent(groupSpaceRoute[1]), await readJson(request, 8 * 1024));
       }
       const conversationFilesRoute = url.pathname.match(/^\/api\/conversations\/([^/]+)\/files$/);
       if (conversationFilesRoute && request.method === "GET") {

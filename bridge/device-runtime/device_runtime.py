@@ -45,6 +45,7 @@ IMAGE_MIME = re.compile(r"^image/[a-z0-9.+-]{1,100}$", re.IGNORECASE)
 DEFAULT_OUTBOX_BYTES = 128 * 1024 * 1024
 MAX_DELIVERIES_PER_PASS = 30
 FETCH_ROUNDS_PER_POLL = 3
+BURST_IDLE_SECONDS = 2.5
 PARALLEL_FETCHES = 4
 HEARTBEAT_MIN_INTERVAL = 30
 HEARTBEAT_SIGNAL_INTERVAL = 600
@@ -184,6 +185,7 @@ class ActiveOperation:
         self.command_id = command_id
         self.id = uuid.uuid4().hex
         self.abort = threading.Event()
+        self.completed = False
 
 
 def run_adapter(path, request, timeout=30, abort=None):
@@ -279,6 +281,8 @@ def adapter_timeout_for_request(request):
     if operation == "send":
         # Each file goes through the client's picker and upload before the next one.
         return ADAPTER_SEND_TIMEOUT + 120 * len(request.get("attachments") or [])
+    if operation == "group_space":
+        return 47
     if operation == "fetch":
         return ADAPTER_FETCH_TIMEOUT
     if operation in ("pat", "recall"):
@@ -292,7 +296,8 @@ class Relay:
         self.db = db or open_database(config["database"])
         self.adapter_call = adapter_call or (
             lambda req: run_adapter(config["adapter"], req, timeout=adapter_timeout_for_request(req),
-                                    abort=self.active.abort if self.active else None))
+                                    abort=self.scan_cancel if req.get("op") == "scan" else
+                                    self.active.abort if self.active else None))
         self.http_call = http_call or self.request
         self.base = config["serviceUrl"].rstrip("/")
         if not self.base.startswith("https://"):
@@ -347,19 +352,36 @@ class Relay:
         self.signals = {}
         self.active = None
         self.signalled = set()
+        self.space_request = None
+        self.space_session = None
         self.signal_lock = threading.Lock()
         self.signal_wake = threading.Event()
+        self.scan_cancel = threading.Event()
+        self.burst_until = 0
 
     def start_signals(self):
         for connector in self.connectors:
-            signal_thread = CommandSignal(self.base, connector["id"], connector["token"], self.on_signal, self.on_abort)
+            signal_thread = CommandSignal(self.base, connector["id"], connector["token"], self.on_signal, self.on_abort, self.on_space)
             self.signals[connector["id"]] = signal_thread
             signal_thread.start()
 
-    def on_signal(self, connector_id):
+    def on_signal(self, connector_id, outbound=False):
         with self.signal_lock:
             self.signalled.add(connector_id)
+            if (outbound and self.health.get(connector_id)
+                    and time.monotonic() - self.last_scan[connector_id] < self.scan_interval[connector_id] + 25):
+                self.scan_cancel.set()
         self.signal_wake.set()
+
+    def on_space(self, connector_id, frame):
+        if self.connector_by_id[connector_id].get("kind") != "qq":
+            return False
+        with self.signal_lock:
+            if self.space_request:
+                return False
+            self.space_request = (connector_id, frame, time.monotonic())
+        self.signal_wake.set()
+        return True
 
     def on_abort(self, connector_id, operation_id):
         active = self.active
@@ -367,19 +389,21 @@ class Relay:
             active.abort.set()
 
     @contextlib.contextmanager
-    def operation(self, kind, command_id=None):
+    def operation(self, kind, command_id=None, leased=False):
         """Publishes that the active connector's client is being driven, so the remote view locks and offers 终止;
         an aborted operation also frees any key or button the killed adapter left held in its container."""
         active = ActiveOperation(self.connector, kind, command_id)
         self.active = active
-        self.report_activity(active, "busy")
+        if not leased:
+            self.report_activity(active, "busy")
         try:
-            yield
+            yield active
         finally:
             self.active = None
             if active.abort.is_set():
                 self.release_input(active.connector_id)
-            self.report_activity(active, "idle")
+            if not active.completed:
+                self.report_activity(active, "idle")
 
     def report_activity(self, active, state):
         signal_thread = self.signals.get(active.connector_id)
@@ -700,6 +724,9 @@ class Relay:
             scan_request["messagesAddress"] = connector["messagesAddress"]
         try:
             result = self.adapter_call(scan_request)
+        except OperationAborted:
+            # No cursor has been committed, so the interrupted read can resume after the burst.
+            return None
         except Exception as error:
             raise SourceReadError("source_read_failed") from error
         if not isinstance(result, dict):
@@ -900,7 +927,7 @@ class Relay:
                 "mimeType": mime_type, "sizeBytes": size, "sha256": expected_hash,
                 "stagingKey": key, **({"presentation": presentation} if presentation else {})}
 
-    def upload_attachment(self, message, attachment):
+    def upload_attachment(self, message, attachment, deadline=None):
         parsed = urllib.parse.urlsplit(self.base)
         if parsed.scheme != "https" or not parsed.hostname:
             raise RuntimeError("https_required")
@@ -910,7 +937,8 @@ class Relay:
             raise StagedFileMissing(path)
         target = parsed.path + "/api/connectors/files/" + urllib.parse.quote(file_id, safe="")
         connection = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=30)
-        deadline = time.monotonic() + MEDIA_UPLOAD_TIMEOUT
+        if deadline is None:
+            deadline = time.monotonic() + MEDIA_UPLOAD_TIMEOUT
         headers = dict(self.headers())
         headers.update({"Content-Type": attachment["mimeType"],
                         "Content-Length": str(attachment["sizeBytes"]),
@@ -1066,25 +1094,26 @@ class Relay:
                 outcome = {"uncertain": True, "error": "device_send_outcome_uncertain"}
                 self.complete(command, outcome)
                 return
+        kind = {"pat": "pat", "recall_message": "recall"}.get(command.get("kind"), "send")
+        with self.operation(kind, command["id"], leased=True) as active:
             try:
                 self.http_call("POST", "/api/connectors/commands/" +
                                urllib.parse.quote(command["id"], safe="") + "/lease",
-                               {"connectorId": self.connector, "leaseToken": command["leaseToken"]})
+                               {"connectorId": self.connector, "leaseToken": command["leaseToken"],
+                                "operationId": active.id})
             except Exception:
                 return False
-            self.db.execute("UPDATE command_ledger SET state='started',result=NULL WHERE connector_id=? AND idempotency_key=?",
-                            (self.connector, key))
+            if row:
+                self.db.execute("UPDATE command_ledger SET state='started',result=NULL WHERE connector_id=? AND idempotency_key=?",
+                                (self.connector, key))
+            else:
+                self.db.execute("INSERT INTO command_ledger(connector_id,idempotency_key,fingerprint,state) "
+                                "VALUES(?,?,?,'started')", (self.connector, key, fingerprint))
             self.db.commit()
-        else:
-            try:
-                self.http_call("POST", "/api/connectors/commands/" +
-                               urllib.parse.quote(command["id"], safe="") + "/lease",
-                               {"connectorId": self.connector, "leaseToken": command["leaseToken"]})
-            except Exception:
-                return False
-            self.db.execute("INSERT INTO command_ledger(connector_id,idempotency_key,fingerprint,state) "
-                            "VALUES(?,?,?,'started')", (self.connector, key, fingerprint))
-            self.db.commit()
+            self.dispatch_command(command, profile, payload, key)
+            active.completed = True
+
+    def dispatch_command(self, command, profile, payload, key):
         downloaded = []
         try:
             connector = self.connector_by_id[self.connector]
@@ -1113,9 +1142,7 @@ class Relay:
                                     "mentions": payload.get("mentions") or [],
                                     "confirmed": True, "targetConfirmed": True,
                                     "attachments": downloaded})
-                with self.operation({"pat": "pat", "recall_message": "recall"}.get(command.get("kind"), "send"),
-                                    command["id"]):
-                    result = self.adapter_call(request)
+                result = self.adapter_call(request)
             if result.get("ok") is True and isinstance(result.get("receipt"), str) and result.get("receipt"):
                 outcome = {"ok": True, "result": {"receipt": result["receipt"]}}
                 retryable = 0
@@ -1219,14 +1246,85 @@ class Relay:
             except Exception:
                 self.failed(connector["id"])
 
+    def release_space(self):
+        if self.space_session:
+            _, session, _ = self.space_session
+            self.space_session = None
+            with contextlib.suppress(Exception):
+                self.adapter_call({"op": "group_space", "driver": "qq", "profile": self.connectors[0]["profile"],
+                                   "releaseWindow": session["window"]})
+
+    def read_space(self, connector_id, frame, queued):
+        if time.monotonic() - queued > 10:
+            return {"ok": False, "error": "group_space_busy"}
+        connector = self.connector_by_id[connector_id]
+        self.select_connector(connector)
+        directory = self.media_directory_for(connector_id)
+        request = {
+            "op": "group_space", "driver": "qq", "profile": connector["profile"],
+            "account": connector_account(connector), "conversationExternalId": frame.get("conversationExternalId"),
+            "folder": frame.get("folder"), "q": frame.get("q"), "cursor": frame.get("cursor"),
+            "download": frame.get("download"), "mediaDirectory": directory, "maxMediaBytes": MAX_ATTACHMENT_BYTES,
+        }
+        scope = (connector_id, request["conversationExternalId"], request["folder"], request["q"])
+        request["keepWindow"] = not request["download"]
+        if self.space_session and self.space_session[0] == (*scope, request["cursor"]):
+            request["session"] = self.space_session[1]
+            self.space_session = None
+        else:
+            self.release_space()
+        with self.operation("fetch"):
+            result = self.adapter_call(request)
+        session = result.pop("session", None)
+        if session and result.get("next"):
+            self.space_session = ((*scope, result["next"]), session, time.monotonic() + 180)
+        if result.get("ok") is not True or not frame.get("download"):
+            return result
+        attachment = self.validate_staged_attachment(result.get("attachment"), any_type=True)
+        try:
+            self.upload_attachment(request, attachment, deadline=queued + 65)
+            return {"ok": True, "externalId": attachment["externalId"]}
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(directory, attachment["stagingKey"]))
+
     def drain_signal(self):
         if self.signal_wake.is_set():
-            self.signal_wake.clear()
+            with self.signal_lock:
+                self.signal_wake.clear()
+                self.scan_cancel.clear()
             self.poll_commands(signalled_only=True)
+            with self.signal_lock:
+                space = self.space_request
+            if space:
+                connector_id, frame, queued = space
+                try:
+                    result = self.read_space(connector_id, frame, queued)
+                except Exception:
+                    result = {"ok": False, "error": "group_space_unavailable"}
+                finally:
+                    with self.signal_lock:
+                        self.space_request = None
+                with contextlib.suppress(SignalClosed):
+                    self.signals[connector_id].reply_space(frame["id"], result)
+
+    def continuing_burst(self):
+        if not self.burst_until:
+            return False
+        if time.monotonic() < self.burst_until:
+            return True
+        self.burst_until = 0
+        for connector in self.connectors:
+            self.on_signal(connector["id"])
+        return False
 
     def pass_once(self):
+        if self.space_session and time.monotonic() >= self.space_session[2]:
+            self.release_space()
         for _ in range(MAX_DELIVERIES_PER_PASS):
             self.drain_signal()
+            if self.continuing_burst():
+                return
             try:
                 connector_id = self.flush_one()
                 if not connector_id:
@@ -1236,6 +1334,8 @@ class Relay:
                 break
         for connector in self.connectors:
             self.drain_signal()
+            if self.continuing_burst():
+                return
             self.select_connector(connector)
             profile = connector["profile"]
             connector_id = connector["id"]
@@ -1277,12 +1377,16 @@ class Relay:
             path = "/api/connectors/commands?connectorId=" + urllib.parse.quote(self.connector, safe="") + "&limit=1"
             try:
                 for _ in range(FETCH_ROUNDS_PER_POLL):
-                    commands = self.http_call("GET", path, None).get("commands", [])
+                    query = path + "&outbound=1" if time.monotonic() < self.burst_until else path
+                    commands = self.http_call("GET", query, None).get("commands", [])
                     if not commands:
                         break
                     if commands[0].get("kind") != "fetch_media":
                         if self.process_command(commands[0], connector["profile"]) is False:
                             raise RuntimeError("command_failed")
+                        if commands[0].get("kind") in ("send_text", "send_message_with_files"):
+                            self.burst_until = min(time.monotonic() + BURST_IDLE_SECONDS,
+                                                   self.last_scan[connector_id] + self.scan_interval[connector_id] + 20)
                         continue
                     # Fetches send nothing and the inbox waits on them, so those queued are run together.
                     commands += self.http_call("GET", path.replace("limit=1", "kind=fetch_media&limit={}".format(
@@ -1362,7 +1466,7 @@ def run_profile(config, stop):
                 relay.register_connectors()
                 relay.pass_once()
                 backoff = 1
-                relay.signal_wake.wait(5)
+                relay.signal_wake.wait(max(0, relay.burst_until - time.monotonic()) if relay.burst_until else 5)
             except Exception:
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 300)

@@ -12,6 +12,7 @@ export class CommandSignal {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    this.spaceRequests = new Map();
     // Keep-alive pings are answered without waking the object.
     state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -19,12 +20,15 @@ export class CommandSignal {
   async fetch(request) {
     if (new URL(request.url).pathname === "/live") return Response.json({ connectors: [...this.live()] });
     const pathname = new URL(request.url).pathname;
+    if (pathname === "/group-space" && request.method === "POST") return this.groupSpace(request);
     const owner = pathname === "/owner";
     const tag = owner ? OWNER_TAG : request.headers.get("x-connector-id") || "";
     if (request.method === "POST") {
       for (const socket of this.state.getWebSockets(tag)) {
         try {
-          socket.send(owner ? "changed" : pathname === "/abort" ? `abort:${request.headers.get("x-operation-id") || ""}` : "command");
+          const event = pathname === "/abort" ? `abort:${request.headers.get("x-operation-id") || ""}`
+            : pathname === "/outbound" ? "outbound" : "command";
+          socket.send(owner ? "changed" : event);
         } catch {
           // A socket closing at this moment reconnects and polls on its own.
         }
@@ -34,10 +38,43 @@ export class CommandSignal {
     if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return new Response("websocket_required", { status: 426 });
     }
+    if (!owner) this.spaceRequests.get(tag)?.finish({ ok: false, error: "group_space_changed" });
     const [client, server] = Object.values(new WebSocketPair());
     this.state.acceptWebSocket(server, [tag]);
     server.serializeAttachment({ acceptedAt: Date.now(), origin: new URL(request.url).origin });
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async groupSpace(request) {
+    const connectorId = request.headers.get("x-connector-id") || "";
+    if (!connectorId || connectorId === OWNER_TAG) return Response.json({ ok: false, error: "group_space_unavailable" });
+    if (this.spaceRequests.has(connectorId)) return Response.json({ ok: false, error: "group_space_busy" });
+    const sockets = this.state.getWebSockets(connectorId).filter((socket) => {
+      const pinged = this.state.getWebSocketAutoResponseTimestamp(socket)?.getTime() || 0;
+      const attachment = socket.deserializeAttachment() || {};
+      return socket.readyState === 1 && Date.now() - Math.max(pinged, attachment.acceptedAt || 0, attachment.lastMessageAt || 0) <= SIGNAL_LIVE_MS;
+    });
+    if (!sockets.length) return Response.json({ ok: false, error: "group_space_offline" });
+    if (sockets.length !== 1) return Response.json({ ok: false, error: "group_space_unavailable" });
+    let input;
+    try { input = await request.json(); } catch { return Response.json({ ok: false, error: "group_space_unavailable" }); }
+    if (this.spaceRequests.has(connectorId)) return Response.json({ ok: false, error: "group_space_busy" });
+    const socket = sockets[0];
+    if (socket.readyState !== 1 || this.state.getWebSockets(connectorId).filter((item) => item.readyState === 1).length !== 1) {
+      return Response.json({ ok: false, error: "group_space_changed" });
+    }
+    const id = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const finish = (result) => {
+        clearTimeout(timer);
+        this.spaceRequests.delete(connectorId);
+        resolve(Response.json(result, { headers: { "Cache-Control": "private, no-store" } }));
+      };
+      const timer = setTimeout(() => finish({ ok: false, error: "group_space_timeout" }), 70_000);
+      this.spaceRequests.set(connectorId, { id, socket, finish });
+      try { socket.send(JSON.stringify({ t: "space", id, ...input })); }
+      catch { finish({ ok: false, error: "group_space_offline" }); }
+    });
   }
 
   // Connectors whose socket was opened or answered a ping within SIGNAL_LIVE_MS.
@@ -66,6 +103,16 @@ export class CommandSignal {
       } catch {
         return;
       }
+    }
+    if (frame?.t === "space-result" && !oversize) {
+      for (const pending of this.spaceRequests.values()) {
+        if (pending.socket === socket && pending.id === frame.id) {
+          pending.finish(frame.result && typeof frame.result === "object" && !Array.isArray(frame.result)
+            ? frame.result : { ok: false, error: "group_space_unavailable" });
+          break;
+        }
+      }
+      return;
     }
     if (frame?.t !== "req" && !oversize) return;
     const id = frame?.id;
@@ -118,6 +165,7 @@ export class CommandSignal {
   }
 
   webSocketClose(socket, code) {
+    this.closeSpace(socket);
     try {
       socket.close(code === 1005 || code === 1006 ? 1000 : code, "closed");
     } catch {
@@ -125,7 +173,26 @@ export class CommandSignal {
     }
   }
 
-  webSocketError() {}
+  webSocketError(socket) { this.closeSpace(socket); }
+
+  closeSpace(socket) {
+    for (const pending of this.spaceRequests.values()) {
+      if (pending.socket === socket) pending.finish({ ok: false, error: "group_space_offline" });
+    }
+  }
+}
+
+export async function requestGroupSpace(env, connectorId, input) {
+  if (!env.COMMAND_SIGNAL) return { ok: false, error: "group_space_unavailable" };
+  try {
+    const response = await signalStub(env).fetch("https://command-signal/group-space", {
+      method: "POST", headers: { "x-connector-id": connectorId, "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    return await response.json();
+  } catch {
+    return { ok: false, error: "group_space_unavailable" };
+  }
 }
 
 function signalStub(env) {
@@ -138,10 +205,10 @@ export function openCommandSignal(request, env, connectorId) {
   return signalStub(env).fetch(new Request(request.url, { method: "GET", headers }));
 }
 
-export async function signalCommand(env, connectorId) {
+export async function signalCommand(env, connectorId, outbound = false) {
   if (!env.COMMAND_SIGNAL) return;
   try {
-    await signalStub(env).fetch("https://command-signal/notify", {
+    await signalStub(env).fetch(outbound ? "https://command-signal/outbound" : "https://command-signal/notify", {
       method: "POST", headers: { "x-connector-id": connectorId },
     });
   } catch (error) {
