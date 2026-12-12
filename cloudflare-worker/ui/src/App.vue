@@ -1249,17 +1249,20 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     }
     const scopeKey = `${selectedContactId.value}|${nextSelectedId}`
     const priorMessages = snapshot.value.messages
-    const sameThread = threadScopeKey === scopeKey && priorMessages.length > 0 && body.messages.length > 0
     const viewingHistory = historicalThread.value && !selectionChanged && threadScopeKey === scopeKey
-    const overlap = sameThread && !viewingHistory ? priorMessages.findIndex((message) => message.id === body.messages[0].id) : -1
-    const disconnected = sameThread && !viewingHistory && overlap < 0
-    if (threadScopeKey !== scopeKey || disconnected) resetHistory()
+    const sameThread = threadScopeKey === scopeKey && priorMessages.length > 0 && body.messages.length > 0
+    const refreshing = sameThread && !viewingHistory
+    const overlap = refreshing ? priorMessages.findIndex((message) => message.id === body.messages[0].id) : -1
+    const disconnected = refreshing && overlap < 0 && !body.messages.some((message) => message.id === priorMessages.at(-1)?.id)
+    if (historicalThread.value && !viewingHistory) clearThreadLocation()
     if (viewingHistory) {
       body.messages = priorMessages
       body.hasMoreMessages = snapshot.value.hasMoreMessages
     } else if (overlap > 0) {
       body.messages = [...priorMessages.slice(0, overlap), ...body.messages]
       body.hasMoreMessages = snapshot.value.hasMoreMessages
+    } else if (threadScopeKey !== scopeKey || priorMessages[0]?.id !== body.messages[0]?.id) {
+      resetHistory()
     }
     const currentImageKeys = new Set(body.messages.flatMap((message) =>
       message.attachments.filter(isImage).map((file) => `${message.id}:${file.id}`),
@@ -1294,13 +1297,8 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     if (!historicalThread.value && (!sameThread || disconnected || selectionChanged || shouldForceScroll)) {
       historyPrefetchReady = false
       threadVirtualizer.value.scrollToEnd()
-      const generation = historyGeneration
-      window.requestAnimationFrame(() => {
-        if (generation !== historyGeneration) return
-        historyPrefetchReady = true
-        prefetchHistory()
-      })
     }
+    if (!historyPrefetchReady) resumeHistoryPrefetch()
     if (shouldForceScroll && pendingScrollToBottomId === nextSelectedId) pendingScrollToBottomId = null
   } catch (error) {
     if (timedOut) throw new Error('加载超时，请稍后重试')
@@ -1358,13 +1356,23 @@ function prefetchHistory() {
   if (historyPrefetchReady && startIndex <= HISTORY_PREFETCH_DISTANCE) void loadOlderMessages()
 }
 
+function resumeHistoryPrefetch() {
+  const generation = historyGeneration
+  window.requestAnimationFrame(() => {
+    if (generation !== historyGeneration) return
+    historyPrefetchReady = true
+    prefetchHistory()
+  })
+}
+
 watch(
   () => [threadVirtualizer.value.range?.startIndex, snapshot.value.hasMoreMessages, historyLoading.value],
   prefetchHistory,
 )
 
 function clearThreadLocation() {
-  if (historicalThread.value) threadScopeKey = ''
+  resetHistory()
+  threadScopeKey = ''
   pendingMessageFocus.value = ''
   focusedMessageId.value = ''
   historicalThread.value = false
@@ -1378,8 +1386,9 @@ async function focusThreadMessage(messageId: string) {
   const selection = selectedId.value
   const contact = selectedContactId.value
   mobileThread.value = true
+  aroundRequest?.abort()
+  aroundRequest = undefined
   if (!snapshot.value.messages.some((message) => message.id === messageId)) {
-    aroundRequest?.abort()
     const request = new AbortController()
     aroundRequest = request
     const params = new URLSearchParams({
@@ -1395,15 +1404,19 @@ async function focusThreadMessage(messageId: string) {
         notify('这条消息已无法定位')
         return
       }
+      resetHistory()
       historicalThread.value = page.hasNewer
       snapshot.value = { ...snapshot.value, messages: page.messages, hasMoreMessages: page.hasMore }
     } catch {
       if (!request.signal.aborted) notify('这条消息已无法定位')
       return
     } finally {
-      if (aroundRequest === request) aroundRequest = undefined
+      if (aroundRequest === request) {
+        aroundRequest = undefined
+        resumeHistoryPrefetch()
+      }
     }
-  }
+  } else if (!historyPrefetchReady) resumeHistoryPrefetch()
   focusedMessageId.value = messageId
   await nextTick()
   const index = threadEntries.value.findIndex((entry) => entry.key === messageId)
@@ -1412,7 +1425,6 @@ async function focusThreadMessage(messageId: string) {
 
 function backToLatest() {
   clearThreadLocation()
-  threadScopeKey = ''
   pendingScrollToBottomId = selectedId.value
   void load(selectedId.value, false, true).catch(() => notify('最新消息加载失败'))
 }
@@ -1425,7 +1437,6 @@ async function selectConversation(conversation: Conversation, openMobileThread =
     conversationListPath.value = enterConversationListFolder([], folder.id)
   }
   cancelInboxRead()
-  resetHistory()
   storeComposer()
   selectedContactId.value = contactId
   contactPanel.value = ''
@@ -1528,7 +1539,6 @@ function applyConversationSelection(conversations: Conversation[]) {
     pendingScrollToBottomId = null
     cancelInboxRead()
     clearThreadLocation()
-    resetHistory()
     selectedContactId.value = ''
     selectedId.value = ''
     restoreComposer('')
