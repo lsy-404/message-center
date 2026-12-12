@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useVirtualizer } from '@tanstack/vue-virtual'
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue'
 import AppIcon from './AppIcon.vue'
 import { appPath } from './base'
@@ -209,6 +209,12 @@ type Snapshot = {
 }
 
 type StagedAttachment = Attachment & { sha256?: string }
+type DraftFile = Attachment & {
+  source?: File
+  pending?: Promise<void>
+  ready?: StagedAttachment
+  error?: string
+}
 type AvatarRetryState = {
   revision: number
   failures: number
@@ -262,7 +268,7 @@ const mobileThread = ref(Boolean(initialConversationId))
 const loading = ref(true)
 const detailLoading = ref(false)
 const draft = ref('')
-const staged = ref<StagedAttachment[]>([])
+const staged = ref<DraftFile[]>([])
 const toast = ref('')
 const MailView = defineAsyncComponent(() => import('./mail/MailView.vue'))
 const MessageSearch = defineAsyncComponent(() => import('./MessageSearch.vue'))
@@ -315,9 +321,8 @@ function resetHistory() {
 }
 watch(() => [selectedContactId.value, selectedId.value], resetHistory, { flush: 'sync' })
 const draftCache = new Map<string, string>()
-const stagedCache = new Map<string, StagedAttachment[]>()
+const stagedCache = new Map<string, DraftFile[]>()
 const acceptedMessages = ref(new Map<string, Message>())
-const uploadingConversationIds = ref(new Set<string>())
 const avatarRetryStates = ref(new Map<string, AvatarRetryState>())
 const loadedAttachmentImages = ref(new Set<string>())
 const AVATAR_RETRY_BASE_MS = 5_000
@@ -663,15 +668,14 @@ const fileAccept = computed(() => {
       : []),
   ].join(',') || undefined
 })
-const sendAfterUpload = ref('')
 const canSend = computed(() => {
   const hasText = Boolean(draft.value.trim())
-  const hasFiles = staged.value.length > 0 || uploadingConversationIds.value.has(selectedId.value)
+  const hasFiles = staged.value.length > 0
   return Boolean(selectedConversation.value)
     && (hasText || hasFiles)
     && (!hasText || (canSendText.value && draft.value.length <= maxTextLength))
     && (!hasFiles || (canSendFiles.value
-      && staged.value.every((file) => supportsAttachment(
+      && staged.value.every((file) => !file.error && supportsAttachment(
         selectedConversation.value?.capabilities ?? [], file.mimeType, file.fileName,
       ))))
 })
@@ -763,6 +767,7 @@ function deliveryStateInfo(message: Message): StatusInfo | null {
     return { label: `撤回失败：${message.recallError}`, tone: 'warning', icon: 'warning' }
   }
   return ({
+    local_uploading: { label: '上传后发送', tone: 'muted', icon: 'clock' },
     local_waiting: { label: '等待提交', tone: 'muted', icon: 'clock' },
     local_failed: { label: '提交失败', tone: 'danger', icon: 'error' },
     local_paused: { label: '已暂停', tone: 'warning', icon: 'warning' },
@@ -2184,7 +2189,6 @@ function writeStored(key: string, value: string) {
 }
 
 const viewMode = ref<'info' | 'native'>(readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
-watch([selectedId, activeView, draft, viewMode], () => { sendAfterUpload.value = '' }, { flush: 'sync' })
 const nativeDesktopKey = ref(readStored(NATIVE_DESKTOP_KEY))
 
 function readNavOrder() {
@@ -2375,67 +2379,74 @@ function selectNativeDesktop(key: string) {
   mobileThread.value = false
 }
 
-async function uploadFiles(event: Event) {
+function uploadFiles(event: Event) {
   const input = event.currentTarget as HTMLInputElement
-  await stageFiles(Array.from(input.files || []))
+  stageFiles(Array.from(input.files || []))
   input.value = ''
 }
 
-async function stageFiles(selectedFiles: File[]) {
-  const targetConversationId = selectedId.value
-  const targetCapabilities = [...(selectedConversation.value?.capabilities ?? [])]
-  const targetDeviceConversation = selectedConversationConnector.value?.mode === 'device_relay'
-  if (!targetConversationId || !selectedFiles.length) return
-  if (uploadingConversationIds.value.has(targetConversationId)) {
-    sendAfterUpload.value = ''
-    notify('上一批附件仍在上传，请稍后重新添加。')
+function startUpload(slot: DraftFile, conversation: Conversation) {
+  const file = slot.source
+  if (!file || slot.pending) return
+  slot.error = ''
+  const form = new FormData()
+  form.append('file', file)
+  slot.pending = api<{ attachment: StagedAttachment }>('/api/files', { method: 'POST', body: form })
+    .then(async ({ attachment }) => {
+      if (!supportsAttachment(conversation.capabilities ?? [], attachment.mimeType, attachment.fileName)) {
+        await api('/api/files/' + encodeURIComponent(attachment.id), { method: 'DELETE' })
+        throw new Error('无法验证媒体格式')
+      }
+      slot.ready = attachment
+      slot.source = undefined
+    })
+    .catch((error) => {
+      slot.error = error instanceof Error ? error.message : String(error)
+    })
+    .finally(() => {
+      slot.pending = undefined
+      void processLocalSends(conversation.id)
+    })
+}
+
+function stageFiles(selectedFiles: File[]) {
+  const conversation = selectedConversation.value
+  if (!conversation || !canSendFiles.value || !selectedFiles.length) return
+  if (staged.value.length + selectedFiles.length > 10) {
+    notify('每条消息最多添加 10 个附件。')
     return
   }
-  let uploaded = 0
-  uploadingConversationIds.value = new Set([...uploadingConversationIds.value, targetConversationId])
+  const capabilities = conversation.capabilities ?? []
+  for (const file of selectedFiles) {
+    if (!file.size || file.size > (deviceConversation.value ? 10 : 25) * 1024 * 1024) {
+      notify('文件为空或超出大小限制：' + file.name)
+      return
+    }
+    if (deviceConversation.value && (file.name.length > 120 || /[\\/:*?"<>|\u0000-\u001f]/.test(file.name))) {
+      notify('文件名不符合设备接入限制：' + file.name)
+      return
+    }
+    if (!supportsAttachment(capabilities, file.type, file.name)) {
+      notify('此接入不支持发送 ' + file.name)
+      return
+    }
+  }
+  for (const file of selectedFiles) {
+    const slot = reactive<DraftFile>({
+      id: crypto.randomUUID(), fileName: file.name, mimeType: file.type, sizeBytes: file.size, source: file,
+    })
+    staged.value.push(slot)
+    startUpload(slot, conversation)
+  }
+}
+
+async function discardUpload(slot: DraftFile) {
+  await slot.pending
+  if (!slot.ready) return
   try {
-    for (const file of selectedFiles) {
-      if (targetDeviceConversation && (file.size > 10 * 1024 * 1024 || file.name.length > 120
-          || /[\\/:*?"<>|\u0000-\u001f]/.test(file.name))) {
-        notify(`附件不符合设备接入限制：${file.name}`)
-        continue
-      }
-      if (!supportsAttachment(targetCapabilities, file.type, file.name)) {
-        notify(`此接入不支持发送 ${file.name}`)
-        continue
-      }
-      const form = new FormData()
-      form.append('file', file)
-      try {
-        const result = await api<{ attachment: StagedAttachment }>('/api/files', { method: 'POST', body: form })
-        if (!supportsAttachment(targetCapabilities, result.attachment.mimeType, result.attachment.fileName)) {
-          await api(`/api/files/${encodeURIComponent(result.attachment.id)}`, { method: 'DELETE' })
-          notify(`无法验证 ${file.name} 的媒体格式`)
-          continue
-        }
-        if (selectedId.value === targetConversationId) {
-          staged.value.push(result.attachment)
-          uploaded++
-        } else {
-          const values = stagedCache.get(targetConversationId) || []
-          stagedCache.set(targetConversationId, [...values, result.attachment])
-        }
-      } catch (error) {
-        notify(`附件失败：${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
-  } finally {
-    const remaining = new Set(uploadingConversationIds.value)
-    remaining.delete(targetConversationId)
-    uploadingConversationIds.value = remaining
-    if (sendAfterUpload.value === targetConversationId) {
-      sendAfterUpload.value = ''
-      if (uploaded === selectedFiles.length && canSend.value && selectedId.value === targetConversationId) {
-        void send()
-      } else {
-        notify('未发送，请检查附件和会话后重试。')
-      }
-    }
+    await api('/api/files/' + encodeURIComponent(slot.ready.id), { method: 'DELETE' })
+  } catch (error) {
+    notify('附件清理失败：' + (error instanceof Error ? error.message : String(error)))
   }
 }
 
@@ -2491,7 +2502,7 @@ function toggleStickers() {
 function pickSticker(sticker: Sticker) {
   stickerOpen.value = false
   const conversation = selectedConversation.value
-  if (!conversation || !canSendImages.value || uploadingConversationIds.value.has(conversation.id)) return
+  if (!conversation || !canSendImages.value) return
   void enqueueSend({ conversation, sticker, body: '', mentions: [], files: [] })
 }
 
@@ -2680,15 +2691,9 @@ function onPackDialogKeydown(event: KeyboardEvent) {
 watch(selectedId, () => { stickerOpen.value = false })
 watch(canSendImages, (value) => { if (!value) { stickerOpen.value = false; packManageOpen.value = false } })
 
-async function removeStaged(index: number) {
-  sendAfterUpload.value = ''
+function removeStaged(index: number) {
   const [removed] = staged.value.splice(index, 1)
-  if (!removed) return
-  try {
-    await api(`/api/files/${encodeURIComponent(removed.id)}`, { method: 'DELETE' })
-  } catch (error) {
-    notify(`附件清理失败：${error instanceof Error ? error.message : String(error)}`)
-  }
+  if (removed) void discardUpload(removed)
 }
 
 type LocalSend = {
@@ -2697,6 +2702,7 @@ type LocalSend = {
   body: string
   mentions: string[]
   files: StagedAttachment[]
+  uploads?: DraftFile[]
   sticker?: Sticker
   occurredAt: string
   failed: boolean
@@ -2709,12 +2715,17 @@ const composerQueue = computed(() => localSends.value.filter((item) => item.conv
 
 function updateLocalSendMessage(item: LocalSend) {
   const pending = new Map(acceptedMessages.value)
+  const files = item.uploads?.map((slot) => slot.ready ?? {
+    id: slot.id, fileName: slot.fileName, mimeType: slot.mimeType, sizeBytes: slot.sizeBytes,
+  }) ?? item.files
   pending.set(item.id, {
     id: item.id, conversationId: item.conversation.id, connectorId: item.conversation.connectorId,
     channelLabel: channelLabel(item.conversation), accountLabel: connectorAccount(item.conversation.connectorId),
     direction: 'outbound', senderName: '我', authorRole: 'owner', body: item.sticker ? '[表情]' : item.body,
-    occurredAt: item.occurredAt, contentType: item.files.length ? 'mixed' : 'text',
-    deliveryState: item.failed ? (item.paused ? 'local_paused' : 'local_failed') : 'local_waiting', attachments: item.files,
+    occurredAt: item.occurredAt, contentType: files.length ? 'mixed' : 'text',
+    deliveryState: item.failed ? (item.paused ? 'local_paused' : 'local_failed')
+      : item.uploads ? 'local_uploading' : 'local_waiting',
+    attachments: files,
   })
   acceptedMessages.value = pending
 }
@@ -2727,6 +2738,15 @@ async function processLocalSends(conversationId: string) {
       const item = localSends.value.find((entry) => entry.conversation.id === conversationId)
       if (!item || item.failed) break
       try {
+        if (item.uploads) {
+          if (item.uploads.some((slot) => slot.pending)) break
+          item.files = item.uploads.map((slot) => {
+            if (!slot.ready) throw new Error(slot.fileName + ' 上传失败，' + (slot.error || '请重试'))
+            return slot.ready
+          })
+          item.uploads = undefined
+          updateLocalSendMessage(item)
+        }
         if (item.sticker && !item.files.length) {
           item.files = [await stageSticker(item.sticker)]
           updateLocalSendMessage(item)
@@ -2779,24 +2799,48 @@ function retryLocalSend(message: Pick<Message, 'id'>) {
   if (!item || !item.failed) return
   item.failed = false
   item.paused = false
+  item.uploads?.forEach((file) => startUpload(file, item.conversation))
   updateLocalSendMessage(item)
   void processLocalSends(item.conversation.id)
+}
+
+function cancelUploading(message: Pick<Message, 'id'>) {
+  const item = localSends.value.find((entry) => entry.id === message.id)
+  if (!item?.uploads || item.failed) return
+  const restore = selectedId.value === item.conversation.id && !draft.value && !staged.value.length
+  if (restore) {
+    draft.value = item.body
+    staged.value = item.uploads
+    rememberedMentions.value = item.mentions
+    composerInput.value?.focus()
+  } else {
+    if (!window.confirm('取消这条消息并移除其中的附件？正在编辑的草稿将保留。')) return
+    item.uploads.forEach((file) => void discardUpload(file))
+  }
+  forgetLocalSend(item)
+  void processLocalSends(item.conversation.id)
+}
+
+function forgetLocalSend(item: LocalSend) {
+  localSends.value = localSends.value.filter((entry) => entry.id !== item.id)
+  const pending = new Map(acceptedMessages.value)
+  pending.delete(item.id)
+  acceptedMessages.value = pending
 }
 
 function removeLocalSend(message: Pick<Message, 'id'>) {
   const item = localSends.value.find((entry) => entry.id === message.id)
   if (!item || !item.failed) return
-  if (!window.confirm('提交结果可能尚未确认，消息可能已经发送。移除本地记录后，后续消息将暂停，确定移除吗？')) return
+  const warning = item.request ? '提交结果尚未确认，消息可能已经发送。' : ''
+  if (!window.confirm(warning + '移除这条消息后，后续消息将暂停，确定移除吗？')) return
   try {
     if (item.request) clearPendingSendRequestKey(item.request.fingerprint, item.request.clientRequestId)
   } catch (error) {
     notify(`无法移除：${error instanceof Error ? error.message : String(error)}`)
     return
   }
-  localSends.value = localSends.value.filter((entry) => entry.id !== item.id)
-  const pending = new Map(acceptedMessages.value)
-  pending.delete(item.id)
-  acceptedMessages.value = pending
+  if (!item.request) item.uploads?.forEach((file) => void discardUpload(file))
+  forgetLocalSend(item)
   const next = localSends.value.find((entry) => entry.conversation.id === item.conversation.id)
   if (next) {
     next.failed = true
@@ -2811,7 +2855,7 @@ function warnPendingSends(event: BeforeUnloadEvent) {
   event.returnValue = ''
 }
 
-async function enqueueSend(input: Pick<LocalSend, 'conversation' | 'body' | 'mentions' | 'files' | 'sticker'>) {
+async function enqueueSend(input: Pick<LocalSend, 'conversation' | 'body' | 'mentions' | 'files' | 'uploads' | 'sticker'>) {
   const item: LocalSend = {
     ...input, id: 'local-' + crypto.randomUUID(), occurredAt: new Date().toISOString(), failed: false,
   }
@@ -2829,12 +2873,8 @@ async function enqueueSend(input: Pick<LocalSend, 'conversation' | 'body' | 'men
 function send() {
   const conversation = selectedConversation.value
   if (!conversation || !canSend.value) return
-  if (uploadingConversationIds.value.has(conversation.id)) {
-    sendAfterUpload.value = conversation.id
-    return
-  }
   void enqueueSend({
-    conversation, body: draft.value, files: [...staged.value],
+    conversation, body: draft.value, files: [], uploads: staged.value.length ? [...staged.value] : undefined,
     mentions: mentionable.value ? rememberedMentions.value.filter((name) => draft.value.includes('@' + name)) : [],
   })
   draft.value = ''
@@ -3079,7 +3119,7 @@ function onFileDrop(event: DragEvent) {
     if (file) files.push(file)
   }
   if (skippedDirectories) notify(`已跳过 ${skippedDirectories} 个文件夹`)
-  if (files.length) void stageFiles(files)
+  if (files.length) stageFiles(files)
 }
 
 function onAttachmentDragStart(event: DragEvent, file: Attachment) {
@@ -3094,7 +3134,7 @@ function onComposerPaste(event: ClipboardEvent) {
   const files = Array.from(event.clipboardData?.files ?? [])
   if (!files.length || !canSendFiles.value) return
   event.preventDefault()
-  void stageFiles(files)
+  stageFiles(files)
 }
 
 function onComposerKeydown(event: KeyboardEvent) {
@@ -3118,7 +3158,7 @@ function onComposerKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
-    void send()
+    send()
   }
 }
 
@@ -3221,7 +3261,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  sendAfterUpload.value = ''
   clearThreadLocation()
   window.removeEventListener('beforeunload', warnPendingSends)
   window.removeEventListener('message', onTerminalMessage)
@@ -3892,6 +3931,7 @@ onUnmounted(() => {
                     v-if="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
                     type="button" class="message-retry" @click="removeLocalSend(entry.message)"
                   >移除</button>
+                  <button v-if="entry.message.deliveryState === 'local_uploading'" type="button" class="message-retry" @click="cancelUploading(entry.message)">取消发送</button>
                   <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
                 </p>
               </div>
@@ -3909,23 +3949,25 @@ onUnmounted(() => {
         <footer class="composer">
           <div v-if="composerQueue[0]?.failed" class="queue-blocked" role="status">
             <AppIcon name="warning" :size="14" />
-            <span>{{ composerQueue[0].paused ? '已暂停' : '未确认提交' }} · {{ composerQueue.length }} 条待处理</span>
+            <span>{{ composerQueue[0].paused ? '已暂停' : composerQueue[0].uploads ? '附件上传失败' : '未确认提交' }} · {{ composerQueue.length }} 条待处理</span>
             <button type="button" class="message-retry" @click="retryLocalSend(composerQueue[0])">{{ composerQueue[0].paused ? '继续发送' : '重试' }}</button>
             <button type="button" class="message-retry" @click="removeLocalSend(composerQueue[0])">移除首条</button>
           </div>
           <div v-if="staged.length" class="staged-files" aria-label="待发送附件">
-            <button
-              v-for="(file, index) in staged"
-              :key="file.id"
-              type="button"
-              :aria-label="`移除附件 ${file.fileName}`"
-              :title="`移除 ${file.fileName}`"
-              @click="removeStaged(index)"
-            >
-              <AppIcon name="document" :size="14" />
-              <span>{{ file.fileName }}</span>
-              <AppIcon class="staged-remove" name="dismiss" :size="12" />
-            </button>
+            <template v-for="(file, index) in staged" :key="file.id">
+              <button
+                type="button"
+                :aria-label="`移除附件 ${file.fileName}`"
+                :title="file.error || `移除 ${file.fileName}`"
+                @click="removeStaged(index)"
+              >
+                <span v-if="file.pending" class="spinner small" aria-label="正在上传" />
+                <AppIcon v-else :name="file.error ? 'warning' : 'document'" :size="14" />
+                <span>{{ file.fileName }}</span>
+                <AppIcon class="staged-remove" name="dismiss" :size="12" />
+              </button>
+              <button v-if="file.error" type="button" :title="file.error" @click="startUpload(file, selectedConversation)">上传失败，重试</button>
+            </template>
           </div>
           <div class="compose-surface" :class="{ disabled: !canSendText }">
             <div v-if="mentionPicker && mentionCandidates.length" class="mention-popover" role="listbox" aria-label="提及成员">
@@ -3963,7 +4005,7 @@ onUnmounted(() => {
               </label>
               <label
                 class="quiet-button attachment-button"
-                :class="{ disabled: !canSendFiles || uploadingConversationIds.has(selectedId) }"
+                :class="{ disabled: !canSendFiles || staged.length >= 10 }"
                 title="添加附件"
               >
                 <AppIcon name="attach" :size="18" />
@@ -3972,7 +4014,7 @@ onUnmounted(() => {
                   multiple
                   aria-label="添加附件"
                   :accept="fileAccept"
-                  :disabled="!canSendFiles || uploadingConversationIds.has(selectedId)"
+                  :disabled="!canSendFiles || staged.length >= 10"
                   @change="uploadFiles"
                 >
               </label>
@@ -3980,7 +4022,7 @@ onUnmounted(() => {
                 :key="selectedId"
                 :audio="canSendFiles && supportsAttachment(selectedConversation?.capabilities ?? [], 'audio/webm', 'a.webm')"
                 :video="canSendFiles && supportsAttachment(selectedConversation?.capabilities ?? [], 'video/webm', 'a.webm')"
-                :disabled="uploadingConversationIds.has(selectedId)"
+                :disabled="staged.length >= 10"
                 :max-bytes="deviceConversation ? 10 * 1024 * 1024 : null"
                 @captured="(file) => stageFiles([file])"
                 @failed="notify"
@@ -3993,7 +4035,6 @@ onUnmounted(() => {
                   aria-label="表情"
                   aria-haspopup="dialog"
                   :aria-expanded="stickerOpen"
-                  :disabled="uploadingConversationIds.has(selectedId)"
                   @click="toggleStickers"
                 >
                   <AppIcon name="sticker" :size="18" />
@@ -4105,15 +4146,13 @@ onUnmounted(() => {
                   </section>
                 </div>
               </div>
-              <span v-if="uploadingConversationIds.has(selectedId)" class="capability-hint"><span class="spinner small" />{{ sendAfterUpload ? '上传后发送' : '正在上传' }}</span>
-              <span v-else-if="!canSendFiles && canSendText" class="capability-hint">此会话不支持发送附件</span>
+              <span v-if="!canSendFiles && canSendText" class="capability-hint">此会话不支持发送附件</span>
               <span
                 v-if="canSendText && draft.length > maxTextLength * 0.8"
                 class="char-count"
                 aria-live="polite"
               >{{ draft.length }}/{{ maxTextLength }}</span>
-              <FluentButton v-if="sendAfterUpload" type="button" @click="sendAfterUpload = ''">取消发送</FluentButton>
-              <FluentButton v-else class="accent-button" tone="primary" type="button" :disabled="!canSend" @mousedown.prevent @click="send">
+              <FluentButton class="accent-button" tone="primary" type="button" :disabled="!canSend" @mousedown.prevent @click="send">
                 <AppIcon name="send" :size="16" /><span>发送</span>
               </FluentButton>
             </div>
