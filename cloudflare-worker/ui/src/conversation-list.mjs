@@ -100,6 +100,7 @@ export function aggregateContacts(conversations, contacts) {
       avatarLabel: target.avatarLabel,
       avatarPath: (members.find((item) => item.avatarPath) || target).avatarPath ?? null,
       unreadCount: unreadTotal(members),
+      previewConnectorId: latest.connectorId,
       lastMessagePreview: latest.lastMessagePreview,
       lastMessageAt: latest.lastMessageAt,
       pinned: members.some((item) => item.pinned),
@@ -217,6 +218,7 @@ export function filterConversations(conversations, options = {}) {
     conversation.avatarLabel,
     conversation.lastMessagePreview,
     conversation.connectorChannelLabel,
+    conversation.connectorAccount,
     conversation.connectorKind,
   ].map((value) => String(value || '')).join(' ').toLowerCase()
 

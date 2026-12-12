@@ -51,7 +51,7 @@ import { parseMessageBody, previewText, type CardKind, type MediaKind, type Mone
 
 type ConversationView = 'chat' | 'sms'
 type TerminalView = ConversationView | 'mail'
-type TerminalRoute = { view: TerminalView, conversation?: string, mailMessage?: string, messageId?: string, q?: string }
+type TerminalRoute = { view: TerminalView, connectorId?: string, conversation?: string, mailMessage?: string, messageId?: string, q?: string }
 
 function conversationViewFor(kind: string): TerminalView {
   if (kind === 'email') return 'mail'
@@ -133,6 +133,7 @@ type Conversation = {
   id: string
   connectorId: string
   connectorKind: string
+  previewConnectorId?: string
   connectorChannelLabel?: string | null
   conversationType?: string | null
   placement?: string | null
@@ -153,7 +154,7 @@ type Conversation = {
 type ConversationListItem = Pick<Conversation,
   'id' | 'title' | 'avatarLabel' | 'avatarPath' | 'unreadCount' | 'lastMessagePreview' | 'lastMessageAt' | 'placement'
   | 'pinned' | 'muted' | 'conversationType' | 'contactId'
-> & { channel: string, channels: string[] }
+> & { channel: string, channels: string[], smsSource: string }
 
 type Attachment = {
   id: string
@@ -251,8 +252,9 @@ const mailRoute = ref({
 const mailMounted = ref(initialView === 'mail')
 const showMail = computed(() => activeView.value === 'mail')
 const selectedContactId = ref('')
-const activeFilter = ref('all')
-const activeConnectorId = ref('')
+const initialSource = initialView === 'sms' ? initialParams.get('connectorId') || '' : ''
+const activeFilter = ref(initialSource ? 'sms' : 'all')
+const activeConnectorId = ref(initialSource)
 const conversationListPath = ref<string[]>([])
 const conversationSearch = ref(initialView === 'mail' ? '' : initialParams.get('q') || '')
 const unreadOnly = ref(false)
@@ -278,13 +280,20 @@ const ConversationFiles = defineAsyncComponent(() => import('./ConversationFiles
 const MailAccountsPanel = defineAsyncComponent(() => import('./mail/MailAccountsPanel.vue'))
 const mail = createMailAccounts(api)
 const mailConversations = computed(() => snapshot.value.conversations.filter((item) => item.connectorKind === 'email'))
-const scopedConversations = computed(() => snapshot.value.conversations.filter((item) =>
-  conversationViewFor(item.connectorKind) === conversationView.value,
-))
+const smsSourceId = computed(() => conversationView.value === 'sms' ? activeConnectorId.value : '')
+function inConversationScope(item: Conversation) {
+  return conversationViewFor(item.connectorKind) === conversationView.value
+    && (!smsSourceId.value || item.connectorId === smsSourceId.value)
+}
+const scopedConversations = computed(() => snapshot.value.conversations.filter(inConversationScope))
 const mailUnread = computed(() => unreadTotal(mailConversations.value))
 const smsConnectors = computed(() => snapshot.value.connectors.filter((item) => conversationViewFor(item.kind) === 'sms'))
+const smsSource = computed(() => smsConnectors.value.find((item) => item.id === smsSourceId.value))
 const smsReachable = computed(() => smsConnectors.value.some((item) => item.state === 'online' || item.state === 'busy'))
-const smsSendConnectors = computed(() => smsConnectors.value.filter((item) => item.kind === 'sms' && item.capabilities.includes('send_text') && item.capabilities.includes('start_sms')))
+const smsSendConnectors = computed(() => smsConnectors.value.filter((item) =>
+  (!smsSourceId.value || item.id === smsSourceId.value) && item.kind === 'sms'
+  && item.capabilities.includes('send_text') && item.capabilities.includes('start_sms'),
+))
 const newSmsOpen = ref(false)
 const newSmsConnector = ref('')
 const newSmsNumber = ref('')
@@ -467,15 +476,21 @@ const filters = computed(() => {
   // One entry per source and account, as each desktop is its own entry in the native view.
   const sources = new Map<string, Connector[]>()
   for (const connector of snapshot.value.connectors) {
-    if (!scopedConversations.value.some((item) => item.connectorId === connector.id)) continue
+    if (conversationView.value === 'sms'
+      ? conversationViewFor(connector.kind) !== 'sms'
+      : !scopedConversations.value.some((item) => item.connectorId === connector.id)) continue
     const label = channelLabel(connector)
     sources.set(label, [...(sources.get(label) ?? []), connector])
   }
   return [
-    { id: 'all', label: '全部', channel: '', connectorId: '', state: null, ...summarize(listItems.value) },
+    { id: 'all', label: conversationView.value === 'sms' ? '全部线路' : '全部', channel: '', connectorId: '', state: null,
+      ...summarize(smsSourceId.value ? aggregateContacts(
+        snapshot.value.conversations.filter((item) => conversationViewFor(item.connectorKind) === 'sms'), snapshot.value.contacts,
+      ) : listItems.value) },
     ...[...sources.entries()].flatMap(([label, connectors]) => connectors.map((connector) => ({
-      id: connector.kind === 'qq' ? 'protocol:qq' : `channel:${label}`,
-      label: connectors.length > 1 ? `${label} · ${connector.accountLabel}` : label,
+      id: conversationView.value === 'sms' ? 'sms' : connector.kind === 'qq' ? 'protocol:qq' : `channel:${label}`,
+      label: conversationView.value === 'sms' ? connector.accountLabel || connector.displayName
+        : connectors.length > 1 ? `${label} · ${connector.accountLabel}` : label,
       channel: label,
       connectorId: connector.id,
       state: connector.state as ConnectorState | null,
@@ -551,7 +566,7 @@ const folderScopeKinds = computed<Array<'qq' | 'wechat'>>(() => {
 const conversationFilterOptions = () => ({
   connectorKind: activeFilter.value === 'protocol:qq' ? 'qq' : undefined,
   connectorId: activeConnectorId.value,
-  channelLabel: activeFilter.value === 'all' || activeFilter.value === 'protocol:qq'
+  channelLabel: smsSourceId.value || activeFilter.value === 'all' || activeFilter.value === 'protocol:qq'
     ? '' : activeFilter.value.slice('channel:'.length),
   query: conversationSearch.value,
   unreadOnly: unreadOnly.value,
@@ -602,6 +617,7 @@ const conversationRows = computed<ConversationListItem[]>(() => visibleConversat
   conversationType: conversation.conversationType,
   contactId: conversation.contactId,
   channel: channelLabel(conversation),
+  smsSource: conversationView.value === 'sms' ? connectorAccount(conversation.previewConnectorId || conversation.connectorId) : '',
   channels: conversation.members
     ? [...new Set(conversation.members.map((member) => channelLabel(member)))] : [],
 })))
@@ -611,6 +627,12 @@ watch([activeFilter, activeConnectorId, conversationSearch, unreadOnly, conversa
   await nextTick()
   conversationListElement.value?.scrollTo(0, 0)
   if (conversationListPath.value.length) {
+    applyConversationSelection(conversationListModel.value.selectionConversations)
+  }
+})
+
+watch([conversationSearch, unreadOnly], () => {
+  if (conversationView.value === 'sms' && !mobileThread.value && !overlayPane.value && !pendingMessageFocus.value) {
     applyConversationSelection(conversationListModel.value.selectionConversations)
   }
 })
@@ -1304,6 +1326,7 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
   if (conversationId) query.set('conversationId', conversationId)
   if (!unscopedConversationId || unscopedConversationId !== conversationId) query.set('channel', conversationView.value)
   if (selectedContactId.value) query.set('contactId', selectedContactId.value)
+  if (smsSourceId.value) query.set('connectorId', smsSourceId.value)
   try {
     const body = await api<Snapshot & { ok: boolean }>(`/api/inbox?${query}`, { signal: request.controller.signal })
     if (!inboxReads.isCurrent(request, selectedId.value)) return
@@ -1322,7 +1345,8 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
         }
       }
     }
-    const scope = body.conversations.filter((item) => conversationViewFor(item.connectorKind) === conversationView.value)
+    const waitForSelection = conversationView.value === 'sms' && !conversationId && (unreadOnly.value || conversationSearch.value.trim())
+    const scope = waitForSelection ? [] : body.conversations.filter(inConversationScope)
     if (!scope.some((item) => item.id === body.selectedConversationId)) {
       body.selectedConversationId = scope[0]?.id || null
       reloadConversationId = body.selectedConversationId || ''
@@ -1378,7 +1402,7 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       selectedId.value = nextSelectedId
       restoreComposer(nextSelectedId)
     }
-    const scopeKey = `${selectedContactId.value}|${nextSelectedId}`
+    const scopeKey = threadKey(nextSelectedId)
     timelineRevision.value = body.hasMoreMessages ? `${body.timelineRevision}|${body.messages.at(-1)?.id}` : ''
     if (forceScrollToBottom && !selectionChanged) clearThreadLocation(nextSelectedId)
     const priorMessages = snapshot.value.messages
@@ -1447,9 +1471,14 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
 
 type HistoryDirection = 'before' | 'after'
 
+function threadKey(conversationId: string) {
+  return [conversationView.value, smsSourceId.value, selectedContactId.value, conversationId].join('|')
+}
+
 function threadQuery() {
   const params = new URLSearchParams({ conversationId: selectedId.value, channel: conversationView.value })
   if (selectedContactId.value) params.set('contactId', selectedContactId.value)
+  if (smsSourceId.value) params.set('connectorId', smsSourceId.value)
   return params
 }
 
@@ -1461,7 +1490,7 @@ async function loadHistory(direction: HistoryDirection) {
   if (older ? !snapshot.value.hasMoreMessages : !historicalThread.value) return
   const request = new AbortController()
   const scope = threadScopeKey
-  if (scope !== `${selectedContactId.value}|${selectedId.value}`) return
+  if (scope !== threadKey(selectedId.value)) return
   const current = () => historyRequest === request && threadScopeKey === scope && edge() === cursor
   const query = threadQuery()
   query.set(direction, cursor)
@@ -1684,13 +1713,22 @@ function selectFilter(id: string, connectorId = '') {
     openTerminal({ view })
     if (view === 'mail') return
   }
+  const sourceChanged = view === 'sms' && connectorId !== smsSourceId.value
   conversationListPath.value = []
-  activeFilter.value = id
+  activeFilter.value = view === 'sms' && connectorId ? 'sms' : id
   activeConnectorId.value = connectorId
   showInstances.value = false
   mobileThread.value = false
   showInfoStream()
-  applyConversationSelection(conversationListModel.value.selectionConversations)
+  const choices = conversationListModel.value.selectionConversations
+  if (!sourceChanged) return applyConversationSelection(choices)
+  const current = choices.find((item) => item.id === selectionKey.value) || choices[0]
+  if (current) {
+    void selectListItem(current, false)
+  } else {
+    setConversationSelection('')
+    void refreshNow()
+  }
 }
 
 function enterListFolder(folderId: string) {
@@ -1869,15 +1907,30 @@ function showFilteredView() {
   void loadFiltered()
 }
 
-function parentMessage(message: { type: string, view?: TerminalView, unread?: Record<TerminalView, number> }) {
+function parentMessage(message: { type: string, view?: TerminalView, connectorId?: string, unread?: Record<TerminalView, number> }) {
   if (embedded) window.parent.postMessage(message, location.origin)
 }
+
+watch(smsSourceId, (connectorId) => {
+  newSmsOpen.value = false
+  newSmsConnector.value = ''
+  if (conversationView.value !== 'sms') return
+  if (embedded) return parentMessage({ type: 'sms-source', connectorId })
+  const url = new URL(location.href)
+  if ((url.searchParams.get('connectorId') || '') === connectorId) return
+  if (connectorId) url.searchParams.set('connectorId', connectorId)
+  else url.searchParams.delete('connectorId')
+  url.searchParams.delete('conversation')
+  url.searchParams.delete('messageId')
+  history.replaceState(history.state, '', url)
+})
 
 function routeFromUrl(): TerminalRoute {
   const params = new URLSearchParams(location.search)
   const view = params.get('view')
   return {
     view: standaloneMail || params.has('mailMessage') ? 'mail' : isTerminalView(view) ? view : 'chat',
+    connectorId: view === 'sms' ? params.get('connectorId') || '' : undefined,
     conversation: params.get('conversation') || undefined,
     mailMessage: params.get('mailMessage') || undefined,
     messageId: params.get('messageId') || undefined,
@@ -1890,6 +1943,7 @@ function writeTerminalRoute(route: TerminalRoute) {
   const url = new URL(location.href)
   for (const [key, value] of Object.entries({
     view: route.view, conversation: route.conversation, mailMessage: route.mailMessage, messageId: route.messageId, q: route.q,
+    connectorId: route.view === 'sms' ? route.connectorId ?? smsSourceId.value : undefined,
   })) {
     if (value) url.searchParams.set(key, value)
     else url.searchParams.delete(key)
@@ -1936,6 +1990,7 @@ function openTerminal(route: TerminalRoute, { history = true, inferConversation 
   if (standaloneMail && route.view !== 'mail') {
     const url = new URL(appPath('/app'), location.origin)
     url.searchParams.set('view', route.view)
+    if (route.view === 'sms' && route.connectorId) url.searchParams.set('connectorId', route.connectorId)
     if (route.conversation) url.searchParams.set('conversation', route.conversation)
     if (route.messageId) url.searchParams.set('messageId', route.messageId)
     if (route.q) url.searchParams.set('q', route.q)
@@ -1955,12 +2010,17 @@ function openTerminal(route: TerminalRoute, { history = true, inferConversation 
     if (route.conversation && !route.messageId && (focusedMessageId.value || historicalThread.value)) clearThreadLocation()
     showInfoStream()
     setConversationView(route.view)
-    if (route.q !== undefined || route.conversation) conversationSearch.value = route.q || ''
-    if (route.conversation) {
-      activeFilter.value = 'all'
-      activeConnectorId.value = ''
+    const destination = route.view === 'sms' ? route.connectorId || '' : ''
+    const sourceChanged = route.view === 'sms' && destination !== smsSourceId.value
+    if (route.q !== undefined || route.conversation || sourceChanged) conversationSearch.value = route.q || ''
+    if (sourceChanged || route.conversation) {
+      activeFilter.value = destination ? 'sms' : 'all'
+      activeConnectorId.value = destination
       conversationListPath.value = []
       unreadOnly.value = false
+      if (sourceChanged) setConversationSelection('')
+    }
+    if (route.conversation) {
       unscopedConversationId = inferConversation ? route.conversation : ''
       if (route.conversation !== selectedId.value || scopeChanged || snapshot.value.selectedConversationId !== route.conversation) {
         setConversationSelection(route.conversation, '', true)
@@ -1970,7 +2030,7 @@ function openTerminal(route: TerminalRoute, { history = true, inferConversation 
     }
     if (route.messageId && !inferConversation && route.conversation === selectedId.value && snapshot.value.messages.length) {
       void focusThreadMessage(route.messageId)
-    } else if (scopeChanged || route.conversation) {
+    } else if (scopeChanged || sourceChanged || route.conversation) {
       pendingMessageFocus.value = route.messageId || ''
       void load(selectedId.value).catch((error) => {
         if (!(error instanceof DOMException && error.name === 'AbortError')) notify('会话加载失败')
@@ -1988,6 +2048,7 @@ function onTerminalMessage(event: MessageEvent) {
   if (data?.type !== 'terminal-open' || !isTerminalView(data.view)) return
   openTerminal({
     view: data.view,
+    connectorId: typeof data.connectorId === 'string' ? data.connectorId : undefined,
     conversation: typeof data.conversation === 'string' ? data.conversation : undefined,
     mailMessage: typeof data.mailMessage === 'string' ? data.mailMessage : undefined,
     messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
@@ -2050,9 +2111,7 @@ const contactChannels = computed(() => [...new Set(contactMembers.value.map((mem
 const crossChannelMembers = computed(() => contactMembers.value.filter((member) =>
   conversationViewFor(member.connectorKind) !== conversationView.value,
 ))
-const sendTargetOptions = computed(() => contactMembers.value.filter((member) =>
-  conversationViewFor(member.connectorKind) === conversationView.value,
-).map((member) => ({
+const sendTargetOptions = computed(() => contactMembers.value.filter(inConversationScope).map((member) => ({
   id: member.id,
   label: `${channelLabel(member)} · ${connectorAccount(member.connectorId)}`,
 })))
@@ -2084,10 +2143,15 @@ async function linkMailContact(conversationId: string, contactId: string, name: 
 }
 
 function connectorAccount(connectorId: string) {
-  return snapshot.value.connectors.find((item) => item.id === connectorId)?.accountLabel ?? ''
+  const connector = snapshot.value.connectors.find((item) => item.id === connectorId)
+  return connector?.accountLabel || connector?.displayName || ''
 }
 
 function messageChannel(message: Message) {
+  if (conversationView.value === 'sms') {
+    const line = message.accountLabel || connectorAccount(message.connectorId || '') || message.channelLabel
+    return (message.direction === 'inbound' ? '收至 ' : '发自 ') + (line || '未知线路')
+  }
   const label = normalizeChannelLabel(message.channelLabel || '')
   return message.accountLabel ? `${label} · ${message.accountLabel}` : label
 }
@@ -2178,7 +2242,8 @@ async function deleteContact() {
 }
 
 function chooseSendTarget(conversationId: string) {
-  if (!selectedContactId.value || conversationId === selectedId.value) return
+  if (!selectedContactId.value || conversationId === selectedId.value
+    || !sendTargetOptions.value.some((option) => option.id === conversationId)) return
   const carried = draft.value
   draft.value = ''
   storeComposer()
@@ -3630,8 +3695,8 @@ onUnmounted(() => {
 
         <aside v-if="activeView === 'sms' && !loading" class="sms-connection" aria-label="短信接入">
           <div class="sms-connection-heading">
-            <strong>短信与 iMessage</strong>
-            <button v-if="smsSendConnectors.length" type="button" class="header-text-button" @click="newSmsOpen = !newSmsOpen">新建短信</button>
+            <strong>收信线路</strong>
+            <button v-if="smsSendConnectors.length" type="button" class="header-text-button" @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen">新建短信</button>
             <button type="button" class="header-text-button" @click="showConnectorManagement">接入管理</button>
           </div>
           <form v-if="newSmsOpen" class="new-sms-form" @submit.prevent="openNewSms">
@@ -3651,13 +3716,19 @@ onUnmounted(() => {
           </form>
           <p v-if="!smsConnectors.length">还没有接入短信线路。请在手机或 Mac 上启动短信同步。</p>
           <template v-else>
-            <ul>
-              <li v-for="connector in smsConnectors" :key="connector.id">
-                <span>{{ channelLabel(connector) }} · {{ connector.accountLabel || connector.displayName }}</span>
+            <div class="sms-source-list" role="group" aria-label="按收信线路筛选">
+              <button v-for="connector in smsConnectors" :key="connector.id" type="button" class="sms-source"
+                :aria-pressed="smsSourceId === connector.id"
+                @click="smsSourceId === connector.id ? selectFilter('all') : selectFilter('sms', connector.id)">
+                <span class="sms-source-name">{{ connector.accountLabel || connector.displayName }}</span>
                 <span class="presence" :class="connector.state"><span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}</span>
                 <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
-              </li>
-            </ul>
+              </button>
+            </div>
+            <div v-if="smsSource" class="sms-source-summary">
+              <span role="status">仅显示 {{ smsSource.accountLabel || smsSource.displayName }}</span>
+              <button type="button" class="header-text-button" @click="selectFilter('all')">清除筛选</button>
+            </div>
             <p v-if="!smsReachable">可以查看已同步的消息。请检查手机或 Mac 的网络和短信同步状态。</p>
           </template>
         </aside>
@@ -3769,6 +3840,7 @@ onUnmounted(() => {
                   >{{ listTime(conversation.lastMessageAt) }}</time>
                 </span>
                 <span class="conversation-meta-row">
+                  <span v-if="conversation.smsSource" class="sms-source-label" :title="conversation.smsSource">{{ conversation.smsSource }}</span>
                   <span class="conversation-preview">{{ conversationPreview(conversation) }}</span>
                   <span v-if="conversation.unreadCount" class="unread-count" aria-hidden="true">{{ conversation.unreadCount > 99 ? '99+' : conversation.unreadCount }}</span>
                 </span>
@@ -3789,7 +3861,7 @@ onUnmounted(() => {
         </div>
         <div v-if="!displayedConversations.length && !loading" class="empty-state">
           <span class="empty-glyph"><AppIcon :name="unreadOnly ? 'unread' : 'chat'" :size="22" /></span>
-          <p>{{ conversationSearch.trim() ? '没有匹配的会话' : unreadOnly ? '没有未读会话' : '暂无会话' }}</p>
+          <p>{{ conversationSearch.trim() ? '没有匹配的会话' : unreadOnly ? '没有未读会话' : smsSource ? '这条线路还没有短信' : '暂无会话' }}</p>
         </div>
         <div v-if="loading" class="loading-state"><span class="spinner" />正在载入</div>
       </div>
@@ -3830,6 +3902,7 @@ onUnmounted(() => {
             <h2>{{ threadIdentity.title }}<span v-if="threadIdentity.muted" class="muted-icon" role="img" aria-label="免打扰"><AppIcon name="bellOff" :size="14" /></span></h2>
             <p v-if="selectedContact" class="thread-subtitle">
               <span>联系人</span>
+              <span v-if="smsSource">{{ smsSource.accountLabel || smsSource.displayName }}</span>
               <span
                 v-for="label in contactChannels"
                 :key="label"
@@ -3988,13 +4061,13 @@ onUnmounted(() => {
                     >
                   </span>
                   <div class="message-block">
-                    <p class="message-meta" :class="{ 'sr-only': entry.continuation }">
+                    <p class="message-meta" :class="{ 'sr-only': entry.continuation && conversationView !== 'sms', 'sms-meta': conversationView === 'sms' }">
                       <span class="message-sender">{{ senderLabel(entry.message) }}</span>
                       <span v-if="entry.byAgent" class="role-chip"><AppIcon name="bot" :size="12" />代你发送</span>
                       <span
-                        v-if="selectedContact && entry.message.channelLabel"
+                        v-if="conversationView === 'sms' || (selectedContact && entry.message.channelLabel)"
                         class="message-channel channel-tone"
-                        :class="`tone-${channelTone(normalizeChannelLabel(entry.message.channelLabel))}`"
+                        :class="conversationView === 'sms' ? 'sms-source-label' : `tone-${channelTone(normalizeChannelLabel(entry.message.channelLabel || ''))}`"
                         :data-conversation-id="entry.message.conversationId"
                       >{{ messageChannel(entry.message) }}</span>
                       <time
@@ -4122,7 +4195,8 @@ onUnmounted(() => {
             <div v-if="detailLoading" class="loading-overlay"><span class="spinner" /></div>
           </div>
           <MessageTimeline v-if="snapshot.messages.length" ref="timeline"
-            :key="[conversationView, selectedId, selectedContactId, ...(selectedContact?.conversationIds || [])].join('|')"
+            :key="[threadKey(selectedId), ...(selectedContact?.conversationIds || [])].join('|')"
+            :connector-id="smsSourceId"
             :api="api" :channel="conversationView" :conversation="selectedId" :contact="selectedContactId"
             :messages="snapshot.messages" :revision="timelineRevision"
             :partial="!!timelineRevision || historicalThread || snapshot.hasMoreMessages" :active-at="readingTime"
@@ -4367,10 +4441,11 @@ onUnmounted(() => {
       v-if="searchOpen"
       :api="api"
       :channel="conversationView"
+      :source="smsSource"
       :seed="searchOpen === 'all' ? conversationSearch : ''"
       :scope="searchOpen === 'conversation' ? searchScope : undefined"
       @close="searchOpen = ''"
-      @locate="(conversation, messageId) => openTerminal({ view: conversationView, conversation, messageId })"
+      @locate="(conversation, messageId) => openTerminal({ view: conversationView, connectorId: smsSourceId, conversation, messageId })"
     />
     <ConversationFiles
       v-if="conversationFilesOpen && selectedConversation && qqGroupFilesAvailable"
@@ -4414,7 +4489,7 @@ onUnmounted(() => {
         <li v-for="message in filteredMessages" :key="message.id" class="filtered-item">
           <div class="filtered-head">
             <strong>{{ message.senderName }}</strong>
-            <span class="channel-tag channel-tone" :class="`tone-${channelTone(normalizeChannelLabel(message.channelLabel))}`">{{ normalizeChannelLabel(message.channelLabel) }}</span>
+            <span class="channel-tag channel-tone" :class="`tone-${channelTone(normalizeChannelLabel(message.channelLabel))}`">{{ normalizeChannelLabel(message.channelLabel) }}<template v-if="smsConnectors.some((item) => item.id === message.connectorId)"> · {{ message.accountLabel }}</template></span>
             <span class="filtered-rule">{{ filterRuleLabel(message) }}</span>
             <time :datetime="isoTime(message.occurredAt)" :title="formatFullStamp(message.occurredAt)">{{ relativeAge(message.occurredAt) }}</time>
           </div>

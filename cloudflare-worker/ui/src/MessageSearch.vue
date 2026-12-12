@@ -9,6 +9,7 @@ type SearchResult = {
   conversationId: string
   conversationTitle: string
   channelLabel: string
+  accountLabel: string
   senderName: string
   body: string
   occurredAt: string
@@ -18,6 +19,7 @@ const props = defineProps<{
   api: <T>(path: string, options?: RequestInit) => Promise<T>
   channel: 'chat' | 'sms'
   seed: string
+  source?: { id: string, accountLabel: string, displayName: string }
   scope?: { id: string, title: string, contactId?: string }
 }>()
 const emit = defineEmits<{
@@ -48,6 +50,7 @@ async function search(more = false) {
   failed.value = false
   busy.value = true
   const params = new URLSearchParams({ q, channel: props.channel })
+  if (props.source) params.set('connectorId', props.source.id)
   if (props.scope?.contactId) params.set('contactId', props.scope.contactId)
   else if (props.scope?.id) params.set('conversationId', props.scope.id)
   if (more && cursor.value) params.set('cursor', cursor.value)
@@ -77,8 +80,8 @@ onUnmounted(() => activeRequest?.abort())
   <dialog ref="dialog" class="message-search-dialog" aria-labelledby="message-search-title" @close="emit('close')">
     <header class="message-search-header">
       <div>
-        <h2 id="message-search-title">{{ scope ? '搜索当前会话' : channel === 'sms' ? '搜索全部短信' : '搜索全部聊天' }}</h2>
-        <p v-if="scope">{{ scope.title }}</p>
+        <h2 id="message-search-title">{{ scope ? '搜索当前会话' : source ? '搜索此线路' : channel === 'sms' ? '搜索全部短信' : '搜索全部聊天' }}</h2>
+        <p v-if="scope || source">{{ [scope?.title, source?.accountLabel || source?.displayName].filter(Boolean).join(' · ') }}</p>
       </div>
       <FluentButton type="button" tone="subtle" aria-label="关闭搜索" @click="dialog?.close()"><AppIcon name="dismiss" :size="18" /></FluentButton>
     </header>
@@ -95,7 +98,7 @@ onUnmounted(() => activeRequest?.abort())
           <button type="button" @click="emit('locate', result.conversationId, result.id)">
             <span class="message-search-meta">
               <strong>{{ result.conversationTitle }}</strong>
-              <span>{{ result.channelLabel }}<template v-if="result.senderName"> · {{ result.senderName }}</template></span>
+              <span>{{ result.channelLabel }}<template v-if="channel === 'sms' && result.accountLabel"> · {{ result.accountLabel }}</template><template v-if="result.senderName"> · {{ result.senderName }}</template></span>
               <time :datetime="result.occurredAt">{{ formatListTime(result.occurredAt) }}</time>
             </span>
             <span>{{ result.body }}</span>

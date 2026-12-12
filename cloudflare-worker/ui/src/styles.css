@@ -631,11 +631,38 @@ button { color: inherit; }
 .contact-channel-link { min-height: 24px; padding: 0 6px; border: 1px solid var(--ctrl-border); border-radius: 5px; box-shadow: none; color: var(--text-primary); background: var(--ctrl-fill-secondary); font-size: 11px; white-space: nowrap; }
 .contact-channel-link:hover { background: var(--row-hover); }
 .sms-connection { display: grid; gap: 6px; padding: 9px 10px; margin-block-end: 8px; border: 1px solid var(--stroke-divider); border-radius: 7px; color: var(--text-secondary); font-size: 12px; }
-.sms-connection-heading, .sms-connection li { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.sms-connection li { flex-wrap: wrap; }
+.sms-connection-heading, .sms-source-summary, .sms-source { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.sms-source-list { display: grid; gap: 2px; }
+.sms-source {
+  width: 100%;
+  min-height: 32px;
+  flex-wrap: wrap;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+  text-align: start;
+}
+.sms-source:hover { background: var(--row-hover); }
+.sms-source[aria-pressed="true"] { border-color: var(--accent-base); background: var(--accent-soft); }
+.sms-source[aria-pressed="true"] .sms-source-name { color: var(--accent-soft-text); font-weight: 600; }
+.sms-source-name { min-width: 0; overflow-wrap: anywhere; }
+.sms-source-label {
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--accent-soft-text);
+  background: var(--accent-soft);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+.conversation-meta-row .sms-source-label { max-width: 65%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sms-meta { flex-wrap: wrap; overflow-wrap: anywhere; }
 .sms-connection-error { flex-basis: 100%; color: var(--danger-text); }
 .sms-connection-heading strong { color: var(--text-primary); }
-.sms-connection ul { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .sms-connection p { margin: 0; }
 .contact-panel {
   position: absolute;

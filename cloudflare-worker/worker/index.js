@@ -2027,7 +2027,7 @@ async function readThreadMessages(env, scope, { before = "", after = "", limit =
   const where = `${scope.sql} AND queue_class != 'filtered'${cursor
     ? ` AND (occurred_at, created_at, id) ${after ? ">" : "<"} (SELECT occurred_at, created_at, id FROM messages WHERE id = ? AND ${scope.sql} AND queue_class != 'filtered')`
     : ""}`;
-  const binds = cursor ? [scope.value, cursor, scope.value] : [scope.value];
+  const binds = cursor ? [...scope.values, cursor, ...scope.values] : scope.values;
   const ordering = `ORDER BY occurred_at ${sort}, created_at ${sort}, id ${sort} LIMIT ${limit + 1}`;
   const messageResult = await env.DB.prepare(`
       SELECT m.*, a.sha256 AS sender_avatar_sha256, q.state AS agent_state,
@@ -2120,11 +2120,19 @@ function threadChannelScope(channel) {
   return "";
 }
 
-function threadScope(conversationId, contactId, channel) {
+function smsConnectorScope(channel, connectorId) {
+  if (channel !== "sms" || !connectorId) return "";
+  if (!validId(connectorId)) throw new Error("invalid_connector_id");
+  return connectorId;
+}
+
+function threadScope(conversationId, contactId, channel, connectorId = "") {
+  const source = smsConnectorScope(channel, connectorId);
   const predicate = contactId
     ? "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)"
     : "conversation_id = ?";
-  return { sql: predicate + threadChannelScope(channel), value: contactId || conversationId };
+  return { sql: predicate + threadChannelScope(channel) + (source ? " AND connector_id = ?" : ""),
+    values: source ? [contactId || conversationId, source] : [contactId || conversationId] };
 }
 
 async function readTimeline(env, params) {
@@ -2134,7 +2142,7 @@ async function readTimeline(env, params) {
   if (!validId(conversation) || (contact && !validId(contact)) || !["chat", "sms"].includes(channel)) {
     throw new Error("invalid_timeline_request");
   }
-  const scope = threadScope(conversation, contact, channel);
+  const scope = threadScope(conversation, contact, channel, params.get("connectorId"));
   const visible = `${scope.sql} AND queue_class != 'filtered'`;
   // Quarter hours let the browser group by local time across offset changes.
   const rows = await env.DB.prepare(`
@@ -2146,7 +2154,7 @@ async function readTimeline(env, params) {
       (SELECT id FROM messages WHERE ${visible} AND occurred_at = segments.first_at
        ORDER BY created_at, id LIMIT 1) AS messageId
     FROM segments WHERE slot IS NOT NULL ORDER BY slot
-  `).bind(scope.value, scope.value).all();
+  `).bind(...scope.values, ...scope.values).all();
   return { ok: true, segments: rows.results || [] };
 }
 
@@ -2157,15 +2165,15 @@ async function readHistory(env, params) {
   const after = params.get("after");
   const around = params.get("around");
   if (!(before || after || around) || !(contactId || conversationId)) return { messages: [], hasMore: false };
-  const scope = threadScope(conversationId, contactId, params.get("channel"));
+  const scope = threadScope(conversationId, contactId, params.get("channel"), params.get("connectorId"));
   if (around) {
     if (!validId(around)) throw new Error("invalid_message_id");
     const anchor = await env.DB.prepare(`SELECT id FROM messages WHERE id = ? AND ${scope.sql} AND queue_class != 'filtered'`)
-      .bind(around, scope.value).first();
+      .bind(around, ...scope.values).first();
     if (!anchor) throw new Error("message_not_found");
     const boundary = await env.DB.prepare(`SELECT id FROM messages WHERE ${scope.sql} AND queue_class != 'filtered'
       AND (occurred_at, created_at, id) > (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)
-      ORDER BY occurred_at, created_at, id LIMIT 1 OFFSET 49`).bind(scope.value, around).first();
+      ORDER BY occurred_at, created_at, id LIMIT 1 OFFSET 49`).bind(...scope.values, around).first();
     const page = await readThreadMessages(env, scope, { before: boundary?.id || "", limit: THREAD_HISTORY_PAGE_SIZE });
     return { ...page, hasNewer: Boolean(boundary) };
   }
@@ -2178,6 +2186,7 @@ async function searchMessages(env, params) {
   if (!query || !["chat", "sms"].includes(channel)) throw new Error("invalid_search_request");
   const conversationId = String(params.get("conversationId") || "");
   const contactId = String(params.get("contactId") || "");
+  const connectorId = smsConnectorScope(channel, params.get("connectorId"));
   const cursor = String(params.get("cursor") || "");
   if ((conversationId && !validId(conversationId)) || (contactId && !validId(contactId)) ||
       (cursor && !validId(cursor)) || (contactId && conversationId)) throw new Error("invalid_search_request");
@@ -2191,17 +2200,22 @@ async function searchMessages(env, params) {
   const values = fields.map(() => pattern);
   if (conversationId) { clauses.push("m.conversation_id = ?"); values.push(conversationId); }
   if (contactId) { clauses.push("m.conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)"); values.push(contactId); }
-  if (cursor) { clauses.push("(m.occurred_at, m.created_at, m.id) < (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)"); values.push(cursor); }
+  if (connectorId) { clauses.push("m.connector_id = ?"); values.push(connectorId); }
+  if (cursor) {
+    clauses.push(`(m.occurred_at, m.created_at, m.id) < (SELECT occurred_at, created_at, id FROM messages WHERE id = ?${connectorId ? " AND connector_id = ?" : ""})`);
+    values.push(cursor);
+    if (connectorId) values.push(connectorId);
+  }
   const rows = await env.DB.prepare(`SELECT m.id, m.conversation_id, m.connector_id, m.sender_name,
     m.body, m.delivery_state, m.occurred_at, COALESCE(p.display_name, c.title) AS conversation_title,
-    COALESCE(NULLIF(p.channel_label, ''), NULLIF(k.channel_label, ''), k.kind) AS channel_label
+    COALESCE(NULLIF(p.channel_label, ''), NULLIF(k.channel_label, ''), k.kind) AS channel_label, k.account_label
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
     JOIN connector_instances k ON k.id = m.connector_id
     LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
     WHERE ${clauses.join(" AND ")} ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT 31`).bind(...values).all();
   const page = (rows.results || []).slice(0, 30);
   return { ok: true, items: page.map((row) => ({ id: row.id, conversationId: row.conversation_id,
-    connectorId: row.connector_id, channelLabel: row.channel_label, senderName: row.sender_name,
+    connectorId: row.connector_id, channelLabel: row.channel_label, accountLabel: row.account_label, senderName: row.sender_name,
     body: row.delivery_state === "recalled" ? "" : String(row.body || "").slice(0, 500),
     occurredAt: row.occurred_at, conversationTitle: row.conversation_title })),
   nextCursor: (rows.results || []).length > 30 ? page.at(-1).id : null };
@@ -2232,7 +2246,7 @@ async function readTerminal(env, params) {
   const counts = { chat: 0, mail: count(mailUnread?.total), sms: 0 };
   for (const row of unreadRows.results || []) counts[terminalView(row.kind)] += visibleUnread(row.unread_count, row.read_baseline);
   const channels = (connectorRows.results || []).map((row) => ({
-    id: row.id, label: row.display_name || row.channel_label || row.kind,
+    id: row.id, label: (terminalView(row.kind) === "sms" && row.account_label) || row.display_name || row.channel_label || row.kind,
     view: terminalView(row.kind), status: liveState(row, live),
   }));
   const categories = {
@@ -2245,7 +2259,7 @@ async function readTerminal(env, params) {
     SELECT m.id, m.conversation_id, m.sender_name, m.sender_id, m.body, m.occurred_at,
       m.direction, m.queue_class, m.mail_read, m.metadata_json, m.merge_key, m.delivery_state,
       c.unread_count, c.read_baseline, COALESCE(p.display_name, c.title) AS title,
-      k.kind, k.display_name, k.channel_label
+      k.kind, k.display_name, k.channel_label, k.account_label
     FROM ${query ? `(SELECT m.* FROM messages m JOIN connector_instances k ON k.id = m.connector_id
       WHERE ${category} AND m.queue_class IN ('immediate', 'background')
       ORDER BY m.occurred_at DESC LIMIT 3000) m` : "messages m"}
@@ -2293,7 +2307,8 @@ async function readTerminal(env, params) {
     items.push({ view, id: row.id, conversation: row.conversation_id,
       title: view === "mail" ? subject || "(无主题)" : row.title,
       preview: (row.delivery_state === "recalled" ? "" : view === "mail" && row.direction === "inbound" ? mailInboundText(row, subject) : String(row.body || "")).replace(/\s+/g, " ").trim().slice(0, 200),
-      source: row.sender_name || row.display_name || row.channel_label || row.kind,
+      source: [row.sender_name || row.display_name || row.channel_label || row.kind, view === "sms" && row.account_label]
+        .filter(Boolean).join(" · "),
       at: date.toISOString(), unread: view === "mail" ? Number(row.direction === "inbound" && row.queue_class === "immediate" && !row.mail_read) : visibleUnread(row.unread_count, row.read_baseline) });
   }
   items.sort((a, b) => b.at.localeCompare(a.at));
@@ -2313,7 +2328,8 @@ function lineError(row) {
   return LINE_ERRORS.has(error) ? error : undefined;
 }
 
-async function readInbox(env, selectedConversationId, selectedContactId, channel) {
+async function readInbox(env, selectedConversationId, selectedContactId, channel, connectorId = "") {
+  const source = smsConnectorScope(channel, connectorId);
   const connectorsResult = await env.DB.prepare(`
     SELECT * FROM connector_instances ORDER BY kind, display_name
   `).all();
@@ -2359,6 +2375,12 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
       }
     }
   }
+  if (source && visible.length === 512) {
+    const sourceRows = await env.DB.prepare(`${conversationQuery} AND c.connector_id = ? AND k.kind IN ('sms', 'imessage')
+      ORDER BY COALESCE(p.is_pinned, 0) DESC, COALESCE(c.last_message_at, c.created_at) DESC LIMIT 512`).bind(source).all();
+    const existing = new Set(visible.map((row) => row.id));
+    for (const row of sourceRows.results || []) if (!existing.has(row.id)) visible.push(row);
+  }
   const live = await liveSignals(env);
   const connectors = (connectorsResult.results || []).map((row) => ({
     id: row.id, kind: row.kind, channelLabel: row.channel_label || row.kind,
@@ -2389,11 +2411,11 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
       : safeJson(row.capabilities_json, []),
   }));
   const selectable = conversations.filter((item) => channel === "sms"
-    ? ["sms", "imessage"].includes(item.connectorKind)
+    ? ["sms", "imessage"].includes(item.connectorKind) && (!source || item.connectorId === source)
     : channel === "chat" ? !["email", "sms", "imessage"].includes(item.connectorKind) : true);
   const selected = selectable.some((item) => item.id === selectedConversationId)
     ? selectedConversationId : selectable[0]?.id || null;
-  const scope = threadScope(selected, contact?.id, channel);
+  const scope = threadScope(selected, contact?.id, channel, source);
   const { messages, hasMore: hasMoreMessages } = selected
     ? await readThreadMessages(env, scope) : { messages: [], hasMore: false };
   let timelineRevision = "";
@@ -5160,7 +5182,7 @@ export default {
         return await downloadSenderAvatar(request, env, senderAvatarDownload[1], senderAvatarDownload[2]);
       }
       if (url.pathname === "/api/inbox" && request.method === "GET") {
-        return json({ ok: true, ...(await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"), url.searchParams.get("channel"))) });
+        return json({ ok: true, ...(await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"), url.searchParams.get("channel"), url.searchParams.get("connectorId"))) });
       }
       if (url.pathname === "/api/terminal" && request.method === "GET") return json(await readTerminal(env, url.searchParams));
       if (url.pathname === "/api/messages/search" && request.method === "GET") return json(await searchMessages(env, url.searchParams));

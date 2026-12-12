@@ -9,6 +9,7 @@ const props = defineProps<{
   conversation: string
   contact: string
   channel: 'chat' | 'sms'
+  connectorId: string
   messages: Stamp[]
   partial: boolean
   revision: string
@@ -53,6 +54,7 @@ async function refresh() {
   request = controller
   const query = new URLSearchParams({ channel: props.channel, conversationId: props.conversation })
   if (props.contact) query.set('contactId', props.contact)
+  if (props.connectorId) query.set('connectorId', props.connectorId)
   loading.value = true
   failed.value = false
   try {
