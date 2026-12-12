@@ -19,6 +19,8 @@ import okhttp3.OkHttpClient;
 
 public final class RelayService extends Service {
     private static final String CHANNEL = "message_sync";
+    private static volatile boolean running;
+    static boolean running() { return running; }
     private final Map<Config.Line, Channel> channels = new HashMap<>();
     private final OkHttpClient client = new OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -61,6 +63,7 @@ public final class RelayService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        running = true;
         channels.entrySet().removeIf(entry -> {
             if (lines.contains(entry.getKey())) return false;
             entry.getValue().close();
@@ -73,6 +76,7 @@ public final class RelayService extends Service {
     }
 
     @Override public void onDestroy() {
+        running = false;
         for (Channel c : channels.values()) c.close();
         channels.clear();
         client.dispatcher().cancelAll();

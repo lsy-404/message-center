@@ -44,6 +44,7 @@ final class Channel {
         this.line = line;
         this.http = http;
         this.db = Queue.open(ctx);
+        Config.prefs(ctx).edit().remove("service." + line.id()).putString("status." + line.id(), "正在连接").apply();
         worker.scheduleWithFixedDelay(() -> tick(false), 10, 10, TimeUnit.SECONDS);
     }
 
@@ -126,6 +127,7 @@ final class Channel {
         call("register", new JSONObject().put("id", line.id()).put("kind", "sms")
                 .put("channelLabel", "短信").put("accountLabel", line.label()).put("displayName", line.label())
                 .put("mode", "device_relay").put("capabilities", new JSONArray().put("receive_text").put("send_text").put("start_sms")));
+        Config.prefs(context).edit().putString("service." + line.id(), Outgoing.checkService(context, line)).apply();
         registered = true;
     }
 

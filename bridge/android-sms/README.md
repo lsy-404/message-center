@@ -12,6 +12,8 @@
 
 ## 发信与恢复
 
+每次注册时按订阅确认系统短信服务能响应，并检查文本分段。此检查不读取短信内容，不调用发送接口。收到系统更新通知或打开应用时，已启用的服务会重新连接，已停止的服务保持停止。
+
 新建短信需要选择发送卡和单个数字号码。运营商可对发送、长短信分段及漫游计费。手机通过每段短信的发送结果确认系统是否接受，不能证明对方收到。若发送部分成功或回执丢失，请在手机核对，服务不会自动重发。更换卡后原绑定停止发送，请重新配对。检测不到接收线路的短信只在手机保留。
 
 协议见 [连接器协议](../../cloudflare-worker/CONNECTOR_PROTOCOL.md)。Android 端按 [系统短信广播](https://developer.android.com/reference/android/provider/Telephony.Sms.Intents)、[按订阅发送](https://developer.android.com/reference/android/telephony/SmsManager) 与 [跨设备消息服务](https://developer.android.com/develop/background-work/services/fgs/service-types) 的约定运行。

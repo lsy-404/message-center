@@ -18,6 +18,26 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 final class Outgoing {
+    private static SmsManager manager(Context context, Config.Line line) {
+        SmsManager sms = context.getSystemService(SmsManager.class);
+        if (sms == null) throw new UnsupportedOperationException();
+        return sms.createForSubscriptionId(line.subId());
+    }
+
+    static String checkService(Context context, Config.Line line) {
+        if (!Config.active(context, line)) return "卡槽不可用或已更换";
+        try {
+            SmsManager sms = manager(context, line);
+            if (sms.getSubscriptionId() != line.subId()) return "系统订阅不匹配";
+            if (sms.divideMessage("短信").isEmpty()) return "无法完成短信分段";
+            return sms.getSmsCapacityOnIcc() >= 0 ? "系统短信服务已响应 · 分段正常" : "分段正常 · 未确认系统短信服务";
+        } catch (SecurityException error) {
+            return "无法读取电话状态，请检查权限";
+        } catch (RuntimeException error) {
+            return "未能确认系统短信服务";
+        }
+    }
+
     private static boolean hasEntries(JSONObject payload, String key) {
         if (!payload.has(key)) return false;
         JSONArray items = payload.optJSONArray(key);
@@ -35,6 +55,8 @@ final class Outgoing {
         JSONObject result;
         try {
             result = send(context, line, cmd);
+        } catch (UnsupportedOperationException e) {
+            result = failed("sms_unsupported");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             result = failed("sms_send_interrupted").put("uncertain", true);
@@ -54,7 +76,7 @@ final class Outgoing {
         String peer = payload.optString("externalConversationId");
         if (!peer.matches("sms:\\+?[0-9]{3,15}") || !(payload.opt("body") instanceof String text)
                 || text.isBlank() || text.length() > 20_000) return failed("invalid_sms_conversation");
-        SmsManager manager = context.getSystemService(SmsManager.class).createForSubscriptionId(line.subId());
+        SmsManager manager = manager(context, line);
         ArrayList<String> parts = manager.divideMessage(text);
         if (parts.isEmpty() || parts.size() > 255) return failed("invalid_sms_length");
 

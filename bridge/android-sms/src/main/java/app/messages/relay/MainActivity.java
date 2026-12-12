@@ -48,7 +48,12 @@ public final class MainActivity extends Activity {
         setContentView(scroll);
         render();
     }
-    @Override protected void onResume() { super.onResume(); handler.removeCallbacks(refresh); handler.post(refresh); }
+    @Override protected void onResume() {
+        super.onResume();
+        RelayService.wake(this);
+        handler.removeCallbacks(refresh);
+        handler.post(refresh);
+    }
     @Override protected void onPause() { super.onPause(); handler.removeCallbacks(refresh); closePairing(); }
     @Override protected void onDestroy() { closePairing(); super.onDestroy(); }
     private TextView text(String value, int size, int color, boolean bold) {
@@ -72,7 +77,8 @@ public final class MainActivity extends Activity {
         content.addView(text("让这部手机安全地连接消息中心", 15, muted, false));
         gap(content, 24);
         LinearLayout card = new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL); card.setPadding(dp(20), dp(20), dp(20), dp(20)); card.setBackground(background(Color.WHITE, 20)); content.addView(card);
-        card.addView(text(Config.enabled(this) ? "●  服务已开启" : "○  服务已停止", 18, dark, true));
+        boolean running = Config.enabled(this) && RelayService.running();
+        card.addView(text(running ? "●  服务已开启" : Config.enabled(this) ? "○  正在恢复服务" : "○  服务已停止", 18, dark, true));
         gap(card, 10);
         card.addView(text("连接后可接收新短信，并根据消息中心的指令发送短信。不会读取历史短信。可随时停止或恢复。", 14, muted, false));
         gap(card, 16);
@@ -94,11 +100,16 @@ public final class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.VERTICAL); row.setPadding(dp(16), dp(14), dp(16), dp(14)); row.setBackground(background(Color.WHITE, 16)); content.addView(row);
             row.addView(text("SIM " + (slot + 1) + (found == null ? " · 未配置" : " · " + found.label()), 15, dark, true));
             if (found != null) {
-                String status = Config.active(this, found) ? "卡槽匹配" : "卡槽不可用或已更换";
+                boolean active = Config.active(this, found);
+                String status = active ? "卡槽匹配" : "卡槽不可用或已更换";
                 long last = Config.prefs(this).getLong("last." + found.id(), 0);
                 String sync = last > 0 ? DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(new Date(last)) : "尚未同步";
-                String state = Config.enabled(this) ? Config.prefs(this).getString("status." + found.id(), "等待同步") : "已停止";
-                gap(row, 4); row.addView(text(status + "  ·  " + state + "\n最近同步：" + sync, 13, muted, false));
+                String state = running ? Config.prefs(this).getString("status." + found.id(), "等待同步") : Config.enabled(this) ? "等待服务启动" : "已停止";
+                if (allowed && running && active) {
+                    String service = Config.prefs(this).getString("service." + found.id(), "正在检查系统短信服务");
+                    status = status + "  ·  " + state + "\n" + service;
+                } else status = status + "  ·  " + state;
+                gap(row, 4); row.addView(text(status + "\n最近同步：" + sync, 13, muted, false));
             }
         }
         gap(content, 24);
