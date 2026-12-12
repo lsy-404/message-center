@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useVirtualizer } from '@tanstack/vue-virtual'
+import { observeElementRect, useVirtualizer } from '@tanstack/vue-virtual'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue'
 import AppIcon from './AppIcon.vue'
@@ -7,6 +7,7 @@ import { appPath } from './base'
 import { createMailAccounts } from './mail/accounts'
 import { mailErrorText } from './mail/errors'
 import MediaCapture from './MediaCapture.vue'
+import MessageTimeline from './MessageTimeline.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
 import { createLiveSignal } from './live-signal.mjs'
@@ -203,6 +204,7 @@ type Snapshot = {
   contacts: Contact[]
   messages: Message[]
   hasMoreMessages: boolean
+  timelineRevision?: string
   members: string[]
   selectedConversationId: string | null
   filteredCount: number
@@ -340,29 +342,33 @@ function reportUnread() {
 watch([chatUnread, mailUnread, smsUnread], reportUnread)
 const conversationPositions = new Map<ConversationView, { id: string, contactId: string, filter: string, connectorId: string, path: string[], query: string, unread: boolean, mobile: boolean }>()
 const inboxReads = createInboxReadGate()
+let returningToLatest = false
 let inboxTimeout: number | undefined
 let refreshLoop: ReturnType<typeof createInboxRefreshLoop> | undefined
 const liveSignal = createLiveSignal(() => { if (refreshAllowed()) refreshLoop?.wake() })
 let toastTimer: number | undefined
 let clockTimer: number | undefined
-let pendingScrollToBottomId: string | null = null
 let threadScopeKey = ''
 let historyPrefetchReady = false
-const historyLoading = ref(false)
-const historyError = ref(false)
+const historyError = ref<HistoryDirection | null>(null)
+const visibleGroupStarts = new Set<string>()
 let historyGeneration = 0
+let historyRequest: AbortController | undefined
 
 function resetHistory() {
+  releaseReadingAnchor()
   historyGeneration += 1
   historyPrefetchReady = false
-  historyLoading.value = false
-  historyError.value = false
+  historyError.value = null
+  historyRequest?.abort()
+  historyRequest = undefined
+  visibleGroupStarts.clear()
 }
 watch(() => [selectedContactId.value, selectedId.value], resetHistory, { flush: 'sync' })
 const draftCache = new Map<string, { body: string, files: DraftFile[], mentions: string[] }>()
 const acceptedMessages = ref(new Map<string, Message>())
 const avatarRetryStates = ref(new Map<string, AvatarRetryState>())
-const loadedAttachmentImages = ref(new Set<string>())
+const mediaSizes = reactive(new Map<string, { width: number, height: number }>())
 const AVATAR_RETRY_BASE_MS = 5_000
 const AVATAR_RETRY_MAX_MS = 60_000
 
@@ -622,13 +628,16 @@ const threadEntries = computed(() => {
         Number(left.deliveryState?.startsWith('local_') ?? false) - Number(right.deliveryState?.startsWith('local_') ?? false)
         || left.occurredAt.localeCompare(right.occurredAt))
     : messages
-  // A standalone day divider stays at the top when earlier messages from the same day arrive.
+  // Keep the top of each virtual item aligned with its message when a page is prepended.
   const entries = buildThreadEntries(ordered, nowTick.value)
   const rows = []
   for (const [index, entry] of entries.entries()) {
     if (entry.kind === 'day') continue
     const previous = entries[index - 1]
-    rows.push({ ...entry, day: previous?.kind === 'day' ? previous : null })
+    rows.push({
+      ...entry, continuation: entry.continuation && !visibleGroupStarts.has(entry.key),
+      day: previous?.kind === 'day' ? previous : null,
+    })
   }
   return rows
 })
@@ -657,26 +666,88 @@ function threadRow(entry: (typeof threadEntries.value)[number]) {
 }
 
 const messageScrollEl = ref<HTMLElement | null>(null)
-const THREAD_PADDING_START = 20
-const THREAD_PADDING_END = 24
+const THREAD_TOP = 60
 const HISTORY_PREFETCH_DISTANCE = 15
-const threadVirtualizer = useVirtualizer(computed(() => ({
-  count: threadEntries.value.length,
-  getScrollElement: () => messageScrollEl.value,
-  getItemKey: (index: number) => threadEntries.value[index]?.key ?? index,
-  estimateSize: () => 120,
-  overscan: 8,
-  paddingStart: THREAD_PADDING_START,
-  paddingEnd: THREAD_PADDING_END,
-  anchorTo: 'end' as const,
-  followOnAppend: true,
-  scrollEndThreshold: 80,
-})))
+const observeThreadRect: typeof observeElementRect<HTMLElement> = (list, update) => observeElementRect(list, (rect) => {
+  const previous = list.scrollRect
+  const follow = list.options.followOnAppend && list.options.count && previous?.height && rect.height
+    && (previous.height !== rect.height || previous.width !== rect.width)
+    && list.getTotalSize() - (list.scrollOffset ?? 0) - previous.height <= list.options.scrollEndThreshold
+  update(rect)
+  if (follow) list.scrollToEnd()
+})
+const threadVirtualizer = useVirtualizer(computed(() => {
+  const entries = threadEntries.value
+  return {
+    count: entries.length,
+    getScrollElement: () => messageScrollEl.value,
+    observeElementRect: observeThreadRect,
+    getItemKey: (index: number) => entries[index].key,
+    estimateSize: (index: number) => entries[index].continuation ? 46 : 80,
+    overscan: 8,
+    paddingStart: entries.length ? THREAD_TOP : 0,
+    scrollPaddingStart: THREAD_TOP,
+    paddingEnd: entries.length ? 12 : 0,
+    anchorTo: 'end' as const,
+    followOnAppend: !historicalThread.value,
+    scrollEndThreshold: 2,
+  }
+}))
 const virtualThreadRows = computed(() => threadVirtualizer.value.getVirtualItems().flatMap((item) => {
   const entry = threadEntries.value[item.index]
-  return entry ? [{ key: item.key, index: item.index, start: item.start, row: threadRow(entry) }] : []
+  const next = threadEntries.value[item.index + 1]
+  return entry ? [{
+    key: item.key, index: item.index, start: item.start, row: threadRow(entry),
+    nextDay: next?.day, grouped: next?.continuation,
+  }] : []
 }))
 const threadTotalSize = computed(() => threadVirtualizer.value.getTotalSize())
+const timeline = ref<InstanceType<typeof MessageTimeline>>()
+const timelineRevision = ref('')
+const readingTime = computed(() => {
+  const list = threadVirtualizer.value
+  const entries = threadEntries.value
+  const offset = list.scrollOffset ?? 0
+  if (!entries.length) return ''
+  if (focusedMessageId.value && list.range && (list.isAtEnd() || offset <= 2)) {
+    const visible = entries.slice(list.range.startIndex, list.range.endIndex + 1)
+    const target = visible.find(entry => entry.key === focusedMessageId.value)
+    if (target) return target.message.occurredAt
+  }
+  if (list.isAtEnd()) return entries.at(-1)!.message.occurredAt
+  const index = list.getVirtualItemForOffset(offset + THREAD_TOP + 1)?.index ?? 0
+  return entries[index]?.message.occurredAt ?? ''
+})
+const showLatest = computed(() => {
+  const list = threadVirtualizer.value
+  return historicalThread.value || list.getDistanceFromEnd() > (list.scrollRect?.height || 0)
+})
+
+async function locateHour(messageId: string) {
+  const selection = selectedId.value
+  const located = await focusThreadMessage(messageId)
+  if (selectedId.value !== selection || aroundRequest || located === undefined) return
+  if (located) {
+    writeTerminalRoute({ view: conversationView.value, conversation: selection, messageId, q: routeFromUrl().q })
+  } else {
+    void timeline.value?.refresh()
+  }
+}
+
+function releaseReadingAnchor() {
+  threadVirtualizer.value.shouldAdjustScrollPositionOnItemSizeChange = undefined
+  threadVirtualizer.value.cancelScroll()
+}
+
+function takeOverReading() {
+  releaseReadingAnchor()
+  if (returningToLatest) cancelInboxRead()
+  if (aroundRequest) {
+    aroundRequest.abort()
+    aroundRequest = undefined
+    resumeHistoryPrefetch()
+  }
+}
 
 function measureThreadRow(element: unknown) {
   threadVirtualizer.value.measureElement(element as Element | null)
@@ -890,7 +961,7 @@ function isVideo(file: Attachment) {
 }
 
 function messageBody(message: Message) {
-  const loaded = (file: Attachment) => loadedAttachmentImages.value.has(`${message.id}:${file.id}`)
+  const loaded = (file: Attachment) => mediaSizes.has(file.id)
   const budget = {
     photo: message.attachments.filter((file) => isImage(file) && !isSticker(file) && loaded(file)).length,
     sticker: message.attachments.filter((file) => isSticker(file) && loaded(file)).length,
@@ -910,14 +981,14 @@ function messageBody(message: Message) {
   }).join('\n')
 }
 
-function setAttachmentImageLoaded(message: Message, file: Attachment, loaded: boolean) {
-  const key = `${message.id}:${file.id}`
-  const currentlyLoaded = loadedAttachmentImages.value.has(key)
-  if (currentlyLoaded === loaded) return
-  const next = new Set(loadedAttachmentImages.value)
-  if (loaded) next.add(key)
-  else next.delete(key)
-  loadedAttachmentImages.value = next
+function rememberMediaSize(file: Attachment, event: Event) {
+  const element = event.currentTarget as HTMLImageElement | HTMLVideoElement
+  const width = element instanceof HTMLImageElement ? element.naturalWidth : element.videoWidth
+  const height = element instanceof HTMLImageElement ? element.naturalHeight : element.videoHeight
+  const size = mediaSizes.get(file.id)
+  if (width && height && (width !== size?.width || height !== size?.height)) {
+    mediaSizes.set(file.id, { width, height })
+  }
 }
 
 function filePath(file: Attachment) {
@@ -1202,6 +1273,7 @@ function cancelInboxRead() {
   if (inboxTimeout !== undefined) window.clearTimeout(inboxTimeout)
   inboxTimeout = undefined
   inboxReads.cancel()
+  returningToLatest = false
 }
 
 // An open chat counts as read: its unread badge clears here and stays clear until new messages arrive.
@@ -1221,6 +1293,7 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
   }
   cancelInboxRead()
   const request = inboxReads.begin(conversationId)
+  returningToLatest = forceScrollToBottom
   let timedOut = false
   inboxTimeout = window.setTimeout(() => {
     timedOut = true
@@ -1306,14 +1379,16 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       restoreComposer(nextSelectedId)
     }
     const scopeKey = `${selectedContactId.value}|${nextSelectedId}`
+    timelineRevision.value = body.hasMoreMessages ? `${body.timelineRevision}|${body.messages.at(-1)?.id}` : ''
+    if (forceScrollToBottom && !selectionChanged) clearThreadLocation(nextSelectedId)
     const priorMessages = snapshot.value.messages
-    const viewingHistory = historicalThread.value && !selectionChanged && threadScopeKey === scopeKey
     const sameThread = threadScopeKey === scopeKey && priorMessages.length > 0 && body.messages.length > 0
-    const refreshing = sameThread && !viewingHistory
+    const refreshing = sameThread && !historicalThread.value
     const overlap = refreshing ? priorMessages.findIndex((message) => message.id === body.messages[0].id) : -1
     const disconnected = refreshing && overlap < 0 && !body.messages.some((message) => message.id === priorMessages.at(-1)?.id)
-    if (historicalThread.value && !viewingHistory) clearThreadLocation()
-    if (viewingHistory) {
+    if (disconnected && !forceScrollToBottom && !threadVirtualizer.value.isAtEnd()) historicalThread.value = true
+    if (historicalThread.value && (selectionChanged || threadScopeKey !== scopeKey)) clearThreadLocation()
+    if (historicalThread.value) {
       body.messages = priorMessages
       body.hasMoreMessages = snapshot.value.hasMoreMessages
     } else if (overlap > 0) {
@@ -1322,11 +1397,9 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     } else if (threadScopeKey !== scopeKey || priorMessages[0]?.id !== body.messages[0]?.id) {
       resetHistory()
     }
-    const currentImageKeys = new Set(body.messages.flatMap((message) =>
-      message.attachments.filter(isImage).map((file) => `${message.id}:${file.id}`),
-    ))
-    if ([...loadedAttachmentImages.value].some((key) => !currentImageKeys.has(key))) {
-      loadedAttachmentImages.value = new Set([...loadedAttachmentImages.value].filter((key) => currentImageKeys.has(key)))
+    if (mediaSizes.size) {
+      const files = new Set(body.messages.flatMap(message => message.attachments.map(file => file.id)))
+      for (const id of mediaSizes.keys()) if (!files.has(id)) mediaSizes.delete(id)
     }
     if (body.messages.some((message) => acceptedMessages.value.has(message.id))) {
       const pending = new Map(acceptedMessages.value)
@@ -1351,13 +1424,11 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       void focusThreadMessage(pendingMessageFocus.value)
       return
     }
-    const shouldForceScroll = !historicalThread.value && (forceScrollToBottom || pendingScrollToBottomId === nextSelectedId)
-    if (!historicalThread.value && (!sameThread || disconnected || selectionChanged || shouldForceScroll)) {
+    if (!historicalThread.value && (!sameThread || disconnected || selectionChanged || forceScrollToBottom)) {
       historyPrefetchReady = false
       threadVirtualizer.value.scrollToEnd()
     }
     if (!historyPrefetchReady) resumeHistoryPrefetch()
-    if (shouldForceScroll && pendingScrollToBottomId === nextSelectedId) pendingScrollToBottomId = null
   } catch (error) {
     if (timedOut) throw new Error('加载超时，请稍后重试')
     throw error
@@ -1367,51 +1438,75 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       if (inboxTimeout !== undefined) window.clearTimeout(inboxTimeout)
       inboxTimeout = undefined
       inboxReads.finish(request)
-    }
-    if (ownsRequest) {
+      returningToLatest = false
       loading.value = false
       detailLoading.value = false
     }
   }
 }
 
-async function loadOlderMessages() {
-  const first = snapshot.value.messages[0]
-  if (!first || historyLoading.value || historyError.value || !snapshot.value.hasMoreMessages || document.hidden || !navigator.onLine) return
-  const generation = historyGeneration
-  const scopeKey = threadScopeKey
-  const isCurrent = () => generation === historyGeneration && threadScopeKey === scopeKey
-    && `${selectedContactId.value}|${selectedId.value}` === scopeKey
-    && snapshot.value.messages[0]?.id === first.id
-  const query = new URLSearchParams({ conversationId: selectedId.value, before: first.id, channel: conversationView.value })
-  if (selectedContactId.value) query.set('contactId', selectedContactId.value)
-  historyLoading.value = true
+type HistoryDirection = 'before' | 'after'
+
+function threadQuery() {
+  const params = new URLSearchParams({ conversationId: selectedId.value, channel: conversationView.value })
+  if (selectedContactId.value) params.set('contactId', selectedContactId.value)
+  return params
+}
+
+async function loadHistory(direction: HistoryDirection) {
+  const older = direction === 'before'
+  const edge = () => snapshot.value.messages.at(older ? 0 : -1)?.id
+  const cursor = edge()
+  if (!cursor || historyRequest || aroundRequest || document.hidden || !navigator.onLine) return
+  if (older ? !snapshot.value.hasMoreMessages : !historicalThread.value) return
+  const request = new AbortController()
+  const scope = threadScopeKey
+  if (scope !== `${selectedContactId.value}|${selectedId.value}`) return
+  const current = () => historyRequest === request && threadScopeKey === scope && edge() === cursor
+  const query = threadQuery()
+  query.set(direction, cursor)
+  historyRequest = request
+  historyError.value = null
   try {
-    const body = await api<{ messages: Message[]; hasMore: boolean }>(`/api/messages?${query}`)
-    if (!isCurrent()) return
-    const known = new Set(snapshot.value.messages.map((message) => message.id))
-    const older = body.messages.filter((message) => !known.has(message.id))
+    const page = await api<{ messages: Message[]; hasMore: boolean }>('/api/messages?' + query, { signal: request.signal })
+    if (!current()) return
+    const messages = snapshot.value.messages
+    const known = new Set(messages.map((message) => message.id))
+    const added = page.messages.filter((message) => !known.has(message.id))
+    if (older && added.length && threadVirtualizer.value.range?.startIndex === 0) {
+      // A sender header already on screen must not collapse into the preceding group.
+      visibleGroupStarts.add(cursor)
+      // The date occupies space above the old first message, even when scrollTop is zero.
+      threadVirtualizer.value.shouldAdjustScrollPositionOnItemSizeChange = (item, _, list) =>
+        item.index < added.length || item.end <= (list.scrollOffset ?? 0)
+    }
+    const more = page.hasMore && added.length > 0
     snapshot.value = {
       ...snapshot.value,
-      messages: [...older, ...snapshot.value.messages],
-      hasMoreMessages: body.hasMore && body.messages.length > 0,
+      messages: older ? [...added, ...messages] : [...messages, ...added],
+      hasMoreMessages: older ? more : snapshot.value.hasMoreMessages,
     }
+    await nextTick()
+    if (!older && !more && historyRequest === request) historicalThread.value = false
   } catch {
-    if (isCurrent()) historyError.value = true
+    if (current()) historyError.value = direction
   } finally {
-    if (generation === historyGeneration) historyLoading.value = false
+    if (historyRequest === request) {
+      historyRequest = undefined
+      if (!historyError.value) resumeHistoryPrefetch()
+    }
   }
 }
 
-function retryHistory() {
-  if (document.hidden || !navigator.onLine) return
-  historyError.value = false
-  void loadOlderMessages()
-}
-
 function prefetchHistory() {
-  const startIndex = threadVirtualizer.value.range?.startIndex ?? Infinity
-  if (historyPrefetchReady && startIndex <= HISTORY_PREFETCH_DISTANCE) void loadOlderMessages()
+  if (!historyPrefetchReady || historyError.value || historyRequest || aroundRequest) return
+  const range = threadVirtualizer.value.range
+  if (!range || !messageScrollEl.value?.clientHeight) return
+  if (range.startIndex <= HISTORY_PREFETCH_DISTANCE && snapshot.value.hasMoreMessages) {
+    void loadHistory('before')
+  } else if (historicalThread.value && range.endIndex >= threadEntries.value.length - 1 - HISTORY_PREFETCH_DISTANCE) {
+    void loadHistory('after')
+  }
 }
 
 function resumeHistoryPrefetch() {
@@ -1424,7 +1519,7 @@ function resumeHistoryPrefetch() {
 }
 
 watch(
-  () => [threadVirtualizer.value.range?.startIndex, snapshot.value.hasMoreMessages, historyLoading.value],
+  () => [threadVirtualizer.value.range?.startIndex, threadVirtualizer.value.range?.endIndex],
   prefetchHistory,
   { flush: 'post' },
 )
@@ -1447,19 +1542,21 @@ function clearThreadLocation(nextConversation?: string) {
 
 async function focusThreadMessage(messageId: string) {
   if (!messageId || !selectedId.value || overlayPane.value) return
+  if (returningToLatest) cancelInboxRead()
   pendingMessageFocus.value = ''
   const selection = selectedId.value
   const contact = selectedContactId.value
+  releaseReadingAnchor()
   mobileThread.value = true
   aroundRequest?.abort()
   aroundRequest = undefined
+  historyRequest?.abort()
+  historyRequest = undefined
   if (!snapshot.value.messages.some((message) => message.id === messageId)) {
     const request = new AbortController()
     aroundRequest = request
-    const params = new URLSearchParams({
-      around: messageId, conversationId: selection, channel: conversationView.value,
-    })
-    if (contact) params.set('contactId', contact)
+    const params = threadQuery()
+    params.set('around', messageId)
     try {
       const page = await api<{ messages: Message[], hasMore: boolean, hasNewer: boolean }>(
         '/api/messages?' + params, { signal: request.signal },
@@ -1467,14 +1564,15 @@ async function focusThreadMessage(messageId: string) {
       if (aroundRequest !== request || selectedId.value !== selection || selectedContactId.value !== contact) return
       if (!page.messages.some((message) => message.id === messageId)) {
         notify('这条消息已无法定位')
-        return
+        return false
       }
       resetHistory()
       historicalThread.value = page.hasNewer
       snapshot.value = { ...snapshot.value, messages: page.messages, hasMoreMessages: page.hasMore }
     } catch {
-      if (!request.signal.aborted) notify('这条消息已无法定位')
-      return
+      if (request.signal.aborted) return
+      notify('这条消息已无法定位')
+      return false
     } finally {
       if (aroundRequest === request) {
         aroundRequest = undefined
@@ -1485,13 +1583,27 @@ async function focusThreadMessage(messageId: string) {
   focusedMessageId.value = messageId
   await nextTick()
   const index = threadEntries.value.findIndex((entry) => entry.key === messageId)
-  if (index >= 0 && selectedId.value === selection) threadVirtualizer.value.scrollToIndex(index, { align: 'center' })
+  if (index >= 0 && focusedMessageId.value === messageId && selectedId.value === selection && selectedContactId.value === contact) {
+    threadVirtualizer.value.scrollToIndex(index, { align: 'start' })
+    return true
+  }
 }
 
 function backToLatest() {
-  clearThreadLocation(selectedId.value)
-  pendingScrollToBottomId = selectedId.value
-  void load(selectedId.value, false, true).catch(() => notify('最新消息加载失败'))
+  if (returningToLatest) return
+  aroundRequest?.abort()
+  aroundRequest = undefined
+  if (!historicalThread.value) {
+    focusedMessageId.value = ''
+    const route = routeFromUrl()
+    if (route.messageId) writeTerminalRoute({ view: conversationView.value, conversation: selectedId.value, q: route.q })
+    releaseReadingAnchor()
+    threadVirtualizer.value.scrollToEnd()
+    return
+  }
+  void load(selectedId.value, true, true).catch((error) => {
+    if (error?.name !== 'AbortError') notify('最新消息加载失败')
+  })
 }
 
 async function selectConversation(conversation: Conversation, openMobileThread = true, contactId = '') {
@@ -1505,13 +1617,12 @@ async function selectConversation(conversation: Conversation, openMobileThread =
   storeComposer()
   selectedContactId.value = contactId
   contactPanel.value = ''
-  if (conversation.id !== selectedId.value) pendingScrollToBottomId = null
   selectedId.value = conversation.id
   restoreComposer(conversation.id)
   mobileThread.value = openMobileThread
   showInstances.value = false
   showInfoStream()
-  loadedAttachmentImages.value = new Set()
+  mediaSizes.clear()
   detailLoading.value = true
   snapshot.value.messages = []
   snapshot.value.hasMoreMessages = false
@@ -1601,7 +1712,6 @@ function applyConversationSelection(conversations: Conversation[]) {
     void selectListItem(selection.conversation, false)
   } else if (selection.action === 'clear') {
     storeComposer()
-    pendingScrollToBottomId = null
     cancelInboxRead()
     clearThreadLocation()
     selectedContactId.value = ''
@@ -2908,10 +3018,12 @@ async function enqueueSend(input: Pick<LocalSend, 'conversation' | 'body' | 'men
   localSends.value = [...localSends.value, item]
   updateLocalSendMessage(item)
   void processLocalSends(conversation.id)
-  if (!historicalThread.value) {
-    pendingScrollToBottomId = conversation.id
+  if (!historicalThread.value && (!threadVirtualizer.value.isAtEnd() || aroundRequest)) {
     await nextTick()
-    if (!overlayPane.value && !historicalThread.value && selectedId.value === conversation.id) threadVirtualizer.value.scrollToEnd()
+    if (!overlayPane.value && !historicalThread.value && selectedId.value === conversation.id) {
+      takeOverReading()
+      threadVirtualizer.value.scrollToEnd()
+    }
   }
 }
 
@@ -3686,7 +3798,6 @@ onUnmounted(() => {
     <section
       v-if="!overlayPane && !nativeViewActive"
       class="content-pane"
-      :class="{ 'has-history-bar': historicalThread }"
       aria-label="会话详情"
       @dragenter="onFileDragEnter"
       @dragover="onFileDragOver"
@@ -3809,201 +3920,222 @@ onUnmounted(() => {
           </template>
         </section>
 
-        <div v-if="historicalThread" class="thread-history-bar">
-          <span>正在查看历史消息</span>
-          <FluentButton type="button" tone="subtle" @click="backToLatest">返回最新</FluentButton>
-        </div>
-        <div ref="messageScrollEl" class="message-scroll" :class="{ busy: detailLoading }" role="log" aria-label="消息记录" :aria-busy="detailLoading">
-          <div v-if="historyError" class="history-retry" role="alert"><button type="button" class="panel-button" @click="retryHistory">历史消息加载失败，点击重试</button></div>
-          <div class="thread-virtual" :style="{ height: `${threadTotalSize}px` }">
-          <div
-            v-for="{ key, index, start, row: entry } in virtualThreadRows"
-            :key="String(key)"
-            :ref="measureThreadRow"
-            class="thread-item"
-            :data-index="index"
-            :style="{ transform: `translateY(${start}px)` }"
-          >
-            <div v-if="entry.day" class="day-divider">
-              <time :datetime="entry.day.dateTime">{{ entry.day.label }}</time>
-            </div>
-            <article
-              v-if="entry.systemText"
-              :data-message-id="entry.message.id"
-              :data-focused="entry.message.id === focusedMessageId || undefined"
-              :data-presentation="entry.systemPresentation || undefined"
-              class="message-row system"
-              :data-direction="entry.message.direction"
-              :data-ai-read="entry.aiRead === null ? undefined : String(entry.aiRead)"
-            >
-              <p class="system-notice" :data-block="entry.systemPresentation === 'system' ? 'system' : 'notice'">
-                <AppIcon v-if="entry.systemPresentation !== 'system'" name="handWave" :size="14" />{{ entry.systemText }}
-                <time class="sr-only" :datetime="isoTime(entry.message.occurredAt)">{{ formatFullStamp(entry.message.occurredAt) }}</time>
-              </p>
-            </article>
-            <article
-              v-else
-              v-local-media="entry.message.localMedia ? entry.message : null"
-              :data-message-id="entry.message.id"
-              :data-focused="entry.message.id === focusedMessageId || undefined"
-              class="message-row"
-              :class="[entry.message.direction, { continuation: entry.continuation, 'by-agent': entry.byAgent }]"
-              :data-direction="entry.message.direction"
-              :data-author-role="entry.message.authorRole || undefined"
-              :data-delivery-state="entry.message.direction === 'outbound' ? entry.message.deliveryState || undefined : undefined"
-              :data-ai-read="entry.aiRead === null ? undefined : String(entry.aiRead)"
-            >
-              <span
-                class="avatar message-avatar"
-                :class="[entry.byAgent ? 'avatar-agent' : `avatar-tone-${avatarTone(entry.message.senderName)}`, { 'avatar-actionable': canActOnSender(entry.message) }]"
-                @contextmenu="onAvatarContextmenu($event, entry.message)"
-                @touchstart.passive="onAvatarTouchStart($event, entry.message)"
-                @touchmove.passive="cancelAvatarPress"
-                @touchend="cancelAvatarPress"
-                @touchcancel="cancelAvatarPress"
-              >
-                <AppIcon v-if="entry.byAgent" name="bot" :size="16" />
-                <span v-else aria-hidden="true">{{ initials(entry.message.senderName) }}</span>
-                <img
-                  v-if="entry.message.senderAvatarPath && !entry.byAgent"
-                  :key="avatarKey(entry.message.senderAvatarPath)"
-                  :src="avatarSource(entry.message.senderAvatarPath)"
-                  :data-avatar-path="entry.message.senderAvatarPath"
-                  :data-avatar-revision="avatarRevision(entry.message.senderAvatarPath)"
-                  alt=""
-                  loading="lazy"
-                  decoding="async"
-                  @load="imageLoaded"
-                  @error="imageFailed"
-                >
-              </span>
-              <div class="message-block">
-                <p class="message-meta" :class="{ 'sr-only': entry.continuation }">
-                  <span class="message-sender">{{ senderLabel(entry.message) }}</span>
-                  <span v-if="entry.byAgent" class="role-chip"><AppIcon name="bot" :size="12" />代你发送</span>
-                  <span
-                    v-if="selectedContact && entry.message.channelLabel"
-                    class="message-channel channel-tone"
-                    :class="`tone-${channelTone(normalizeChannelLabel(entry.message.channelLabel))}`"
-                    :data-conversation-id="entry.message.conversationId"
-                  >{{ messageChannel(entry.message) }}</span>
-                  <time
-                    :datetime="isoTime(entry.message.occurredAt)"
-                    :title="formatFullStamp(entry.message.occurredAt)"
-                  >{{ formatClock(entry.message.occurredAt) }}</time>
-                </p>
-                <div
-                  class="message-bubble"
-                  :class="{ bare: entry.bare }"
-                  :title="entry.continuation ? formatFullStamp(entry.message.occurredAt) : undefined"
-                  @contextmenu="onBubbleContextmenu($event, entry.message)"
-                >
-                  <blockquote v-if="entry.message.reply" class="block-quote" data-block="reply-quote">
-                    <AppIcon class="quote-icon" name="quote" :size="14" />
-                    <span class="quote-copy">
-                      <span class="quote-author">引用内容</span>
-                      <span class="quote-text">
-                        <template v-if="entry.message.reply.sourceExpired">原消息内容已失效</template>
-                        <template v-else>
-                          {{ entry.message.reply.sourceText || '引用了一条消息' }}<template v-if="entry.message.reply.sourceTextTruncated">…</template>
-                        </template>
-                      </span>
-                    </span>
-                  </blockquote>
-                  <template v-for="(block, blockIndex) in entry.blocks" :key="blockIndex">
-                    <p v-if="block.type === 'text'" class="block-text"><template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex"><img v-if="part.type === 'face'" class="qq-face" :src="appPath(`/qq-faces/s${part.id}.png`)" :alt="`[${part.name}]`" :title="part.name" draggable="false"><template v-else>{{ part.text }}</template></template></p>
-                    <blockquote v-else-if="block.type === 'quote'" class="block-quote" data-block="quote">
-                      <AppIcon class="quote-icon" name="quote" :size="14" />
-                      <span class="quote-copy">
-                        <span v-if="block.author" class="quote-author">{{ block.author }}</span>
-                        <span class="quote-text">{{ block.text || '引用了一条消息' }}</span>
-                      </span>
-                    </blockquote>
-                    <div v-else-if="block.type === 'card'" class="block-card" :class="`card-${block.kind}`" data-block="card" :data-card-kind="block.kind">
-                      <span v-if="block.source" class="card-source"><AppIcon :name="CARD_ICONS[block.kind]" :size="14" />{{ block.source }}</span>
-                      <strong class="card-title">{{ block.title || block.label }}</strong>
-                      <span v-if="block.summary" class="card-summary">{{ block.summary }}</span>
-                      <span class="card-type"><AppIcon :name="CARD_ICONS[block.kind]" :size="12" />{{ block.label }}</span>
-                    </div>
-                    <div v-else-if="block.type === 'money'" class="block-money" :class="`money-${block.kind}`" data-block="money" :data-money-kind="block.kind">
-                      <span class="money-main">
-                        <span class="money-icon"><AppIcon :name="MONEY_ICONS[block.kind]" :size="18" /></span>
-                        <span class="money-copy">
-                          <strong>{{ block.amount || block.summary || block.label }}</strong>
-                          <small v-if="block.amount && block.summary">{{ block.summary }}</small>
-                        </span>
-                      </span>
-                      <span class="money-foot">{{ block.label }}<template v-if="block.status"> · {{ block.status }}</template></span>
-                    </div>
-                    <p v-else-if="block.type === 'notice'" class="block-notice" data-block="notice"><AppIcon name="handWave" :size="14" />{{ block.text }}</p>
-                    <span v-else class="block-media" data-block="media" :data-media-kind="block.kind">
-                      <AppIcon :name="MEDIA_ICONS[block.kind]" :size="14" />{{ block.label }}
-                      <button
-                        v-if="canFetchMedia(entry.message, block.kind)"
-                        type="button"
-                        class="media-fetch"
-                        :disabled="fetchingMessageIds.has(entry.message.id)"
-                        :title="entry.message.localMedia ? '从接入节点取回，不打开会话' : '打开原会话取回内容，会把该会话标为已读'"
-                        @click="fetchMedia(entry.message)"
-                      >{{ fetchingMessageIds.has(entry.message.id) ? (entry.message.localMedia ? '加载中' : '取回中') : '取回' }}</button>
-                    </span>
-                  </template>
-                  <div v-for="file in entry.message.attachments" :key="file.id" class="attachment" @dragstart="onAttachmentDragStart($event, file)">
-                    <img
-                      v-if="isImage(file)"
-                      class="attachment-image"
-                      :class="{ 'attachment-image-sticker': isSticker(file) }"
-                      :src="filePath(file)"
-                      :alt="isSticker(file) ? 'QQ 表情' : file.fileName"
-                      loading="lazy"
-                      @load="setAttachmentImageLoaded(entry.message, file, true)"
-                      @error="setAttachmentImageLoaded(entry.message, file, false)"
-                    >
-                    <video v-else-if="isVideo(file)" class="attachment-video" :src="filePath(file)" controls preload="metadata" />
-                    <a v-else-if="file.downloadable" class="attachment-link" :href="filePath(file)" :download="file.fileName">
-                      <span class="file-icon"><AppIcon name="document" :size="18" /></span>
-                      <span class="file-copy"><strong>{{ file.fileName }}</strong><small>{{ formatBytes(file.sizeBytes) }}</small></span>
-                      <AppIcon class="file-action" name="download" :size="16" />
-                    </a>
-                    <span v-else class="attachment-link pending">
-                      <span class="file-icon"><AppIcon name="document" :size="18" /></span>
-                      <span class="file-copy"><strong>{{ file.presentation === 'sticker' ? 'QQ 表情' : file.fileName }}</strong><small>等待上传</small></span>
-                    </span>
-                    <button
-                      v-if="isImage(file) && canFavorite(file) && loadedAttachmentImages.has(`${entry.message.id}:${file.id}`)"
-                      type="button"
-                      class="attachment-favorite"
-                      :disabled="favoritedAttachmentIds.has(file.id)"
-                      @click="favoriteAttachment(file)"
-                    >{{ favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏' }}</button>
-                  </div>
-                </div>
-                <p v-if="entry.delivery || entry.aiRead" class="message-status">
-                  <span v-if="entry.delivery" class="message-delivery-state" :class="`tone-${entry.delivery.tone}`"><AppIcon :name="entry.delivery.icon" :size="12" />{{ entry.delivery.label }}</span>
-                  <button
-                    v-if="entry.message.retryable || entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
-                    type="button"
-                    class="message-retry"
-                    :disabled="retryingMessageIds.has(entry.message.id)"
-                    @click="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused' ? retryLocalSend(entry.message) : retrySend(entry.message)"
-                  ><AppIcon name="refresh" :size="12" />{{ entry.message.deliveryState === 'local_paused' ? '继续发送' : '重试' }}</button>
-                  <button
-                    v-if="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
-                    type="button" class="message-retry" @click="removeLocalSend(entry.message)"
-                  >移除</button>
-                  <button v-if="entry.message.deliveryState === 'local_uploading'" type="button" class="message-retry" @click="cancelUploading(entry.message)">取消发送</button>
-                  <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
-                </p>
+        <div class="thread-viewport" :class="{ 'has-timeline': snapshot.messages.length }">
+          <div ref="messageScrollEl" class="message-scroll" role="log" aria-label="消息记录" :aria-busy="detailLoading"
+            @wheel.passive="takeOverReading" @touchstart.passive="takeOverReading"
+            @pointerdown="takeOverReading" @keydown="takeOverReading">
+            <div class="thread-virtual" :style="{ height: `${threadTotalSize}px` }">
+              <div v-if="threadEntries[0]?.day" class="day-divider first-day">
+                <time :datetime="threadEntries[0].day.dateTime">{{ threadEntries[0].day.label }}</time>
               </div>
-            </article>
-          </div>
-          </div>
+              <div
+                v-for="{ key, index, start, row: entry, nextDay, grouped } in virtualThreadRows"
+                :key="String(key)"
+                :ref="measureThreadRow"
+                class="thread-item"
+                :class="{ grouped }"
+                :data-index="index"
+                :style="{ transform: `translateY(${start}px)` }"
+              >
+                <article
+                  v-if="entry.systemText"
+                  :data-message-id="entry.message.id"
+                  :data-focused="entry.message.id === focusedMessageId || undefined"
+                  :data-presentation="entry.systemPresentation || undefined"
+                  class="message-row system"
+                  :data-direction="entry.message.direction"
+                  :data-ai-read="entry.aiRead === null ? undefined : String(entry.aiRead)"
+                >
+                  <p class="system-notice" :data-block="entry.systemPresentation === 'system' ? 'system' : 'notice'">
+                    <AppIcon v-if="entry.systemPresentation !== 'system'" name="handWave" :size="14" />{{ entry.systemText }}
+                    <time class="sr-only" :datetime="isoTime(entry.message.occurredAt)">{{ formatFullStamp(entry.message.occurredAt) }}</time>
+                  </p>
+                </article>
+                <article
+                  v-else
+                  v-local-media="entry.message.localMedia ? entry.message : null"
+                  :data-message-id="entry.message.id"
+                  :data-focused="entry.message.id === focusedMessageId || undefined"
+                  class="message-row"
+                  :class="[entry.message.direction, { continuation: entry.continuation, 'by-agent': entry.byAgent }]"
+                  :data-direction="entry.message.direction"
+                  :data-author-role="entry.message.authorRole || undefined"
+                  :data-delivery-state="entry.message.direction === 'outbound' ? entry.message.deliveryState || undefined : undefined"
+                  :data-ai-read="entry.aiRead === null ? undefined : String(entry.aiRead)"
+                >
+                  <span
+                    class="avatar message-avatar"
+                    :class="[entry.byAgent ? 'avatar-agent' : `avatar-tone-${avatarTone(entry.message.senderName)}`, { 'avatar-actionable': canActOnSender(entry.message) }]"
+                    @contextmenu="onAvatarContextmenu($event, entry.message)"
+                    @touchstart.passive="onAvatarTouchStart($event, entry.message)"
+                    @touchmove.passive="cancelAvatarPress"
+                    @touchend="cancelAvatarPress"
+                    @touchcancel="cancelAvatarPress"
+                  >
+                    <AppIcon v-if="entry.byAgent" name="bot" :size="16" />
+                    <span v-else aria-hidden="true">{{ initials(entry.message.senderName) }}</span>
+                    <img
+                      v-if="entry.message.senderAvatarPath && !entry.byAgent"
+                      :key="avatarKey(entry.message.senderAvatarPath)"
+                      :src="avatarSource(entry.message.senderAvatarPath)"
+                      :data-avatar-path="entry.message.senderAvatarPath"
+                      :data-avatar-revision="avatarRevision(entry.message.senderAvatarPath)"
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      @load="imageLoaded"
+                      @error="imageFailed"
+                    >
+                  </span>
+                  <div class="message-block">
+                    <p class="message-meta" :class="{ 'sr-only': entry.continuation }">
+                      <span class="message-sender">{{ senderLabel(entry.message) }}</span>
+                      <span v-if="entry.byAgent" class="role-chip"><AppIcon name="bot" :size="12" />代你发送</span>
+                      <span
+                        v-if="selectedContact && entry.message.channelLabel"
+                        class="message-channel channel-tone"
+                        :class="`tone-${channelTone(normalizeChannelLabel(entry.message.channelLabel))}`"
+                        :data-conversation-id="entry.message.conversationId"
+                      >{{ messageChannel(entry.message) }}</span>
+                      <time
+                        :datetime="isoTime(entry.message.occurredAt)"
+                        :title="formatFullStamp(entry.message.occurredAt)"
+                      >{{ formatClock(entry.message.occurredAt) }}</time>
+                    </p>
+                    <div
+                      class="message-bubble"
+                      :class="{ bare: entry.bare }"
+                      :title="entry.continuation ? formatFullStamp(entry.message.occurredAt) : undefined"
+                      @contextmenu="onBubbleContextmenu($event, entry.message)"
+                    >
+                      <blockquote v-if="entry.message.reply" class="block-quote" data-block="reply-quote">
+                        <AppIcon class="quote-icon" name="quote" :size="14" />
+                        <span class="quote-copy">
+                          <span class="quote-author">引用内容</span>
+                          <span class="quote-text">
+                            <template v-if="entry.message.reply.sourceExpired">原消息内容已失效</template>
+                            <template v-else>
+                              {{ entry.message.reply.sourceText || '引用了一条消息' }}<template v-if="entry.message.reply.sourceTextTruncated">…</template>
+                            </template>
+                          </span>
+                        </span>
+                      </blockquote>
+                      <template v-for="(block, blockIndex) in entry.blocks" :key="blockIndex">
+                        <p v-if="block.type === 'text'" class="block-text"><template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex"><img v-if="part.type === 'face'" class="qq-face" :src="appPath(`/qq-faces/s${part.id}.png`)" :alt="`[${part.name}]`" :title="part.name" draggable="false"><template v-else>{{ part.text }}</template></template></p>
+                        <blockquote v-else-if="block.type === 'quote'" class="block-quote" data-block="quote">
+                          <AppIcon class="quote-icon" name="quote" :size="14" />
+                          <span class="quote-copy">
+                            <span v-if="block.author" class="quote-author">{{ block.author }}</span>
+                            <span class="quote-text">{{ block.text || '引用了一条消息' }}</span>
+                          </span>
+                        </blockquote>
+                        <div v-else-if="block.type === 'card'" class="block-card" :class="`card-${block.kind}`" data-block="card" :data-card-kind="block.kind">
+                          <span v-if="block.source" class="card-source"><AppIcon :name="CARD_ICONS[block.kind]" :size="14" />{{ block.source }}</span>
+                          <strong class="card-title">{{ block.title || block.label }}</strong>
+                          <span v-if="block.summary" class="card-summary">{{ block.summary }}</span>
+                          <span class="card-type"><AppIcon :name="CARD_ICONS[block.kind]" :size="12" />{{ block.label }}</span>
+                        </div>
+                        <div v-else-if="block.type === 'money'" class="block-money" :class="`money-${block.kind}`" data-block="money" :data-money-kind="block.kind">
+                          <span class="money-main">
+                            <span class="money-icon"><AppIcon :name="MONEY_ICONS[block.kind]" :size="18" /></span>
+                            <span class="money-copy">
+                              <strong>{{ block.amount || block.summary || block.label }}</strong>
+                              <small v-if="block.amount && block.summary">{{ block.summary }}</small>
+                            </span>
+                          </span>
+                          <span class="money-foot">{{ block.label }}<template v-if="block.status"> · {{ block.status }}</template></span>
+                        </div>
+                        <p v-else-if="block.type === 'notice'" class="block-notice" data-block="notice"><AppIcon name="handWave" :size="14" />{{ block.text }}</p>
+                        <span v-else class="block-media" data-block="media" :data-media-kind="block.kind">
+                          <AppIcon :name="MEDIA_ICONS[block.kind]" :size="14" />{{ block.label }}
+                          <button
+                            v-if="canFetchMedia(entry.message, block.kind)"
+                            type="button"
+                            class="media-fetch"
+                            :disabled="fetchingMessageIds.has(entry.message.id)"
+                            :title="entry.message.localMedia ? '从接入节点取回，不打开会话' : '打开原会话取回内容，会把该会话标为已读'"
+                            @click="fetchMedia(entry.message)"
+                          >{{ fetchingMessageIds.has(entry.message.id) ? (entry.message.localMedia ? '加载中' : '取回中') : '取回' }}</button>
+                        </span>
+                      </template>
+                      <div v-for="file in entry.message.attachments" :key="file.id" class="attachment" @dragstart="onAttachmentDragStart($event, file)">
+                        <img
+                          v-if="isImage(file)"
+                          class="attachment-image"
+                          :class="{ 'attachment-image-sticker': isSticker(file) }"
+                          :src="filePath(file)"
+                          :alt="isSticker(file) ? 'QQ 表情' : file.fileName"
+                          v-bind="mediaSizes.get(file.id)"
+                          loading="lazy"
+                          decoding="async"
+                          @load="rememberMediaSize(file, $event)"
+                          @error="mediaSizes.delete(file.id)"
+                        >
+                        <video v-else-if="isVideo(file)" class="attachment-video" :src="filePath(file)" controls preload="metadata"
+                          v-bind="mediaSizes.get(file.id)" @loadedmetadata="rememberMediaSize(file, $event)" @error="mediaSizes.delete(file.id)" />
+                        <a v-else-if="file.downloadable" class="attachment-link" :href="filePath(file)" :download="file.fileName">
+                          <span class="file-icon"><AppIcon name="document" :size="18" /></span>
+                          <span class="file-copy"><strong>{{ file.fileName }}</strong><small>{{ formatBytes(file.sizeBytes) }}</small></span>
+                          <AppIcon class="file-action" name="download" :size="16" />
+                        </a>
+                        <span v-else class="attachment-link pending">
+                          <span class="file-icon"><AppIcon name="document" :size="18" /></span>
+                          <span class="file-copy"><strong>{{ file.presentation === 'sticker' ? 'QQ 表情' : file.fileName }}</strong><small>等待上传</small></span>
+                        </span>
+                        <button
+                          v-if="isImage(file) && canFavorite(file) && mediaSizes.has(file.id)"
+                          type="button"
+                          class="attachment-favorite"
+                          :disabled="favoritedAttachmentIds.has(file.id)"
+                          @click="favoriteAttachment(file)"
+                        >{{ favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏' }}</button>
+                      </div>
+                    </div>
+                    <p v-if="entry.delivery || entry.aiRead" class="message-status">
+                      <span v-if="entry.delivery" class="message-delivery-state" :class="`tone-${entry.delivery.tone}`"><AppIcon :name="entry.delivery.icon" :size="12" />{{ entry.delivery.label }}</span>
+                      <button
+                        v-if="entry.message.retryable || entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
+                        type="button"
+                        class="message-retry"
+                        :disabled="retryingMessageIds.has(entry.message.id)"
+                        @click="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused' ? retryLocalSend(entry.message) : retrySend(entry.message)"
+                      ><AppIcon name="refresh" :size="12" />{{ entry.message.deliveryState === 'local_paused' ? '继续发送' : '重试' }}</button>
+                      <button
+                        v-if="entry.message.deliveryState === 'local_failed' || entry.message.deliveryState === 'local_paused'"
+                        type="button" class="message-retry" @click="removeLocalSend(entry.message)"
+                      >移除</button>
+                      <button v-if="entry.message.deliveryState === 'local_uploading'" type="button" class="message-retry" @click="cancelUploading(entry.message)">取消发送</button>
+                      <span v-if="entry.aiRead" class="message-ai-read"><AppIcon name="eye" :size="12" />AI 已读</span>
+                    </p>
+                  </div>
+                </article>
+                <div v-if="nextDay" class="day-divider">
+                  <time :datetime="nextDay.dateTime">{{ nextDay.label }}</time>
+                </div>
+              </div>
+            </div>
 
-          <div v-if="!threadEntries.length && !detailLoading" class="empty-state thread-empty">
-            <span class="empty-glyph"><AppIcon name="chat" :size="22" /></span>
-            <p>{{ hasKnownConversationActivity ? '消息内容尚未同步' : '暂无消息' }}</p>
+            <div v-if="!threadEntries.length && !detailLoading" class="empty-state thread-empty">
+              <span class="empty-glyph"><AppIcon name="chat" :size="22" /></span>
+              <p>{{ hasKnownConversationActivity ? '消息内容尚未同步' : '暂无消息' }}</p>
+            </div>
+            <div v-if="detailLoading" class="loading-overlay"><span class="spinner" /></div>
           </div>
-          <div v-if="detailLoading" class="loading-overlay"><span class="spinner" /></div>
+          <MessageTimeline v-if="snapshot.messages.length" ref="timeline"
+            :key="[conversationView, selectedId, selectedContactId, ...(selectedContact?.conversationIds || [])].join('|')"
+            :api="api" :channel="conversationView" :conversation="selectedId" :contact="selectedContactId"
+            :messages="snapshot.messages" :revision="timelineRevision"
+            :partial="!!timelineRevision || historicalThread || snapshot.hasMoreMessages" :active-at="readingTime"
+            :scrolling="threadVirtualizer.isScrolling && !threadVirtualizer.isAtEnd()"
+            @locate="locateHour" />
+          <div v-if="showLatest && !detailLoading" class="thread-history-bar">
+            <FluentButton type="button" tone="subtle" @click="backToLatest">
+              <span aria-hidden="true">↓</span> 返回最新
+            </FluentButton>
+          </div>
+          <div v-if="historyError" class="history-retry" role="alert">
+            <button type="button" class="panel-button" @click="loadHistory(historyError)">历史消息加载失败，点击重试</button>
+          </div>
         </div>
 
         <footer class="composer">

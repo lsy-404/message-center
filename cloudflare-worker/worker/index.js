@@ -2021,10 +2021,14 @@ async function markAllRead(request, env) {
 const THREAD_PAGE_SIZE = 300;
 const THREAD_HISTORY_PAGE_SIZE = 100;
 
-async function readThreadMessages(env, scope, { before = "", limit = THREAD_PAGE_SIZE } = {}) {
-  const where = `${scope.sql} AND queue_class != 'filtered'${before
-    ? " AND (occurred_at, created_at, id) < (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)" : ""}`;
-  const binds = before ? [scope.value, before] : [scope.value];
+async function readThreadMessages(env, scope, { before = "", after = "", limit = THREAD_PAGE_SIZE } = {}) {
+  const cursor = after || before;
+  const sort = after ? "ASC" : "DESC";
+  const where = `${scope.sql} AND queue_class != 'filtered'${cursor
+    ? ` AND (occurred_at, created_at, id) ${after ? ">" : "<"} (SELECT occurred_at, created_at, id FROM messages WHERE id = ? AND ${scope.sql} AND queue_class != 'filtered')`
+    : ""}`;
+  const binds = cursor ? [scope.value, cursor, scope.value] : [scope.value];
+  const ordering = `ORDER BY occurred_at ${sort}, created_at ${sort}, id ${sort} LIMIT ${limit + 1}`;
   const messageResult = await env.DB.prepare(`
       SELECT m.*, a.sha256 AS sender_avatar_sha256, q.state AS agent_state,
         k.kind AS connector_kind, k.channel_label AS connector_channel_label,
@@ -2035,7 +2039,7 @@ async function readThreadMessages(env, scope, { before = "", limit = THREAD_PAGE
             AND s.kind IN ('send_text', 'send_message_with_files') AND s.state = 'completed'
         ) END AS sent_at FROM (
       SELECT * FROM messages WHERE ${where}
-      ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ${limit + 1}
+      ${ordering}
     ) m LEFT JOIN sender_avatars a
       ON a.connector_id = m.connector_id AND a.sender_id = m.sender_id
     LEFT JOIN agent_queue q ON q.message_id = m.id
@@ -2044,7 +2048,10 @@ async function readThreadMessages(env, scope, { before = "", limit = THREAD_PAGE
   `).bind(...binds).all();
   const rows = messageResult.results || [];
   const hasMore = rows.length > limit;
-  if (hasMore) rows.shift();
+  if (hasMore) {
+    if (after) rows.pop();
+    else rows.shift();
+  }
   const ids = rows.map((row) => row.id);
   const attachmentMap = new Map();
   if (ids.length) {
@@ -2053,7 +2060,7 @@ async function readThreadMessages(env, scope, { before = "", limit = THREAD_PAGE
       FROM attachments
       WHERE message_id IN (
         SELECT id FROM messages WHERE ${where}
-        ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ${limit + 1}
+        ${ordering}
       )
       ORDER BY created_at
     `).bind(...binds).all();
@@ -2113,13 +2120,44 @@ function threadChannelScope(channel) {
   return "";
 }
 
-async function readOlderMessages(env, conversationId, contactId, before, channel, around) {
-  const contact = contactId ? (await readContacts(env)).find((item) => item.id === contactId) : null;
-  if (!(before || around) || !(contact || conversationId)) return { messages: [], hasMore: false };
-  const scope = contact
-    ? { sql: "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)", value: contact.id }
-    : { sql: "conversation_id = ?", value: conversationId };
-  scope.sql += threadChannelScope(channel);
+function threadScope(conversationId, contactId, channel) {
+  const predicate = contactId
+    ? "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)"
+    : "conversation_id = ?";
+  return { sql: predicate + threadChannelScope(channel), value: contactId || conversationId };
+}
+
+async function readTimeline(env, params) {
+  const conversation = params.get("conversationId");
+  const contact = params.get("contactId");
+  const channel = params.get("channel");
+  if (!validId(conversation) || (contact && !validId(contact)) || !["chat", "sms"].includes(channel)) {
+    throw new Error("invalid_timeline_request");
+  }
+  const scope = threadScope(conversation, contact, channel);
+  const visible = `${scope.sql} AND queue_class != 'filtered'`;
+  // Quarter hours let the browser group by local time across offset changes.
+  const rows = await env.DB.prepare(`
+    WITH segments AS (
+      SELECT CAST(unixepoch(occurred_at) / 900 AS INTEGER) AS slot, MIN(occurred_at) AS first_at, COUNT(*) AS count
+      FROM messages WHERE ${visible} GROUP BY slot
+    )
+    SELECT slot * 900000 AS start, count,
+      (SELECT id FROM messages WHERE ${visible} AND occurred_at = segments.first_at
+       ORDER BY created_at, id LIMIT 1) AS messageId
+    FROM segments WHERE slot IS NOT NULL ORDER BY slot
+  `).bind(scope.value, scope.value).all();
+  return { ok: true, segments: rows.results || [] };
+}
+
+async function readHistory(env, params) {
+  const conversationId = params.get("conversationId");
+  const contactId = params.get("contactId");
+  const before = params.get("before");
+  const after = params.get("after");
+  const around = params.get("around");
+  if (!(before || after || around) || !(contactId || conversationId)) return { messages: [], hasMore: false };
+  const scope = threadScope(conversationId, contactId, params.get("channel"));
   if (around) {
     if (!validId(around)) throw new Error("invalid_message_id");
     const anchor = await env.DB.prepare(`SELECT id FROM messages WHERE id = ? AND ${scope.sql} AND queue_class != 'filtered'`)
@@ -2131,7 +2169,7 @@ async function readOlderMessages(env, conversationId, contactId, before, channel
     const page = await readThreadMessages(env, scope, { before: boundary?.id || "", limit: THREAD_HISTORY_PAGE_SIZE });
     return { ...page, hasNewer: Boolean(boundary) };
   }
-  return readThreadMessages(env, scope, { before, limit: THREAD_HISTORY_PAGE_SIZE });
+  return readThreadMessages(env, scope, { before, after, limit: THREAD_HISTORY_PAGE_SIZE });
 }
 
 async function searchMessages(env, params) {
@@ -2355,12 +2393,18 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
     : channel === "chat" ? !["email", "sms", "imessage"].includes(item.connectorKind) : true);
   const selected = selectable.some((item) => item.id === selectedConversationId)
     ? selectedConversationId : selectable[0]?.id || null;
-  const scope = contact
-    ? { sql: "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)", value: contact.id }
-    : { sql: "conversation_id = ?", value: selected };
-  scope.sql += threadChannelScope(channel);
+  const scope = threadScope(selected, contact?.id, channel);
   const { messages, hasMore: hasMoreMessages } = selected
     ? await readThreadMessages(env, scope) : { messages: [], hasMore: false };
+  let timelineRevision = "";
+  if (hasMoreMessages) {
+    const ids = new Set(selectable
+      .filter((item) => contact ? contact.conversationIds.includes(item.id) : item.id === selected)
+      .map((item) => item.id));
+    for (const row of visible) {
+      if (ids.has(row.id) && row.updated_at > timelineRevision) timelineRevision = row.updated_at;
+    }
+  }
   const selectedConversation = conversations.find((item) => item.id === selected);
   let members = [];
   if (selectedConversation?.conversationType === "group" &&
@@ -2373,7 +2417,7 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
     members = (memberRows.results || []).map((row) => row.sender_name);
   }
   const filteredTotal = await env.DB.prepare("SELECT COUNT(*) AS total FROM messages WHERE queue_class = 'filtered'").first();
-  return { connectors, conversations, contacts, messages, hasMoreMessages, members, selectedConversationId: selected,
+  return { connectors, conversations, contacts, messages, hasMoreMessages, timelineRevision, members, selectedConversationId: selected,
     filteredCount: count(filteredTotal?.total) };
 }
 
@@ -5120,10 +5164,8 @@ export default {
       }
       if (url.pathname === "/api/terminal" && request.method === "GET") return json(await readTerminal(env, url.searchParams));
       if (url.pathname === "/api/messages/search" && request.method === "GET") return json(await searchMessages(env, url.searchParams));
-      if (url.pathname === "/api/messages" && request.method === "GET") {
-        return json({ ok: true, ...(await readOlderMessages(env, url.searchParams.get("conversationId"),
-          url.searchParams.get("contactId"), url.searchParams.get("before"), url.searchParams.get("channel"), url.searchParams.get("around"))) });
-      }
+      if (url.pathname === "/api/messages/timeline" && request.method === "GET") return json(await readTimeline(env, url.searchParams));
+      if (url.pathname === "/api/messages" && request.method === "GET") return json({ ok: true, ...(await readHistory(env, url.searchParams)) });
       const groupSpaceRoute = url.pathname.match(/^\/api\/conversations\/([^/]+)\/group-space$/);
       if (groupSpaceRoute && request.method === "POST") {
         return await groupSpace(env, decodeURIComponent(groupSpaceRoute[1]), await readJson(request, 8 * 1024));
