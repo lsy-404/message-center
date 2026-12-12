@@ -14,6 +14,7 @@ import { accountAddresses, type Api, type MailAccount } from './accounts'
 type WireSummary = {
   id: string
   conversationId: string
+  conversationIds?: string[]
   connectorId: string
   folder: string
   from: Mailbox
@@ -58,6 +59,7 @@ type DraftRecord = {
   sendFingerprint?: string
 }
 
+export const CONTACT_FOLDER_PREFIX = 'contact:'
 const DRAFTS_KEY = 'message-center.mail-drafts'
 const JSON_HEADERS = { 'content-type': 'application/json' }
 const DELIVERY_TAGS: Record<string, MailTag> = {
@@ -106,10 +108,15 @@ function draftMessage(record: DraftRecord): MailMessage {
 
 export function createMailSource(api: Api, accounts: () => readonly MailAccount[]) {
   const targets = new Map<string, MailReplyTarget>()
+  const identities = new Map<string, { conversationIds: string[], address: string }>()
   const rawFiles = new Map<string, string>()
   const imagesShown = new Set<string>()
 
   function summary(row: WireSummary): MailSummary {
+    identities.set(row.id, {
+      conversationIds: row.conversationIds?.length ? row.conversationIds : [row.conversationId],
+      address: row.folder === 'sent' ? row.to[0]?.address ?? '' : row.from.address,
+    })
     if (row.folder !== 'sent') {
       const known = targets.get(row.id)
       targets.set(row.id, {
@@ -154,7 +161,10 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
           .map(draftMessage)
         return { items, nextCursor: null }
       }
-      const params = new URLSearchParams({ folder: query.folder, limit: String(query.limit) })
+      const contactConversation = query.folder.startsWith(CONTACT_FOLDER_PREFIX)
+        ? query.folder.slice(CONTACT_FOLDER_PREFIX.length) : ''
+      const params = new URLSearchParams({ folder: contactConversation ? 'all' : query.folder, limit: String(query.limit) })
+      if (contactConversation) params.set('conversationId', contactConversation)
       if (query.q) params.set('q', query.q)
       if (query.cursor) params.set('cursor', query.cursor)
       const page = await api<{ items: WireSummary[], nextCursor: string | null }>(`/api/mail/messages?${params}`)
@@ -273,6 +283,9 @@ export function createMailSource(api: Api, accounts: () => readonly MailAccount[
 
   return {
     source,
+    identity(id: string) {
+      return identities.get(id)
+    },
     replyTarget(message: MailMessage): MailReplyTarget | null {
       return targets.get(message.id) ?? null
     },

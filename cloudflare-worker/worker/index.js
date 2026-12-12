@@ -3,6 +3,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { liveSignals, openCommandSignal, openOwnerSignal, signalAbort, signalCommand, signalOwner } from "./command-signal.js";
 import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } from "./message-filter.js";
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
+import { conversationFiles } from "./conversation-files.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
 import { BASE_PATH, loginTarget, readMailLoginTarget } from "./base-path.js";
@@ -2103,20 +2104,175 @@ async function readThreadMessages(env, scope, { before = "", limit = THREAD_PAGE
   return { messages, hasMore };
 }
 
-async function readOlderMessages(env, conversationId, contactId, before) {
+function threadChannelScope(channel) {
+  if (channel === "sms") return " AND connector_id IN (SELECT id FROM connector_instances WHERE kind IN ('sms', 'imessage'))";
+  if (channel === "chat") return " AND connector_id IN (SELECT id FROM connector_instances WHERE kind NOT IN ('email', 'sms', 'imessage'))";
+  return "";
+}
+
+async function readOlderMessages(env, conversationId, contactId, before, channel, around) {
   const contact = contactId ? (await readContacts(env)).find((item) => item.id === contactId) : null;
-  if (!before || !(contact || conversationId)) return { messages: [], hasMore: false };
+  if (!(before || around) || !(contact || conversationId)) return { messages: [], hasMore: false };
   const scope = contact
     ? { sql: "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)", value: contact.id }
     : { sql: "conversation_id = ?", value: conversationId };
+  scope.sql += threadChannelScope(channel);
+  if (around) {
+    if (!validId(around)) throw new Error("invalid_message_id");
+    const anchor = await env.DB.prepare(`SELECT id FROM messages WHERE id = ? AND ${scope.sql} AND queue_class != 'filtered'`)
+      .bind(around, scope.value).first();
+    if (!anchor) throw new Error("message_not_found");
+    const boundary = await env.DB.prepare(`SELECT id FROM messages WHERE ${scope.sql} AND queue_class != 'filtered'
+      AND (occurred_at, created_at, id) > (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)
+      ORDER BY occurred_at, created_at, id LIMIT 1 OFFSET 49`).bind(scope.value, around).first();
+    const page = await readThreadMessages(env, scope, { before: boundary?.id || "", limit: THREAD_HISTORY_PAGE_SIZE });
+    return { ...page, hasNewer: Boolean(boundary) };
+  }
   return readThreadMessages(env, scope, { before, limit: THREAD_HISTORY_PAGE_SIZE });
 }
 
-async function readInbox(env, selectedConversationId, selectedContactId) {
+async function searchMessages(env, params) {
+  const query = String(params.get("q") || "").trim().slice(0, 200);
+  const channel = params.get("channel");
+  if (!query || !["chat", "sms"].includes(channel)) throw new Error("invalid_search_request");
+  const conversationId = String(params.get("conversationId") || "");
+  const contactId = String(params.get("contactId") || "");
+  const cursor = String(params.get("cursor") || "");
+  if ((conversationId && !validId(conversationId)) || (contactId && !validId(contactId)) ||
+      (cursor && !validId(cursor)) || (contactId && conversationId)) throw new Error("invalid_search_request");
+  const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
+  const clauses = ["m.queue_class != 'filtered'", channel === "sms"
+    ? "k.kind IN ('sms', 'imessage')" : "k.kind NOT IN ('email', 'sms', 'imessage')",
+    "((m.delivery_state != 'recalled' AND m.body LIKE ? ESCAPE '!') OR m.sender_name LIKE ? ESCAPE '!' OR m.sender_id LIKE ? ESCAPE '!' OR c.title LIKE ? ESCAPE '!' OR p.display_name LIKE ? ESCAPE '!')"];
+  const values = [pattern, pattern, pattern, pattern, pattern];
+  if (conversationId) { clauses.push("m.conversation_id = ?"); values.push(conversationId); }
+  if (contactId) { clauses.push("m.conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)"); values.push(contactId); }
+  if (cursor) { clauses.push("(m.occurred_at, m.created_at, m.id) < (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)"); values.push(cursor); }
+  const rows = await env.DB.prepare(`SELECT m.id, m.conversation_id, m.connector_id, m.sender_name,
+    m.body, m.delivery_state, m.occurred_at, COALESCE(p.display_name, c.title) AS conversation_title,
+    COALESCE(NULLIF(p.channel_label, ''), NULLIF(k.channel_label, ''), k.kind) AS channel_label
+    FROM messages m JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = m.connector_id
+    LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+    WHERE ${clauses.join(" AND ")} ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT 31`).bind(...values).all();
+  const page = (rows.results || []).slice(0, 30);
+  return { ok: true, items: page.map((row) => ({ id: row.id, conversationId: row.conversation_id,
+    connectorId: row.connector_id, channelLabel: row.channel_label, senderName: row.sender_name,
+    body: row.delivery_state === "recalled" ? "" : String(row.body || "").slice(0, 500),
+    occurredAt: row.occurred_at, conversationTitle: row.conversation_title })),
+  nextCursor: (rows.results || []).length > 30 ? page.at(-1).id : null };
+}
+
+function terminalView(kind) {
+  return kind === "email" ? "mail" : ["sms", "imessage"].includes(kind) ? "sms" : "chat";
+}
+
+async function readTerminal(env, params) {
+  const query = String(params.get("q") || "").trim().slice(0, 200);
+  const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
+  const [connectorRows, unreadRows, mailUnread, live] = await Promise.all([
+    env.DB.prepare("SELECT * FROM connector_instances ORDER BY kind, display_name").all(),
+    env.DB.prepare(`SELECT c.unread_count, c.read_baseline, k.kind FROM conversations c
+      JOIN connector_instances k ON k.id = c.connector_id
+      LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+      WHERE k.kind != 'email' AND COALESCE(p.is_muted, 0) = 0
+        AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).all(),
+    env.DB.prepare(`SELECT COUNT(DISTINCT COALESCE(m.merge_key, m.id)) AS total FROM messages m
+      JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id
+      LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+      WHERE k.kind = 'email' AND m.direction = 'inbound' AND m.queue_class = 'immediate'
+        AND m.mail_read = 0 AND m.mail_box IS NULL AND COALESCE(p.is_muted, 0) = 0
+        AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).first(),
+    liveSignals(env),
+  ]);
+  const counts = { chat: 0, mail: count(mailUnread?.total), sms: 0 };
+  for (const row of unreadRows.results || []) counts[terminalView(row.kind)] += visibleUnread(row.unread_count, row.read_baseline);
+  const channels = (connectorRows.results || []).map((row) => ({
+    id: row.id, label: row.display_name || row.channel_label || row.kind,
+    view: terminalView(row.kind), status: liveState(row, live),
+  }));
+  const categories = {
+    chat: "k.kind NOT IN ('email', 'sms', 'imessage')",
+    mail: "k.kind = 'email'",
+    sms: "k.kind IN ('sms', 'imessage')",
+  };
+  const activeCategories = [...new Set(channels.map(({ view }) => categories[view]))];
+  const pages = await Promise.all(activeCategories.map((category) => env.DB.prepare(`
+    SELECT m.id, m.conversation_id, m.sender_name, m.sender_id, m.body, m.occurred_at,
+      m.direction, m.queue_class, m.mail_read, m.metadata_json, m.merge_key, m.delivery_state,
+      c.unread_count, c.read_baseline, COALESCE(p.display_name, c.title) AS title,
+      k.kind, k.display_name, k.channel_label
+    FROM ${query ? `(SELECT m.* FROM messages m JOIN connector_instances k ON k.id = m.connector_id
+      WHERE ${category} AND m.queue_class IN ('immediate', 'background')
+      ORDER BY m.occurred_at DESC LIMIT 3000) m` : "messages m"}
+    JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = m.connector_id
+    LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+    WHERE ${category} AND m.queue_class IN ('immediate', 'background') AND COALESCE(p.is_muted, 0) = 0
+      AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
+      AND (k.kind != 'email' OR m.mail_box IS NULL)
+      ${query ? "" : `AND m.id IN (
+        SELECT id FROM (SELECT m.id FROM messages m JOIN connector_instances k ON k.id = m.connector_id
+          JOIN conversations c ON c.id = m.conversation_id
+          LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+          WHERE ${category} AND m.queue_class = 'immediate' AND COALESCE(p.is_muted, 0) = 0
+            AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
+            AND (k.kind != 'email' OR m.mail_box IS NULL) ORDER BY m.occurred_at DESC LIMIT 120)
+        UNION ALL
+        SELECT id FROM (SELECT m.id FROM messages m JOIN connector_instances k ON k.id = m.connector_id
+          JOIN conversations c ON c.id = m.conversation_id
+          LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+          WHERE ${category} AND m.queue_class = 'background' AND COALESCE(p.is_muted, 0) = 0
+            AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
+            AND (k.kind != 'email' OR m.mail_box IS NULL) ORDER BY m.occurred_at DESC LIMIT 120))`}
+      AND (? = '' OR (m.delivery_state != 'recalled' AND m.body LIKE ? ESCAPE '!') OR m.sender_name LIKE ? ESCAPE '!'
+        OR m.sender_id LIKE ? ESCAPE '!' OR c.title LIKE ? ESCAPE '!'
+        OR p.display_name LIKE ? ESCAPE '!' OR json_extract(m.metadata_json, '$.email.subject') LIKE ? ESCAPE '!'
+        OR json_extract(m.metadata_json, '$.email.from') LIKE ? ESCAPE '!'
+        OR json_extract(m.metadata_json, '$.email.to') LIKE ? ESCAPE '!'
+        OR EXISTS (SELECT 1 FROM contact_conversations cc JOIN contacts ct ON ct.id = cc.contact_id
+          WHERE cc.conversation_id = c.id AND ct.display_name LIKE ? ESCAPE '!'))
+    ORDER BY m.occurred_at DESC, m.id DESC LIMIT 120
+  `).bind(query, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern).all()));
+  const seen = new Set();
+  const items = [];
+  for (const row of pages.flatMap((page) => page.results || [])) {
+    const view = terminalView(row.kind);
+    const key = view === "mail" && row.merge_key ? "mail:" + row.merge_key : !query && view !== "mail" ? "conversation:" + row.conversation_id : "message:" + row.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const email = safeJson(row.metadata_json, {}).email || {};
+    const date = new Date(row.occurred_at);
+    if (!Number.isFinite(date.getTime())) continue;
+    const subject = text(email.subject);
+    items.push({ view, id: row.id, conversation: row.conversation_id,
+      title: view === "mail" ? subject || "(无主题)" : row.title,
+      preview: (row.delivery_state === "recalled" ? "" : view === "mail" && row.direction === "inbound" ? mailInboundText(row, subject) : String(row.body || "")).replace(/\s+/g, " ").trim().slice(0, 200),
+      source: row.sender_name || row.display_name || row.channel_label || row.kind,
+      at: date.toISOString(), unread: view === "mail" ? Number(row.direction === "inbound" && row.queue_class === "immediate" && !row.mail_read) : visibleUnread(row.unread_count, row.read_baseline) });
+  }
+  items.sort((a, b) => b.at.localeCompare(a.at));
+  const totals = { chat: 0, mail: 0, sms: 0 };
+  return { ok: true, counts, channels, items: query ? items.slice(0, 30) : items.filter((item) => ++totals[item.view] <= 10) };
+}
+
+const LINE_ERRORS = new Set([
+  "messages_db_unavailable", "messages_permission_denied", "messages_db_changed",
+  "messages_db_incompatible", "messages_line_changed", "messages_line_invalid",
+  "messages_cursor_invalid", "messages_event_too_large", "messages_scan_failed",
+]);
+
+function lineError(row) {
+  if (row.state !== "fault" || !["sms", "imessage"].includes(row.kind)) return undefined;
+  const error = safeJson(row.configuration_json, {})?.error;
+  return LINE_ERRORS.has(error) ? error : undefined;
+}
+
+async function readInbox(env, selectedConversationId, selectedContactId, channel) {
   const connectorsResult = await env.DB.prepare(`
     SELECT * FROM connector_instances ORDER BY kind, display_name
   `).all();
-  const conversationResult = await env.DB.prepare(`
+  const conversationQuery = `
     SELECT c.*, COALESCE(p.display_name, c.title) AS profile_title,
       COALESCE(NULLIF(p.channel_label, ''), NULLIF(k.channel_label, ''), k.kind) AS conversation_channel_label,
       COALESCE(p.conversation_type, 'unknown') AS conversation_type,
@@ -2132,23 +2288,45 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     FROM conversations c JOIN connector_instances k ON k.id = c.connector_id
     LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id
       AND p.conversation_external_id = c.external_id
-    WHERE EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered')
-      OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
-    ORDER BY COALESCE(p.is_pinned, 0) DESC, COALESCE(c.last_message_at, c.created_at) DESC LIMIT 512
-  `).all();
+    WHERE (EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered')
+      OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id))`;
+  const [conversationResult, contacts] = await Promise.all([
+    env.DB.prepare(`${conversationQuery}
+      ORDER BY COALESCE(p.is_pinned, 0) DESC, COALESCE(c.last_message_at, c.created_at) DESC LIMIT 512
+    `).all(),
+    readContacts(env),
+  ]);
+  const contact = contacts.find((item) => item.id === selectedContactId);
+  const visible = conversationResult.results || [];
+  if (visible.length === 512) {
+    const required = new Set([selectedConversationId, ...(contact?.conversationIds || [])].filter(validId));
+    const missing = [...required].filter((id) => !visible.some((row) => row.id === id));
+    if (missing.length) {
+      const extra = await env.DB.prepare(`${conversationQuery} AND c.id IN (${missing.map(() => "?").join(",")})`)
+        .bind(...missing).all();
+      // Keep older search targets reachable without displacing another selected conversation.
+      for (const row of extra.results || []) {
+        let index = visible.length - 1;
+        while (index >= 0 && required.has(visible[index].id)) index--;
+        if (index >= 0) visible.splice(index, 1);
+        visible.push(row);
+      }
+    }
+  }
   const live = await liveSignals(env);
   const connectors = (connectorsResult.results || []).map((row) => ({
     id: row.id, kind: row.kind, channelLabel: row.channel_label || row.kind,
     accountLabel: row.account_label, displayName: row.display_name,
     note: row.note, mode: row.mode, state: liveState(row, live), capabilities: safeJson(row.capabilities_json, []),
     lastSeenAt: row.last_seen_at, activity: connectorActivity(row, liveState(row, live)),
+    statusError: lineError(row),
     native: Boolean(row.native_desktop),
     nativeDesktop: row.native_desktop || null,
     agentAccess: row.agent_access,
     providerSend: row.provider_send,
     filter: parseFilterSettings(row.filter_settings_json),
   }));
-  const conversations = (conversationResult.results || []).map((row) => ({
+  const conversations = visible.map((row) => ({
     id: row.id, connectorId: row.connector_id, connectorKind: row.connector_kind,
     connectorAccount: row.account_label, connectorName: row.connector_name,
     connectorChannelLabel: row.conversation_channel_label || row.connector_channel_label || row.connector_kind,
@@ -2162,13 +2340,15 @@ async function readInbox(env, selectedConversationId, selectedContactId) {
     connectorState: liveState({ id: row.connector_id, state: row.connector_state, last_seen_at: row.connector_last_seen }, live),
     capabilities: safeJson(row.capabilities_json, []),
   }));
-  const contacts = await readContacts(env);
-  const contact = contacts.find((item) => item.id === selectedContactId);
-  const selected = conversations.some((item) => item.id === selectedConversationId)
-    ? selectedConversationId : conversations[0]?.id || null;
+  const selectable = conversations.filter((item) => channel === "sms"
+    ? ["sms", "imessage"].includes(item.connectorKind)
+    : channel === "chat" ? !["email", "sms", "imessage"].includes(item.connectorKind) : true);
+  const selected = selectable.some((item) => item.id === selectedConversationId)
+    ? selectedConversationId : selectable[0]?.id || null;
   const scope = contact
     ? { sql: "conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)", value: contact.id }
     : { sql: "conversation_id = ?", value: selected };
+  scope.sql += threadChannelScope(channel);
   const { messages, hasMore: hasMoreMessages } = selected
     ? await readThreadMessages(env, scope) : { messages: [], hasMore: false };
   const selectedConversation = conversations.find((item) => item.id === selected);
@@ -2943,6 +3123,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
     if (concurrent) return concurrent;
     throw error;
   }
+  const wake = emailDelivery ? Promise.resolve() : signalCommand(env, conversation.connector_id);
   try {
     await audit(env, input.userId, "outbound_queued", messageId, { commandId, connectorId: conversation.connector_id });
   } catch (error) {
@@ -2952,7 +3133,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
   if (emailDelivery) {
     return deliverEmail(env, emailDelivery, { messageId, commandId, body });
   }
-  await signalCommand(env, conversation.connector_id);
+  await wake;
   return { messageId, commandId, state: "pending" };
 }
 
@@ -3204,10 +3385,13 @@ async function leaseCommands(request, env, url) {
     WHERE id IN (
       SELECT id FROM commands WHERE connector_id = ? AND (? = '' OR kind = ?)
       AND (state = 'pending' OR (state = 'leased' AND lease_expires_at < ?))
-      ORDER BY created_at ASC LIMIT ?
-    ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at
+      ORDER BY CASE WHEN kind = 'fetch_media' THEN 1 ELSE 0 END, created_at ASC, id ASC LIMIT ?
+    ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at, created_at
   `).bind(leaseToken, leaseExpiresAt, connectorId, kind, kind, stamp, limit).all();
-  return json({ ok: true, commands: (result.results || []).map((row) => ({
+  const commands = (result.results || []).sort((a, b) =>
+    Number(a.kind === "fetch_media") - Number(b.kind === "fetch_media") ||
+    a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  return json({ ok: true, commands: commands.map((row) => ({
     id: row.id, conversationId: row.conversation_id, messageId: row.message_id, kind: row.kind,
     payload: safeJson(row.payload_json, {}), idempotencyKey: row.idempotency_key,
     leaseToken: row.lease_token, leaseExpiresAt: row.lease_expires_at,
@@ -4330,6 +4514,7 @@ async function deliverEmail(env, email, { messageId, commandId, body }) {
 
 // mail_box is NULL for mail in its natural folder, otherwise 'archive' or 'trash'.
 const MAIL_FOLDERS = {
+  all: (a) => `${a}.queue_class != 'filtered' AND (${a}.mail_box IS NULL OR ${a}.mail_box = 'archive')`,
   inbox: (a) => `${a}.direction = 'inbound' AND ${a}.queue_class != 'filtered' AND ${a}.mail_box IS NULL`,
   sent: (a) => `${a}.direction = 'outbound' AND ${a}.mail_box IS NULL`,
   junk: (a) => `${a}.direction = 'inbound' AND ${a}.queue_class = 'filtered' AND ${a}.mail_box IS NULL`,
@@ -4390,6 +4575,7 @@ function mergedMailSummary(row, copies) {
   const receivedBy = [...new Set(copies.map((copy) => text(safeJson(copy.metadata_json, {}).email?.to)).filter(Boolean))];
   return {
     ...summary,
+    conversationIds: [...new Set([row.conversation_id, ...copies.map((copy) => copy.conversation_id)])],
     ...(copies.length ? { isRead: copies.every((copy) => mailSummary(copy).isRead), isStarred: copies.some((copy) => copy.mail_starred), to: receivedBy.map((address) => ({ name: "", address })) } : {}),
     receivedBy,
   };
@@ -4420,6 +4606,12 @@ async function readMailList(env, params) {
     "(m.merge_key IS NULL OR NOT EXISTS (SELECT 1 FROM messages s WHERE s.merge_key = m.merge_key AND s.id != m.id AND "
     + MAIL_FOLDERS[folder]("s") + " AND (s.created_at < m.created_at OR (s.created_at = m.created_at AND s.id < m.id))))"];
   const values = [];
+  const conversationId = String(params.get("conversationId") || "");
+  if (conversationId) {
+    if (!validId(conversationId)) throw new Error("invalid_conversation_id");
+    where.push("(m.conversation_id = ? OR (m.merge_key IS NOT NULL AND EXISTS (SELECT 1 FROM messages linked WHERE linked.merge_key = m.merge_key AND linked.conversation_id = ?)))");
+    values.push(conversationId, conversationId);
+  }
   const query = String(params.get("q") || "").trim().slice(0, 200);
   if (query) {
     const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
@@ -4859,11 +5051,17 @@ export default {
         return await downloadSenderAvatar(request, env, senderAvatarDownload[1], senderAvatarDownload[2]);
       }
       if (url.pathname === "/api/inbox" && request.method === "GET") {
-        return json({ ok: true, ...(await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"))) });
+        return json({ ok: true, ...(await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"), url.searchParams.get("channel"))) });
       }
+      if (url.pathname === "/api/terminal" && request.method === "GET") return json(await readTerminal(env, url.searchParams));
+      if (url.pathname === "/api/messages/search" && request.method === "GET") return json(await searchMessages(env, url.searchParams));
       if (url.pathname === "/api/messages" && request.method === "GET") {
         return json({ ok: true, ...(await readOlderMessages(env, url.searchParams.get("conversationId"),
-          url.searchParams.get("contactId"), url.searchParams.get("before"))) });
+          url.searchParams.get("contactId"), url.searchParams.get("before"), url.searchParams.get("channel"), url.searchParams.get("around"))) });
+      }
+      const conversationFilesRoute = url.pathname.match(/^\/api\/conversations\/([^/]+)\/files$/);
+      if (conversationFilesRoute && request.method === "GET") {
+        return await conversationFiles(env, decodeURIComponent(conversationFilesRoute[1]), url.searchParams);
       }
       if (url.pathname === "/api/filtered" && request.method === "GET") {
         return json({ ok: true, messages: await readFilteredMessages(env) });

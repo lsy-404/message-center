@@ -25,21 +25,28 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { appPath } from '../base'
 import { accountAddresses, type Api, type MailAccounts } from './accounts'
 import { mailErrorText } from './errors'
-import { createMailSource, type MailReplyTarget } from './source'
+import { CONTACT_FOLDER_PREFIX, createMailSource, type MailReplyTarget } from './source'
 
 type MailConversation = { id: string, unreadCount: number, lastMessageAt?: string | null }
+type Channel = { id: string, view: 'chat' | 'sms' | 'mail', label: string, account: string, title: string }
+type Contact = { id: string, name: string, conversationIds: string[], channels: Channel[] }
 
 const props = defineProps<{
   api: Api
   accounts: MailAccounts
   conversations: readonly MailConversation[]
   standalone: boolean
+  visible: boolean
+  route: { conversationId: string, messageId: string, query: string }
+  contacts: readonly Contact[]
+  linkContact: (conversationId: string, contactId: string, name: string) => Promise<void>
 }>()
 
 const emit = defineEmits<{
   notify: [text: string]
   notifications: []
   changed: []
+  openConversation: [id: string, view: Channel['view']]
 }>()
 
 provideMailMessages(() => zhCN)
@@ -104,15 +111,25 @@ const source: MailDataSource = {
     }
   },
 }
+const contactFolder = ref('')
 const folderId = ref('inbox')
 const searchText = ref('')
 const query = ref('')
-const activeId = ref<string | null>(props.standalone ? new URLSearchParams(location.search).get('mailMessage') : null)
+const activeId = ref<string | null>(null)
+const linkMessageId = ref('')
+const contactTarget = ref('new')
+const contactName = ref('')
+const linkingContact = ref(false)
 const workspace = ref<InstanceType<typeof MailWorkspace> | null>(null)
 const searchForm = ref<HTMLFormElement | null>(null)
 
 const unread = computed(() => props.conversations.reduce((total, item) => total + item.unreadCount, 0))
+const linkedFolderName = computed(() => {
+  const contact = props.contacts.find((item) => item.conversationIds.includes(contactFolder.value))
+  return contact?.name ?? props.contacts.flatMap((item) => item.channels).find((item) => item.id === contactFolder.value)?.title ?? '关联邮件'
+})
 const folders = computed<MailFolder[]>(() => [
+  ...(contactFolder.value ? [{ id: CONTACT_FOLDER_PREFIX + contactFolder.value, role: 'custom' as const, label: linkedFolderName.value, moveTarget: false }] : []),
   { id: 'inbox', role: 'inbox', label: '收件箱', unread: unread.value },
   { id: 'starred', role: 'custom', label: '已加星标', moveTarget: false },
   { id: 'sent', role: 'sent', label: '已发送', moveTarget: true },
@@ -124,8 +141,16 @@ const folders = computed<MailFolder[]>(() => [
 const target = computed(() => ({ folder: folderId.value, q: query.value, scope: 'folder' as const }))
 const activity = computed(() => props.conversations.map((item) => `${item.id}:${item.lastMessageAt ?? ''}:${item.unreadCount}`).join('|'))
 
-watch(activity, () => { void workspace.value?.refresh() })
+watch(activity, () => { if (props.visible) void workspace.value?.refresh() })
+watch(() => props.visible, (visible) => { if (visible) void workspace.value?.refresh() })
 watch(searchText, (value) => { if (!value.trim()) query.value = '' })
+watch(() => props.route, (route) => {
+  contactFolder.value = route.conversationId
+  folderId.value = contactFolder.value ? CONTACT_FOLDER_PREFIX + contactFolder.value : 'inbox'
+  searchText.value = route.query
+  query.value = route.query.trim()
+  openMessage(route.messageId || null)
+}, { immediate: true })
 
 type Session = {
   key: number
@@ -219,15 +244,19 @@ function sent() {
 }
 
 function openMessage(id: string | null) {
+  if (id !== activeId.value) linkMessageId.value = ''
   activeId.value = id
   if (!props.standalone) return
   const url = new URL(location.href)
-  if (id) url.searchParams.set('mailMessage', id)
-  else url.searchParams.delete('mailMessage')
+  for (const [key, value] of Object.entries({ mailMessage: id, conversation: contactFolder.value, q: query.value })) {
+    if (value) url.searchParams.set(key, value)
+    else url.searchParams.delete(key)
+  }
   window.history.replaceState(window.history.state, '', url)
 }
 
 function go(id: string) {
+  if (!id.startsWith(CONTACT_FOLDER_PREFIX)) contactFolder.value = ''
   folderId.value = id
   openMessage(null)
 }
@@ -239,6 +268,45 @@ function goRole(role: string) {
 function search() {
   query.value = searchText.value.trim()
   openMessage(null)
+}
+
+const standaloneHref = computed(() => {
+  const url = new URL(appPath('/mail'), location.origin)
+  if (activeId.value) url.searchParams.set('mailMessage', activeId.value)
+  if (contactFolder.value) url.searchParams.set('conversation', contactFolder.value)
+  if (query.value) url.searchParams.set('q', query.value)
+  return url.href
+})
+
+function linkedContact(messageId: string) {
+  const ids = mail.identity(messageId)?.conversationIds
+  return ids && props.contacts.find((item) => item.conversationIds.some((id) => ids.includes(id)))
+}
+
+function beginContactLink(message: MailMessage) {
+  if (linkMessageId.value === message.id) {
+    linkMessageId.value = ''
+    return
+  }
+  const from = message.folder === 'sent' ? message.to[0] : message.from
+  contactTarget.value = 'new'
+  contactName.value = from?.name || mail.identity(message.id)?.address || ''
+  linkMessageId.value = message.id
+}
+
+async function saveContactLink(messageId: string) {
+  const conversationId = mail.identity(messageId)?.conversationIds[0]
+  if (!conversationId || linkingContact.value) return
+  linkingContact.value = true
+  try {
+    await props.linkContact(conversationId, contactTarget.value, contactName.value)
+    linkMessageId.value = ''
+    emit('notify', '已关联联系人')
+  } catch (error) {
+    emit('notify', error instanceof Error ? error.message : String(error))
+  } finally {
+    linkingContact.value = false
+  }
 }
 
 function focusSearch() {
@@ -273,7 +341,7 @@ function undoable(event: MailUndoEvent) {
       <FluentButton class="mail-compose" tone="primary" type="button" @click="begin({ mode: 'new', source: null })">
         <MailIcon name="compose" :size="18" />写邮件
       </FluentButton>
-      <a v-if="!standalone" :href="appPath('/mail')" target="_top" class="mail-folder">
+      <a v-if="!standalone" :href="standaloneHref" target="_blank" rel="noopener" class="mail-folder">
         打开邮箱应用
       </a>
       <button type="button" class="mail-folder" @click="emit('notifications')">
@@ -289,7 +357,7 @@ function undoable(event: MailUndoEvent) {
           :aria-current="folder.id === folderId ? 'page' : undefined"
           @click="go(folder.id)"
         >
-          <MailIcon :name="FOLDER_ICONS[folder.id]" :size="18" />
+          <MailIcon :name="FOLDER_ICONS[folder.id] || 'inbox'" :size="18" />
           <span class="mail-folder-label">{{ folder.label }}</span>
           <span v-if="folder.unread" class="mail-folder-count">{{ folder.unread > 99 ? '99+' : folder.unread }}</span>
           <span v-if="folder.unread" class="sr-only">，{{ folder.unread }} 封未读</span>
@@ -307,6 +375,7 @@ function undoable(event: MailUndoEvent) {
           :folders="folders"
           :target="target"
           :active-id="activeId"
+          :shortcuts="visible"
           :conversations="false"
           :actions-for="(folder) => FOLDER_ACTIONS[folder?.id ?? ''] ?? []"
           :more-actions-for="() => []"
@@ -327,6 +396,31 @@ function undoable(event: MailUndoEvent) {
           @changed="emit('changed')"
         >
           <template #readerToolbar="{ message }">
+            <details v-if="linkedContact(message.id)" class="mail-contact">
+              <summary>{{ linkedContact(message.id)?.name }}</summary>
+              <div class="mail-contact-menu">
+                <strong>关联会话</strong>
+                <button
+                  v-for="channel in linkedContact(message.id)?.channels"
+                  :key="channel.id"
+                  type="button"
+                  @click="emit('openConversation', channel.id, channel.view)"
+                >{{ channel.label }}<span v-if="channel.account"> · {{ channel.account }}</span></button>
+              </div>
+            </details>
+            <div v-else-if="mail.identity(message.id)" class="mail-contact">
+              <FluentButton type="button" tone="subtle" :aria-expanded="linkMessageId === message.id" @click="beginContactLink(message)">关联联系人</FluentButton>
+              <form v-if="linkMessageId === message.id" class="mail-contact-menu" @submit.prevent="saveContactLink(message.id)">
+                <label>关联到
+                  <select v-model="contactTarget">
+                    <option value="new">新建联系人</option>
+                    <option v-for="item in contacts" :key="item.id" :value="item.id">{{ item.name }}</option>
+                  </select>
+                </label>
+                <label v-if="contactTarget === 'new'">名称<input v-model="contactName" type="text" maxlength="100"></label>
+                <FluentButton type="submit" tone="primary" :busy="linkingContact" :disabled="linkingContact">关联</FluentButton>
+              </form>
+            </div>
             <FluentButton
               v-if="message.folder !== 'drafts'"
               tone="subtle"
@@ -360,6 +454,24 @@ function undoable(event: MailUndoEvent) {
 </template>
 
 <style scoped>
+.mail-contact { position: relative; }
+.mail-contact summary { padding: 6px; cursor: pointer; }
+.mail-contact-menu {
+  position: absolute;
+  z-index: 5;
+  inset-inline-end: 0;
+  display: grid;
+  width: min(230px, 70vw);
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--stroke-divider);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--app-bg);
+  box-shadow: var(--shadow-soft);
+}
+.mail-contact-menu label { display: grid; gap: 4px; }
+.mail-contact-menu button { text-align: start; }
 .mail-view {
   display: flex;
   min-width: 0;

@@ -65,24 +65,47 @@ self.addEventListener('notificationclick', (event) => {
       }
       const tops = windows.filter((client) => client.frameType === 'top-level')
       await (tops.length === 1 ? tops[0] : frame).focus()
-      if (conversationId && 'navigate' in frame) await frame.navigate(panel)
+      if (conversationId && !await openInClient(frame, { conversation: conversationId }) && 'navigate' in frame) await frame.navigate(panel)
       return
     }
-    const open = windows.find((client) => client.frameType !== 'nested' && client.url.startsWith(self.registration.scope))
+    const open = windows.find((client) => client.frameType !== 'nested'
+      && client.url.startsWith(self.registration.scope) && new URL(client.url).pathname !== new URL('mail', scope).pathname)
     if (open) {
       await open.focus()
-      if (conversationId && 'navigate' in open) await open.navigate(shell)
+      if (conversationId && !await openInClient(open, { conversation: conversationId }) && 'navigate' in open) await open.navigate(shell)
       return
     }
     await self.clients.openWindow(shell)
   })())
 })
 
+function openInClient(client, target) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel()
+    const finish = (opened) => {
+      clearTimeout(timer)
+      channel.port1.close()
+      resolve(opened)
+    }
+    const timer = setTimeout(() => finish(false), 600)
+    channel.port1.onmessage = ({ data }) => finish(data === 'opened')
+    try {
+      client.postMessage({ type: 'notification-open', ...target }, [channel.port2])
+    } catch {
+      finish(false)
+    }
+  })
+}
+
 async function openMail(id) {
   const target = new URL('mail', scope)
   target.searchParams.set('mailMessage', id)
   const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
   const mail = windows.find((client) => client.frameType !== 'nested' && new URL(client.url).pathname === target.pathname)
+  if (mail && await openInClient(mail, { mailMessage: id })) {
+    await mail.focus()
+    return
+  }
   if (mail && 'navigate' in mail) {
     const navigated = await mail.navigate(target.href).catch(() => null)
     if (navigated) {

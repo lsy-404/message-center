@@ -17,4 +17,4 @@ export function clearPendingSendRequestKey(
   storage?: Pick<Storage, 'getItem' | 'removeItem'>,
 ): boolean
 
-export function isAcceptedSendResponse(value: unknown): boolean
+export function isAcceptedSendResponse(value: unknown): value is { ok: true, messageId: string, commandId: string }
