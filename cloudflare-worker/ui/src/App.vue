@@ -309,9 +309,11 @@ let historyGeneration = 0
 
 function resetHistory() {
   historyGeneration += 1
+  historyPrefetchReady = false
   historyLoading.value = false
   historyError.value = false
 }
+watch(() => [selectedContactId.value, selectedId.value], resetHistory, { flush: 'sync' })
 const draftCache = new Map<string, string>()
 const stagedCache = new Map<string, StagedAttachment[]>()
 const sendingConversationIds = ref(new Set<string>())
@@ -1272,7 +1274,7 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     }
     advanceAvatarRetries(body.conversations, body.messages)
     if (!overlayPane.value && !nativeViewActive.value && !reloadConversationId && !historicalThread.value) markSelectedRead(body)
-    if (sameInbox(snapshot.value, body)) {
+    if (threadScopeKey === scopeKey && sameInbox(snapshot.value, body)) {
       if (reloadConversationId) return load(reloadConversationId, true)
       if (pendingMessageFocus.value) void focusThreadMessage(pendingMessageFocus.value)
       return
@@ -1292,7 +1294,12 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     if (!historicalThread.value && (!sameThread || disconnected || selectionChanged || shouldForceScroll)) {
       historyPrefetchReady = false
       threadVirtualizer.value.scrollToEnd()
-      window.requestAnimationFrame(() => { historyPrefetchReady = true; prefetchHistory() })
+      const generation = historyGeneration
+      window.requestAnimationFrame(() => {
+        if (generation !== historyGeneration) return
+        historyPrefetchReady = true
+        prefetchHistory()
+      })
     }
     if (shouldForceScroll && pendingScrollToBottomId === nextSelectedId) pendingScrollToBottomId = null
   } catch (error) {
@@ -1317,14 +1324,15 @@ async function loadOlderMessages() {
   if (!first || historyLoading.value || historyError.value || !snapshot.value.hasMoreMessages || document.hidden || !navigator.onLine) return
   const generation = historyGeneration
   const scopeKey = threadScopeKey
+  const isCurrent = () => generation === historyGeneration && threadScopeKey === scopeKey
+    && `${selectedContactId.value}|${selectedId.value}` === scopeKey
+    && snapshot.value.messages[0]?.id === first.id
   const query = new URLSearchParams({ conversationId: selectedId.value, before: first.id, channel: conversationView.value })
   if (selectedContactId.value) query.set('contactId', selectedContactId.value)
   historyLoading.value = true
   try {
     const body = await api<{ messages: Message[]; hasMore: boolean }>(`/api/messages?${query}`)
-    if (generation !== historyGeneration || threadScopeKey !== scopeKey
-        || `${selectedContactId.value}|${selectedId.value}` !== scopeKey
-        || snapshot.value.messages[0]?.id !== first.id) return
+    if (!isCurrent()) return
     const known = new Set(snapshot.value.messages.map((message) => message.id))
     const older = body.messages.filter((message) => !known.has(message.id))
     snapshot.value = {
@@ -1333,9 +1341,7 @@ async function loadOlderMessages() {
       hasMoreMessages: body.hasMore && body.messages.length > 0,
     }
   } catch {
-    if (generation === historyGeneration && threadScopeKey === scopeKey
-        && `${selectedContactId.value}|${selectedId.value}` === scopeKey
-        && snapshot.value.messages[0]?.id === first.id) historyError.value = true
+    if (isCurrent()) historyError.value = true
   } finally {
     if (generation === historyGeneration) historyLoading.value = false
   }
@@ -1522,6 +1528,7 @@ function applyConversationSelection(conversations: Conversation[]) {
     pendingScrollToBottomId = null
     cancelInboxRead()
     clearThreadLocation()
+    resetHistory()
     selectedContactId.value = ''
     selectedId.value = ''
     restoreComposer('')
