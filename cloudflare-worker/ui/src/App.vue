@@ -579,11 +579,18 @@ const threadEntries = computed(() => {
         Number(left.deliveryState?.startsWith('local_') ?? false) - Number(right.deliveryState?.startsWith('local_') ?? false)
         || left.occurredAt.localeCompare(right.occurredAt))
     : messages
-  return buildThreadEntries(ordered, nowTick.value)
+  // A standalone day divider stays at the top when earlier messages from the same day arrive.
+  const entries = buildThreadEntries(ordered, nowTick.value)
+  const rows = []
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind === 'day') continue
+    const previous = entries[index - 1]
+    rows.push({ ...entry, day: previous?.kind === 'day' ? previous : null })
+  }
+  return rows
 })
 
 function threadRow(entry: (typeof threadEntries.value)[number]) {
-  if (entry.kind === 'day') return entry
   const blocks = parseMessageBody(messageBody(entry.message)).filter((block) =>
     !entry.message.reply || block.type !== 'quote' || block.author || block.text,
   )
@@ -1371,9 +1378,16 @@ function resumeHistoryPrefetch() {
 watch(
   () => [threadVirtualizer.value.range?.startIndex, snapshot.value.hasMoreMessages, historyLoading.value],
   prefetchHistory,
+  { flush: 'post' },
 )
 
-function clearThreadLocation() {
+function clearThreadLocation(nextConversation?: string) {
+  if (nextConversation !== undefined) {
+    const route = routeFromUrl()
+    if (route.conversation || route.messageId) {
+      writeTerminalRoute({ view: conversationView.value, conversation: nextConversation, q: route.q })
+    }
+  }
   resetHistory()
   threadScopeKey = ''
   pendingMessageFocus.value = ''
@@ -1427,13 +1441,13 @@ async function focusThreadMessage(messageId: string) {
 }
 
 function backToLatest() {
-  clearThreadLocation()
+  clearThreadLocation(selectedId.value)
   pendingScrollToBottomId = selectedId.value
   void load(selectedId.value, false, true).catch(() => notify('最新消息加载失败'))
 }
 
 async function selectConversation(conversation: Conversation, openMobileThread = true, contactId = '') {
-  clearThreadLocation()
+  clearThreadLocation(conversation.id)
   conversationFilesOpen.value = false
   const folder = contactId ? null : conversationFolderOf(conversation)
   if (folder && folderScopeKinds.value.includes(folder.scopeKind) && !conversationListPath.value.length) {
@@ -3711,11 +3725,11 @@ onUnmounted(() => {
             :data-index="index"
             :style="{ transform: `translateY(${start}px)` }"
           >
-            <div v-if="entry.kind === 'day'" class="day-divider">
-              <time :datetime="entry.dateTime">{{ entry.label }}</time>
+            <div v-if="entry.day" class="day-divider">
+              <time :datetime="entry.day.dateTime">{{ entry.day.label }}</time>
             </div>
             <article
-              v-else-if="entry.systemText"
+              v-if="entry.systemText"
               :data-message-id="entry.message.id"
               :data-focused="entry.message.id === focusedMessageId || undefined"
               :data-presentation="entry.systemPresentation || undefined"
