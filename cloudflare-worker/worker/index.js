@@ -2143,8 +2143,11 @@ async function searchMessages(env, params) {
   const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
   const clauses = ["m.queue_class != 'filtered'", channel === "sms"
     ? "k.kind IN ('sms', 'imessage')" : "k.kind NOT IN ('email', 'sms', 'imessage')",
-    "((m.delivery_state != 'recalled' AND m.body LIKE ? ESCAPE '!') OR m.sender_name LIKE ? ESCAPE '!' OR m.sender_id LIKE ? ESCAPE '!' OR c.title LIKE ? ESCAPE '!' OR p.display_name LIKE ? ESCAPE '!')"];
-  const values = [pattern, pattern, pattern, pattern, pattern];
+  ];
+  const fields = ["(m.delivery_state != 'recalled' AND m.body LIKE ? ESCAPE '!')", "m.sender_name LIKE ? ESCAPE '!'", "m.sender_id LIKE ? ESCAPE '!'"];
+  if (!conversationId && !contactId) fields.push("c.title LIKE ? ESCAPE '!'", "p.display_name LIKE ? ESCAPE '!'");
+  clauses.push("(" + fields.join(" OR ") + ")");
+  const values = fields.map(() => pattern);
   if (conversationId) { clauses.push("m.conversation_id = ?"); values.push(conversationId); }
   if (contactId) { clauses.push("m.conversation_id IN (SELECT conversation_id FROM contact_conversations WHERE contact_id = ?)"); values.push(contactId); }
   if (cursor) { clauses.push("(m.occurred_at, m.created_at, m.id) < (SELECT occurred_at, created_at, id FROM messages WHERE id = ?)"); values.push(cursor); }
@@ -2177,11 +2180,11 @@ async function readTerminal(env, params) {
       LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
       WHERE k.kind != 'email' AND COALESCE(p.is_muted, 0) = 0
         AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).all(),
-    env.DB.prepare(`SELECT COUNT(DISTINCT COALESCE(m.merge_key, m.id)) AS total FROM messages m
+    env.DB.prepare(`SELECT COUNT(*) AS total FROM messages m
       JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id
       LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
       WHERE k.kind = 'email' AND m.direction = 'inbound' AND m.queue_class = 'immediate'
-        AND m.mail_read = 0 AND m.mail_box IS NULL AND COALESCE(p.is_muted, 0) = 0
+        AND m.mail_read = 0 AND m.mail_box IS NULL AND ${firstMailCopy("m", "inbox")} AND COALESCE(p.is_muted, 0) = 0
         AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).first(),
     liveSignals(env),
   ]);
@@ -2281,7 +2284,7 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
       COALESCE(p.is_muted, 0) AS is_muted,
       p.avatar_object_key, p.avatar_sha256,
       (SELECT COUNT(*) FROM messages u WHERE k.kind = 'email' AND u.conversation_id = c.id AND u.direction = 'inbound'
-        AND u.queue_class = 'immediate' AND u.mail_read = 0 AND u.mail_box IS NULL) AS mail_unread,
+        AND u.queue_class = 'immediate' AND u.mail_read = 0 AND u.mail_box IS NULL AND ${firstMailCopy("u", "inbox")}) AS mail_unread,
       k.kind AS connector_kind, k.channel_label AS connector_channel_label,
       k.account_label, k.display_name AS connector_name,
       k.state AS connector_state, k.last_seen_at AS connector_last_seen, k.capabilities_json, k.filter_settings_json
@@ -4598,13 +4601,18 @@ function mailReplyFrom(copy) {
   return allowed.includes(recipient) ? recipient : copy.account_address;
 }
 
+function firstMailCopy(alias, folder) {
+  return `(${alias}.merge_key IS NULL OR NOT EXISTS (
+    SELECT 1 FROM messages s WHERE s.merge_key = ${alias}.merge_key AND ${MAIL_FOLDERS[folder]("s")}
+      AND (s.created_at < ${alias}.created_at OR (s.created_at = ${alias}.created_at AND s.id < ${alias}.id))))`;
+}
+
 async function readMailList(env, params) {
   const folder = params.get("folder") || "inbox";
   if (!Object.hasOwn(MAIL_FOLDERS, folder)) throw new Error("invalid_mail_folder");
   const limit = Math.min(Math.max(Math.floor(Number(params.get("limit")) || 50), 1), 100);
   const where = ["k.kind = 'email'", MAIL_FOLDERS[folder]("m"),
-    "(m.merge_key IS NULL OR NOT EXISTS (SELECT 1 FROM messages s WHERE s.merge_key = m.merge_key AND s.id != m.id AND "
-    + MAIL_FOLDERS[folder]("s") + " AND (s.created_at < m.created_at OR (s.created_at = m.created_at AND s.id < m.id))))"];
+    firstMailCopy("m", folder)];
   const values = [];
   const conversationId = String(params.get("conversationId") || "");
   if (conversationId) {
