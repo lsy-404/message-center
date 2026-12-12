@@ -2214,6 +2214,7 @@ async function readTerminal(env, params) {
     WHERE ${category} AND m.queue_class IN ('immediate', 'background') AND COALESCE(p.is_muted, 0) = 0
       AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
       AND (k.kind != 'email' OR m.mail_box IS NULL)
+      ${category === categories.mail ? `AND (m.direction != 'inbound' OR ${firstMailCopy("m", "inbox")})` : ""}
       ${query ? "" : `AND m.id IN (
         SELECT id FROM (SELECT m.id FROM messages m JOIN connector_instances k ON k.id = m.connector_id
           JOIN conversations c ON c.id = m.conversation_id

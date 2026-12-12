@@ -645,12 +645,12 @@ const fileAccept = computed(() => {
       : []),
   ].join(',') || undefined
 })
+const sendAfterUpload = ref('')
 const canSend = computed(() => {
   const hasText = Boolean(draft.value.trim())
-  const hasFiles = staged.value.length > 0
+  const hasFiles = staged.value.length > 0 || uploadingConversationIds.value.has(selectedId.value)
   return Boolean(selectedConversation.value)
     && !sendingConversationIds.value.has(selectedId.value)
-    && !uploadingConversationIds.value.has(selectedId.value)
     && (hasText || hasFiles)
     && (!hasText || (canSendText.value && draft.value.length <= maxTextLength))
     && (!hasFiles || (canSendFiles.value
@@ -2132,6 +2132,7 @@ function writeStored(key: string, value: string) {
 }
 
 const viewMode = ref<'info' | 'native'>(readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
+watch([selectedId, activeView, draft, viewMode], () => { sendAfterUpload.value = '' }, { flush: 'sync' })
 const nativeDesktopKey = ref(readStored(NATIVE_DESKTOP_KEY))
 
 function readNavOrder() {
@@ -2332,7 +2333,13 @@ async function stageFiles(selectedFiles: File[]) {
   const targetConversationId = selectedId.value
   const targetCapabilities = [...(selectedConversation.value?.capabilities ?? [])]
   const targetDeviceConversation = selectedConversationConnector.value?.mode === 'device_relay'
-  if (!targetConversationId || uploadingConversationIds.value.has(targetConversationId)) return
+  if (!targetConversationId || !selectedFiles.length) return
+  if (uploadingConversationIds.value.has(targetConversationId)) {
+    sendAfterUpload.value = ''
+    notify('上一批附件仍在上传，请稍后重新添加。')
+    return
+  }
+  let uploaded = 0
   uploadingConversationIds.value = new Set([...uploadingConversationIds.value, targetConversationId])
   try {
     for (const file of selectedFiles) {
@@ -2356,6 +2363,7 @@ async function stageFiles(selectedFiles: File[]) {
         }
         if (selectedId.value === targetConversationId) {
           staged.value.push(result.attachment)
+          uploaded++
         } else {
           const values = stagedCache.get(targetConversationId) || []
           stagedCache.set(targetConversationId, [...values, result.attachment])
@@ -2368,6 +2376,14 @@ async function stageFiles(selectedFiles: File[]) {
     const remaining = new Set(uploadingConversationIds.value)
     remaining.delete(targetConversationId)
     uploadingConversationIds.value = remaining
+    if (sendAfterUpload.value === targetConversationId) {
+      sendAfterUpload.value = ''
+      if (uploaded === selectedFiles.length && canSend.value && selectedId.value === targetConversationId) {
+        void send()
+      } else {
+        notify('未发送，请检查附件和会话后重试。')
+      }
+    }
   }
 }
 
@@ -2642,6 +2658,7 @@ watch(selectedId, () => { stickerOpen.value = false })
 watch(canSendImages, (value) => { if (!value) { stickerOpen.value = false; packManageOpen.value = false } })
 
 async function removeStaged(index: number) {
+  sendAfterUpload.value = ''
   const [removed] = staged.value.splice(index, 1)
   if (!removed) return
   try {
@@ -2654,6 +2671,10 @@ async function removeStaged(index: number) {
 async function send() {
   const conversation = selectedConversation.value
   if (!conversation || !canSend.value || sendingConversationIds.value.has(conversation.id)) return
+  if (uploadingConversationIds.value.has(conversation.id)) {
+    sendAfterUpload.value = conversation.id
+    return
+  }
   const targetConversationId = conversation.id
   const sentDraft = draft.value
   const sentMentions = mentionable.value
@@ -3109,6 +3130,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  sendAfterUpload.value = ''
   clearThreadLocation()
   window.removeEventListener('message', onTerminalMessage)
   window.removeEventListener('popstate', onTerminalPopState)
@@ -3980,14 +4002,15 @@ onUnmounted(() => {
                   </section>
                 </div>
               </div>
-              <span v-if="uploadingConversationIds.has(selectedId)" class="capability-hint"><span class="spinner small" />正在上传</span>
+              <span v-if="uploadingConversationIds.has(selectedId)" class="capability-hint"><span class="spinner small" />{{ sendAfterUpload ? '上传后发送' : '正在上传' }}</span>
               <span v-else-if="!canSendFiles && canSendText" class="capability-hint">此会话不支持发送附件</span>
               <span
                 v-if="canSendText && draft.length > maxTextLength * 0.8"
                 class="char-count"
                 aria-live="polite"
               >{{ draft.length }}/{{ maxTextLength }}</span>
-              <FluentButton class="accent-button" tone="primary" type="button" :disabled="!canSend" @click="send">
+              <FluentButton v-if="sendAfterUpload" type="button" @click="sendAfterUpload = ''">取消发送</FluentButton>
+              <FluentButton v-else class="accent-button" tone="primary" type="button" :disabled="!canSend" @click="send">
                 <AppIcon name="send" :size="16" /><span>{{ sendingConversationIds.has(selectedId) ? '提交中…' : '发送' }}</span>
               </FluentButton>
             </div>
