@@ -98,7 +98,7 @@ public final class MainActivity extends Activity {
             Config.Line found = null; for (Config.Line line : lines) if (line.slot() == slot) found = line;
             gap(content, 10);
             LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.VERTICAL); row.setPadding(dp(16), dp(14), dp(16), dp(14)); row.setBackground(background(Color.WHITE, 16)); content.addView(row);
-            row.addView(text("SIM " + (slot + 1) + (found == null ? " · 未配置" : " · " + found.label()), 15, dark, true));
+            row.addView(text(found == null ? "SIM " + (slot + 1) + " · 未配置" : found.label() + "  " + found.phoneNumber(), 15, dark, true));
             if (found != null) {
                 boolean active = Config.active(this, found);
                 String status = active ? "卡槽匹配" : "卡槽不可用或已更换";
@@ -146,7 +146,7 @@ public final class MainActivity extends Activity {
                     if (current != generation || isFinishing()) return;
                     closePairing(); waiting.dismiss();
                     StringBuilder message = new StringBuilder("目标：").append(proposed.get(0).base()).append("\n\n线路：");
-                    for (Config.Line line : proposed) message.append("\nSIM ").append(line.slot() + 1).append(" · ").append(line.label());
+                    for (Config.Line line : proposed) message.append("\nSIM ").append(line.slot() + 1).append(" · ").append(line.label()).append("\n").append(line.phoneNumber());
                     message.append("\n\n确认后将启用新短信接收和发送服务。");
                     new AlertDialog.Builder(this).setTitle("确认连接").setMessage(message.toString()).setNegativeButton("取消", null).setPositiveButton("确认并启用", (d, w) -> {
                         try {

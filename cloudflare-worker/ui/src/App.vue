@@ -99,6 +99,7 @@ type Connector = {
   channelLabel?: string | null
   accountLabel: string
   displayName: string
+  phoneNumber?: string
   mode: string
   state: ConnectorState
   capabilities: string[]
@@ -133,6 +134,7 @@ type Conversation = {
   id: string
   connectorId: string
   connectorKind: string
+  peerNumber?: string
   previewConnectorId?: string
   connectorChannelLabel?: string | null
   conversationType?: string | null
@@ -489,7 +491,7 @@ const filters = computed(() => {
       ) : listItems.value) },
     ...[...sources.entries()].flatMap(([label, connectors]) => connectors.map((connector) => ({
       id: conversationView.value === 'sms' ? 'sms' : connector.kind === 'qq' ? 'protocol:qq' : `channel:${label}`,
-      label: conversationView.value === 'sms' ? connector.accountLabel || connector.displayName
+      label: conversationView.value === 'sms' ? sourceName(connector)
         : connectors.length > 1 ? `${label} · ${connector.accountLabel}` : label,
       channel: label,
       connectorId: connector.id,
@@ -543,10 +545,11 @@ const connectorCounts = computed(() => {
 const reachableConnectorCount = computed(() => connectorCounts.value.online + connectorCounts.value.busy)
 const activeFilterLabel = computed(() => {
   const entry = filters.value.find((item) => item.id === activeFilter.value && item.connectorId === activeConnectorId.value)
+  if (smsSource.value?.phoneNumber) return smsSource.value.phoneNumber
   if (entry && entry.id !== 'all') return entry.label
   if (activeConnectorId.value) {
     const connector = snapshot.value.connectors.find((item) => item.id === activeConnectorId.value)
-    if (connector) return connector.accountLabel
+    if (connector) return sourceName(connector)
   }
   return activeFilter.value === 'all' ? (conversationView.value === 'sms' ? '短信' : '收件箱') : activeFilter.value.slice('channel:'.length)
 })
@@ -1255,7 +1258,7 @@ function sameInbox(left: Snapshot, right: Snapshot) {
   for (let index = 0; index < left.conversations.length; index += 1) {
     const a = left.conversations[index]
     const b = right.conversations[index]
-    if (a.id !== b.id || a.title !== b.title || a.avatarPath !== b.avatarPath
+    if (a.id !== b.id || a.title !== b.title || a.avatarPath !== b.avatarPath || a.peerNumber !== b.peerNumber
         || a.avatarLabel !== b.avatarLabel || a.connectorId !== b.connectorId
         || a.connectorKind !== b.connectorKind || a.connectorChannelLabel !== b.connectorChannelLabel
         || a.conversationType !== b.conversationType
@@ -2142,14 +2145,32 @@ async function linkMailContact(conversationId: string, contactId: string, name: 
   }
 }
 
+function sourceName(connector: Connector) {
+  if (connector.phoneNumber) return `${connector.displayName} · ${connector.phoneNumber}`
+  return connector.accountLabel || connector.displayName
+}
+
 function connectorAccount(connectorId: string) {
   const connector = snapshot.value.connectors.find((item) => item.id === connectorId)
-  return connector?.accountLabel || connector?.displayName || ''
+  return connector ? sourceName(connector) : ''
+}
+
+function messageLineNumber(message: Message) {
+  return smsConnectors.value.find((item) => item.id === message.connectorId)?.phoneNumber
+}
+
+async function copyNumber(number: string) {
+  try {
+    await navigator.clipboard.writeText(number)
+    notify('已复制完整号码')
+  } catch {
+    notify('剪贴板不可用，请选择号码复制')
+  }
 }
 
 function messageChannel(message: Message) {
   if (conversationView.value === 'sms') {
-    const line = message.accountLabel || connectorAccount(message.connectorId || '') || message.channelLabel
+    const line = connectorAccount(message.connectorId || '') || message.accountLabel || message.channelLabel
     return (message.direction === 'inbound' ? '收至 ' : '发自 ') + (line || '未知线路')
   }
   const label = normalizeChannelLabel(message.channelLabel || '')
@@ -3568,7 +3589,7 @@ onUnmounted(() => {
             <template v-else>{{ channelGlyph(filter.channel) }}</template>
             <span v-if="filter.state" class="presence-dot nav-presence" :class="filter.state" />
           </span>
-          <span class="nav-copy">{{ filter.label }}</span>
+          <span class="nav-copy" :class="{ 'sms-line-nav': filter.id === 'sms' }">{{ filter.label }}</span>
           <span v-if="filter.state" class="sr-only">，{{ statusLabel(filter.state) }}</span>
           <span v-if="filter.unread" class="nav-count is-unread" aria-hidden="true">{{ filter.unread > 99 ? '99+' : filter.unread }}</span>
           <span v-else-if="!filter.desktopKey" class="nav-count" aria-hidden="true">{{ filter.count }}</span>
@@ -3703,7 +3724,7 @@ onUnmounted(() => {
             <label>发送线路
               <select v-model="newSmsConnector" required>
                 <option value="" disabled>选择线路</option>
-                <option v-for="connector in smsSendConnectors" :key="connector.id" :value="connector.id">{{ connector.accountLabel || connector.displayName }}</option>
+                <option v-for="connector in smsSendConnectors" :key="connector.id" :value="connector.id">{{ sourceName(connector) }}</option>
               </select>
             </label>
             <label>电话号码
@@ -3717,16 +3738,22 @@ onUnmounted(() => {
           <p v-if="!smsConnectors.length">还没有接入短信线路。请在手机或 Mac 上启动短信同步。</p>
           <template v-else>
             <div class="sms-source-list" role="group" aria-label="按收信线路筛选">
-              <button v-for="connector in smsConnectors" :key="connector.id" type="button" class="sms-source"
-                :aria-pressed="smsSourceId === connector.id"
-                @click="smsSourceId === connector.id ? selectFilter('all') : selectFilter('sms', connector.id)">
-                <span class="sms-source-name">{{ connector.accountLabel || connector.displayName }}</span>
-                <span class="presence" :class="connector.state"><span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}</span>
-                <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
-              </button>
+              <div v-for="connector in smsConnectors" :key="connector.id" class="sms-source-row">
+                <button type="button" class="sms-source" :aria-pressed="smsSourceId === connector.id"
+                  @click="smsSourceId === connector.id ? selectFilter('all') : selectFilter('sms', connector.id)">
+                  <span class="sms-source-name">
+                    {{ connector.phoneNumber ? connector.displayName : sourceName(connector) }}
+                    <strong v-if="connector.phoneNumber" dir="ltr">{{ connector.phoneNumber }}</strong>
+                  </span>
+                  <span class="presence" :class="connector.state"><span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}</span>
+                  <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
+                </button>
+                <button v-if="connector.phoneNumber" type="button" class="header-text-button sms-copy"
+                  :aria-label="`复制 ${sourceName(connector)} 号码`" @click="copyNumber(connector.phoneNumber)">复制</button>
+              </div>
             </div>
             <div v-if="smsSource" class="sms-source-summary">
-              <span role="status">仅显示 {{ smsSource.accountLabel || smsSource.displayName }}</span>
+              <span role="status">仅显示 {{ sourceName(smsSource) }}</span>
               <button type="button" class="header-text-button" @click="selectFilter('all')">清除筛选</button>
             </div>
             <p v-if="!smsReachable">可以查看已同步的消息。请检查手机或 Mac 的网络和短信同步状态。</p>
@@ -3839,8 +3866,8 @@ onUnmounted(() => {
                     :title="formatFullStamp(conversation.lastMessageAt)"
                   >{{ listTime(conversation.lastMessageAt) }}</time>
                 </span>
+                <span v-if="conversation.smsSource" class="sms-source-label">{{ conversation.smsSource }}</span>
                 <span class="conversation-meta-row">
-                  <span v-if="conversation.smsSource" class="sms-source-label" :title="conversation.smsSource">{{ conversation.smsSource }}</span>
                   <span class="conversation-preview">{{ conversationPreview(conversation) }}</span>
                   <span v-if="conversation.unreadCount" class="unread-count" aria-hidden="true">{{ conversation.unreadCount > 99 ? '99+' : conversation.unreadCount }}</span>
                 </span>
@@ -3881,7 +3908,7 @@ onUnmounted(() => {
         <strong>{{ canSendFiles ? '松开以添加附件' : '此会话不支持发送附件' }}</strong>
       </div>
       <template v-if="selectedConversation && threadIdentity">
-        <header class="thread-header">
+        <header class="thread-header" :class="{ 'sms-thread': conversationView === 'sms' }">
           <button class="quiet-button mobile-back" type="button" :aria-label="activeView === 'sms' ? '返回短信列表' : '返回收件箱'" @click="mobileThread = false">
             <AppIcon name="back" :size="18" />
           </button>
@@ -3902,7 +3929,7 @@ onUnmounted(() => {
             <h2>{{ threadIdentity.title }}<span v-if="threadIdentity.muted" class="muted-icon" role="img" aria-label="免打扰"><AppIcon name="bellOff" :size="14" /></span></h2>
             <p v-if="selectedContact" class="thread-subtitle">
               <span>联系人</span>
-              <span v-if="smsSource">{{ smsSource.accountLabel || smsSource.displayName }}</span>
+              <span v-if="smsSource">{{ sourceName(smsSource) }}</span>
               <span
                 v-for="label in contactChannels"
                 :key="label"
@@ -3924,6 +3951,10 @@ onUnmounted(() => {
                 <span class="presence-dot" :class="selectedConversation.connectorState" />接入{{ statusLabel(selectedConversation.connectorState) }}
               </span>
             </p>
+            <button v-if="selectedConversation.peerNumber" type="button" class="sms-peer-number"
+              :aria-label="`复制对方号码 ${selectedConversation.peerNumber}`" @click="copyNumber(selectedConversation.peerNumber)">
+              对方 <bdi dir="ltr">{{ selectedConversation.peerNumber }}</bdi> · 复制
+            </button>
           </div>
           <button
             v-if="canLinkContact || selectedContact"
@@ -4064,8 +4095,15 @@ onUnmounted(() => {
                     <p class="message-meta" :class="{ 'sr-only': entry.continuation && conversationView !== 'sms', 'sms-meta': conversationView === 'sms' }">
                       <span class="message-sender">{{ senderLabel(entry.message) }}</span>
                       <span v-if="entry.byAgent" class="role-chip"><AppIcon name="bot" :size="12" />代你发送</span>
+                      <button
+                        v-if="conversationView === 'sms' && messageLineNumber(entry.message)"
+                        type="button" class="message-channel sms-source-label sms-line-copy"
+                        :data-conversation-id="entry.message.conversationId" title="复制本方号码"
+                        :aria-label="`复制本方号码，${messageChannel(entry.message)}`"
+                        @click="copyNumber(messageLineNumber(entry.message)!)"
+                      >{{ messageChannel(entry.message) }}</button>
                       <span
-                        v-if="conversationView === 'sms' || (selectedContact && entry.message.channelLabel)"
+                        v-else-if="conversationView === 'sms' || (selectedContact && entry.message.channelLabel)"
                         class="message-channel channel-tone"
                         :class="conversationView === 'sms' ? 'sms-source-label' : `tone-${channelTone(normalizeChannelLabel(entry.message.channelLabel || ''))}`"
                         :data-conversation-id="entry.message.conversationId"
@@ -4214,7 +4252,7 @@ onUnmounted(() => {
 
         <footer class="composer">
           <div v-if="selectedConversationConnector?.kind === 'sms' && canSendText" class="sms-sender" role="status">
-            <strong>{{ selectedConversationConnector.accountLabel }}</strong>
+            <strong>{{ sourceName(selectedConversationConnector) }}</strong>
             <span v-if="!selectedConversationConnector.capabilities.includes('start_sms')">仅回复已有短信。Mac 由系统选卡，发送前请在「信息」中确认会话线路。</span>
             <span v-else>由此卡发送，可能产生短信费。</span>
           </div>
@@ -4551,7 +4589,7 @@ onUnmounted(() => {
             </span>
             <div class="instance-heading">
               <p>{{ channelLabel(connector) }}</p>
-              <h2>{{ connector.accountLabel }}</h2>
+              <h2>{{ sourceName(connector) }}</h2>
             </div>
             <span class="status-pill" :class="connector.state">
               <span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}
@@ -4563,7 +4601,9 @@ onUnmounted(() => {
             <time :datetime="isoTime(connector.lastSeenAt)" :title="formatFullStamp(connector.lastSeenAt)">{{ relativeAge(connector.lastSeenAt) }}</time>
           </p>
           <dl>
-            <dt>账号</dt><dd>{{ connector.accountLabel }}</dd>
+            <dt>账号</dt><dd>{{ connector.accountLabel }}
+              <button v-if="connector.phoneNumber" type="button" class="header-text-button" @click="copyNumber(connector.phoneNumber)">复制号码</button>
+            </dd>
             <dt>渠道</dt><dd>{{ channelLabel(connector) }}</dd>
             <dt>ID</dt><dd class="mono">{{ connector.id }}</dd>
             <dt>模式</dt><dd>{{ modeLabel(connector.mode) }}<span v-if="modeLabel(connector.mode) !== connector.mode" class="mono mode-code">{{ connector.mode }}</span></dd>

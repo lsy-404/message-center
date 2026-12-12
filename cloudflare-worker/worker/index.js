@@ -489,7 +489,7 @@ async function registerConnector(request, env) {
     kind === "sms" ? "none" : "read", kind === "sms" ? "deny" : "approval",
   ));
   await env.DB.batch(registrationStatements);
-  await audit(env, `connector:${id}`, "connector_registered", id, { kind, accountLabel, capabilities });
+  await audit(env, `connector:${id}`, "connector_registered", id, { kind, accountLabel: kind === "sms" ? undefined : accountLabel, capabilities });
   return json({ ok: true, connectorId: id, capabilities }, 201);
 }
 
@@ -2221,6 +2221,10 @@ async function searchMessages(env, params) {
   nextCursor: (rows.results || []).length > 30 ? page.at(-1).id : null };
 }
 
+function smsLineNumber(row) {
+  return row.kind === "sms" && /^\+[1-9]\d{6,14}$/.test(row.account_label) ? row.account_label : undefined;
+}
+
 function terminalView(kind) {
   return kind === "email" ? "mail" : ["sms", "imessage"].includes(kind) ? "sms" : "chat";
 }
@@ -2245,10 +2249,12 @@ async function readTerminal(env, params) {
   ]);
   const counts = { chat: 0, mail: count(mailUnread?.total), sms: 0 };
   for (const row of unreadRows.results || []) counts[terminalView(row.kind)] += visibleUnread(row.unread_count, row.read_baseline);
-  const channels = (connectorRows.results || []).map((row) => ({
-    id: row.id, label: (terminalView(row.kind) === "sms" && row.account_label) || row.display_name || row.channel_label || row.kind,
-    view: terminalView(row.kind), status: liveState(row, live),
-  }));
+  const channels = (connectorRows.results || []).map((row) => {
+    const phoneNumber = smsLineNumber(row);
+    const view = terminalView(row.kind);
+    const label = (view === "sms" && !phoneNumber && row.account_label) || row.display_name || row.channel_label || row.kind;
+    return { id: row.id, label, phoneNumber, view, status: liveState(row, live) };
+  });
   const categories = {
     chat: "k.kind NOT IN ('email', 'sms', 'imessage')",
     mail: "k.kind = 'email'",
@@ -2384,7 +2390,7 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
   const live = await liveSignals(env);
   const connectors = (connectorsResult.results || []).map((row) => ({
     id: row.id, kind: row.kind, channelLabel: row.channel_label || row.kind,
-    accountLabel: row.account_label, displayName: row.display_name,
+    accountLabel: row.account_label, displayName: row.display_name, phoneNumber: smsLineNumber(row),
     note: row.note, mode: row.mode, state: liveState(row, live), capabilities: safeJson(row.capabilities_json, []),
     lastSeenAt: row.last_seen_at, activity: connectorActivity(row, liveState(row, live)),
     statusError: lineError(row),
@@ -2397,6 +2403,8 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
   const conversations = visible.map((row) => ({
     id: row.id, connectorId: row.connector_id, connectorKind: row.connector_kind,
     connectorAccount: row.account_label, connectorName: row.connector_name,
+    peerNumber: row.connector_kind === "sms" && row.conversation_type !== "group" && !row.sms_group
+      ? /^sms:(\+[1-9]\d{6,14})$/.exec(row.external_id)?.[1] : undefined,
     connectorChannelLabel: row.conversation_channel_label || row.connector_channel_label || row.connector_kind,
     conversationType: row.conversation_type, placement: row.placement,
     pinned: Boolean(row.is_pinned),

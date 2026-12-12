@@ -632,7 +632,11 @@ button { color: inherit; }
 .contact-channel-link:hover { background: var(--row-hover); }
 .sms-connection { display: grid; gap: 6px; padding: 9px 10px; margin-block-end: 8px; border: 1px solid var(--stroke-divider); border-radius: 7px; color: var(--text-secondary); font-size: 12px; }
 .sms-connection-heading, .sms-source-summary, .sms-source { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.sms-source-list { display: grid; gap: 2px; }
+.nav-copy.sms-line-nav { max-width: none; font-variant-numeric: tabular-nums; }
+.sms-source-list { display: grid; gap: 3px; }
+.sms-source-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: center; }
+.sms-source-row .sms-copy { min-height: 32px; }
+.sms-source-summary { flex-wrap: wrap; }
 .sms-source {
   width: 100%;
   min-height: 32px;
@@ -649,7 +653,8 @@ button { color: inherit; }
 .sms-source:hover { background: var(--row-hover); }
 .sms-source[aria-pressed="true"] { border-color: var(--accent-base); background: var(--accent-soft); }
 .sms-source[aria-pressed="true"] .sms-source-name { color: var(--accent-soft-text); font-weight: 600; }
-.sms-source-name { min-width: 0; overflow-wrap: anywhere; }
+.sms-source-name { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.sms-source-name strong { font-size: 13px; color: var(--text-primary); font-weight: 600; user-select: text; }
 .sms-source-label {
   padding: 1px 5px;
   border-radius: 4px;
@@ -659,7 +664,20 @@ button { color: inherit; }
   font-weight: 600;
   line-height: 16px;
 }
-.conversation-meta-row .sms-source-label { max-width: 65%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-copy .sms-source-label { align-self: flex-start; max-width: 100%; overflow-wrap: anywhere; }
+.sms-thread .thread-subtitle { flex-wrap: wrap; white-space: normal; overflow-wrap: anywhere; }
+.sms-source-name strong, .sms-peer-number, .sms-source-label { font-variant-numeric: tabular-nums; }
+.sms-peer-number, .sms-line-copy {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 0;
+  border: 0;
+  box-shadow: none;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.sms-peer-number { padding: 0; background: none; color: var(--accent-soft-text); font-size: 12px; text-align: start; }
+.sms-peer-number:hover, .sms-line-copy:hover { text-decoration: underline; }
 .sms-meta { flex-wrap: wrap; overflow-wrap: anywhere; }
 .sms-connection-error { flex-basis: 100%; color: var(--danger-text); }
 .sms-connection-heading strong { color: var(--text-primary); }

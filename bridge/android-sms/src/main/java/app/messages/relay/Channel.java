@@ -125,7 +125,7 @@ final class Channel {
 
     private void register() throws IOException, JSONException {
         call("register", new JSONObject().put("id", line.id()).put("kind", "sms")
-                .put("channelLabel", "短信").put("accountLabel", line.label()).put("displayName", line.label())
+                .put("channelLabel", "短信").put("accountLabel", line.phoneNumber()).put("displayName", line.label())
                 .put("mode", "device_relay").put("capabilities", new JSONArray().put("receive_text").put("send_text").put("start_sms")));
         Config.prefs(context).edit().putString("service." + line.id(), Outgoing.checkService(context, line)).apply();
         registered = true;

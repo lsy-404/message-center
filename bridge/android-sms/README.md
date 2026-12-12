@@ -6,7 +6,7 @@
 
 1. 使用 JDK 17、Gradle 8.14.3 和 Android SDK 36。在当前目录执行 `gradle assembleRelease lintRelease`，使用保管在仓库外的发布密钥签名，安装到已授权手机。
 2. 各连接使用以 `sms-` 开头的唯一 ID 和独立的 32 字节随机令牌（不带填充的 base64url）。把 ID 到令牌的 JSON 映射放在 Worker 的 `SMS_CONNECTOR_TOKENS` 密钥中，保留现有短信线路。密钥、配对文件和签名材料只存于私有目录。
-3. 使用一行 JSON 作为本地配对文件。`base` 是消息中心的 HTTPS 根地址，路径为 `/messages`。`lines` 为一到两项，每项含 `id`、`token`、`label`、从 0 开始的 `slot` 和手机上的整型 `subId`。请勿将令牌放入命令行或剪贴板。
+3. 使用一行 JSON 作为本地配对文件。`base` 是消息中心的 HTTPS 根地址，路径为 `/messages`。`lines` 为一到两项，每项含 `id`、`token`、表示设备和卡槽的 `label`、以 `+` 开头并包含国家码的 `phoneNumber`、从 0 开始的 `slot` 和手机上的整型 `subId`。每个卡槽使用各自的号码，注册时将号码作为 `accountLabel`、设备和卡槽名作为 `displayName`。请勿将配对文件放入命令行或剪贴板。
 4. 在手机打开「me 短信」，授予收发短信、电话状态与通知权限。点「通过 USB 配对」，在 60 秒内用 `adb forward tcp:0 localabstract:me_sms_setup_v1` 转发到手机，向返回的本机端口写入配对文件和一个换行符。手机仅在配对期间接受 Android 调试服务的连接。立即用 `adb forward --remove tcp:<端口>` 移除转发。
 5. 在手机核对目标和卡槽后确认启用。在消息中心的短信页检查每条线路的状态。日常同步只依赖手机联网，无需保留 USB。
 
