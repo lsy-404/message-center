@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from apple_messages_adapter import MESSAGES_SERVICES, normalize_address
 from command_signal import CommandSignal, SignalClosed
 from conversation_profiles import sync_profiles, sync_sender_avatars
 import network
@@ -308,6 +309,7 @@ class Relay:
             raise ValueError("invalid_connector_configuration")
         if len({item["token"] for item in self.connectors}) != len(self.connectors):
             raise ValueError("connector_tokens_must_be_unique")
+        messages_lines = set()
         for connector in self.connectors:
             if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{7,199}", connector["id"]) or
                     len(connector["token"]) < 32):
@@ -316,9 +318,19 @@ class Relay:
             if native_desktop is not None and (
                     not isinstance(native_desktop, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", native_desktop)):
                 raise ValueError("invalid_native_desktop")
+            if connector.get("kind") in MESSAGES_SERVICES:
+                raw_address = connector.get("messagesAddress")
+                line = (connector["kind"], normalize_address(raw_address))
+                if ("messagesAddress" not in connector or (raw_address is not None and line[1] is None)
+                        or line in messages_lines):
+                    raise ValueError("invalid_messages_line_configuration")
+                if connector.get("receiveOnly", True) is not True or native_desktop is not None:
+                    raise ValueError("messages_receive_only")
+                messages_lines.add(line)
         self.connector_by_id = {item["id"]: item for item in self.connectors}
         self.connector = self.connectors[0]["id"]
         self.health = {item["id"]: None for item in self.connectors}
+        self.messages_scan_error = {}
         self.last_scan = {item["id"]: float("-inf") for item in self.connectors}
         self.scan_interval = {item["id"]: 300 for item in self.connectors}
         self.registered = set()
@@ -465,19 +477,22 @@ class Relay:
         signal_thread = self.signals.get(connector_id)
         # The Worker counts a live signal socket as presence, so heartbeats then only need to carry state changes.
         interval = HEARTBEAT_SIGNAL_INTERVAL if signal_thread is not None and signal_thread.connected else HEARTBEAT_MIN_INTERVAL
-        if (self.heartbeat_last_state[connector_id] == state and
+        error = self.messages_scan_error.get(connector_id) if state == "fault" else None
+        heartbeat = (state, error)
+        if (self.heartbeat_last_state[connector_id] == heartbeat and
                 now - self.heartbeat_last_sent[connector_id] < interval):
             return False
         self.select_connector(self.connector_by_id[connector_id])
         try:
-            self.http_call("POST", "/api/connectors/heartbeat", {
-                "connectorId": connector_id,
-                "state": state})
+            payload = {"connectorId": connector_id, "state": state}
+            if error:
+                payload["status"] = {"error": error}
+            self.http_call("POST", "/api/connectors/heartbeat", payload)
         except Exception:
             self.heartbeat_failed(connector_id)
             return False
         self.heartbeat_succeeded(connector_id)
-        self.heartbeat_last_state[connector_id] = state
+        self.heartbeat_last_state[connector_id] = heartbeat
         self.heartbeat_last_sent[connector_id] = time.monotonic()
         return True
 
@@ -674,13 +689,15 @@ class Relay:
         remaining = max(0, ceiling - self.count_bytes(self.connector))
         connector = self.connector_by_id[self.connector]
         driver = connector.get("kind")
-        if driver not in {"qq", "wechat"}:
+        if driver not in {"qq", "wechat"} and driver not in MESSAGES_SERVICES:
             raise RuntimeError("unsupported_connector_driver")
         scan_request = {"op": "scan", "driver": driver,
                                         "profile": profile, "account": connector_account(connector), "cursor": cursor,
                                         "limit": limit, "maxBytes": MAX_SCAN_RESPONSE,
                                         "maxEventBytes": MAX_EVENT, "mediaDirectory": self.media_directory_for(self.connector),
                                         "maxMediaBytes": remaining, "history": bool(history)}
+        if driver in MESSAGES_SERVICES:
+            scan_request["messagesAddress"] = connector["messagesAddress"]
         try:
             result = self.adapter_call(scan_request)
         except Exception as error:
@@ -1183,8 +1200,10 @@ class Relay:
                 continue
             self.select_connector(connector)
             try:
-                capabilities = ["receive_text", "receive_images"]
-                if connector.get("receiveOnly") is not True:
+                capabilities = ["receive_text"]
+                if connector.get("kind") not in MESSAGES_SERVICES:
+                    capabilities.append("receive_images")
+                if connector.get("kind") not in MESSAGES_SERVICES and connector.get("receiveOnly") is not True:
                     # Files arrive only through owner-requested fetches, which are commands.
                     capabilities.extend(["send_text", "send_files", "send_images", "receive_files", "recall"])
                 payload = {
@@ -1200,8 +1219,14 @@ class Relay:
             except Exception:
                 self.failed(connector["id"])
 
+    def drain_signal(self):
+        if self.signal_wake.is_set():
+            self.signal_wake.clear()
+            self.poll_commands(signalled_only=True)
+
     def pass_once(self):
         for _ in range(MAX_DELIVERIES_PER_PASS):
+            self.drain_signal()
             try:
                 connector_id = self.flush_one()
                 if not connector_id:
@@ -1210,6 +1235,7 @@ class Relay:
             except Exception:
                 break
         for connector in self.connectors:
+            self.drain_signal()
             self.select_connector(connector)
             profile = connector["profile"]
             connector_id = connector["id"]
@@ -1219,10 +1245,16 @@ class Relay:
                     scan_health = self.scan_profile(profile)
                     if scan_health is not None:
                         self.health[connector_id] = scan_health
+                        self.messages_scan_error.pop(connector_id, None)
                         self.last_scan[connector_id] = time.monotonic()
                         self.succeeded(connector_id)
                 except Exception as error:
                     self.health[connector_id] = False
+                    if connector.get("kind") in MESSAGES_SERVICES:
+                        code = str(error)
+                        self.messages_scan_error[connector_id] = (
+                            code if isinstance(error, SourceReadError) and re.fullmatch(r"messages_[a-z_]{1,31}", code)
+                            else "messages_scan_failed")
                     self.last_scan[connector_id] = time.monotonic() - self.scan_interval[connector_id]
                     self.failed(connector_id)
                     self.log_scan_failure(connector_id, error)
@@ -1235,7 +1267,8 @@ class Relay:
         for connector in self.connectors:
             self.select_connector(connector)
             connector_id = self.connector
-            if (connector.get("receiveOnly") is True or not self.eligible(connector_id)
+            if (connector.get("kind") in MESSAGES_SERVICES or connector.get("receiveOnly") is True
+                    or not self.eligible(connector_id)
                     or not self.health.get(connector_id)
                     or time.monotonic() - self.last_scan[connector_id] > self.scan_interval[connector_id] + 30
                     or not self.command_poll_due(connector_id, signalled_only)):
@@ -1248,11 +1281,9 @@ class Relay:
                     if not commands:
                         break
                     if commands[0].get("kind") != "fetch_media":
-                        # One command per lease; look again next pass for any queued behind it.
-                        self.on_signal(connector_id)
                         if self.process_command(commands[0], connector["profile"]) is False:
                             raise RuntimeError("command_failed")
-                        break
+                        continue
                     # Fetches send nothing and the inbox waits on them, so those queued are run together.
                     commands += self.http_call("GET", path.replace("limit=1", "kind=fetch_media&limit={}".format(
                         PARALLEL_FETCHES - 1)), None).get("commands", [])
@@ -1298,23 +1329,42 @@ def main(argv):
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise SystemExit("device_runtime_already_running")
+    # Validate the whole identity set before opening any sockets.
     relay = Relay(config)
-    relay.start_signals()
-    backoff = 1
+    groups = {}
+    for connector in relay.connectors:
+        groups.setdefault(connector["profile"], []).append(connector)
+    budget = relay.outbox_ceiling()
+    relay.close()
+    stop = threading.Event()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        jobs = [pool.submit(run_profile, dict(config, connectors=group, outboxMaxBytes=budget * len(group)), stop)
+                for group in groups.values()]
+        try:
+            done, _ = concurrent.futures.wait(jobs, return_when=concurrent.futures.FIRST_COMPLETED)
+            for job in done:
+                job.result()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+
+
+def run_profile(config, stop):
+    # The desktop and its state file are shared within one profile; each thread owns its SQLite connection.
+    relay = Relay(config)
     try:
-        while True:
+        relay.start_signals()
+        backoff = 1
+        while not stop.is_set():
             try:
-                if relay.signal_wake.is_set():
-                    relay.signal_wake.clear()
-                    relay.poll_commands(signalled_only=True)
+                relay.drain_signal()
                 relay.register_connectors()
                 relay.pass_once()
                 backoff = 1
                 relay.signal_wake.wait(5)
-            except KeyboardInterrupt:
-                return
             except Exception:
-                time.sleep(backoff)
+                stop.wait(backoff)
                 backoff = min(backoff * 2, 300)
     finally:
         relay.close()

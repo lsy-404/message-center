@@ -333,8 +333,8 @@ class Desktop:
     def scroll(self, at, direction, amount):
         self.pointer("scroll", at[0], at[1], direction, amount)
 
-    def key(self, keys):
-        self.xdotool("key", "--clearmodifiers", keys)
+    def key(self, *keys):
+        self.xdotool("key", "--clearmodifiers", *keys)
 
     def write(self, text):
         """Types short ASCII and pastes anything else: `xdotool type` maps other characters to spare keycodes one at a
@@ -343,8 +343,8 @@ class Desktop:
         if text.isascii() and len(text) <= 200:
             self.type_keys(text)
             return
-        self.exec("sh", "-c", 'printf %s "$1" | xclip -selection clipboard -i >/dev/null 2>&1', "sh", text)
-        self.key("ctrl+v")
+        self.exec("sh", "-c", 'printf %s "$1" | xclip -selection clipboard -i >/dev/null 2>&1 && '
+                              'xdotool key --clearmodifiers ctrl+v', "sh", text)
         time.sleep(0.1)
 
     def type_keys(self, text):
@@ -1389,8 +1389,7 @@ def type_text(desktop, driver, window_id, tree, name, body, mentions=()):
 
 
 def clear_input(desktop):
-    desktop.key("ctrl+a")
-    desktop.key("BackSpace")
+    desktop.key("ctrl+a", "BackSpace")
 
 
 def outgoing_files(entry, attachments, command_id):
