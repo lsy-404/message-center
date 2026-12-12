@@ -2899,17 +2899,21 @@ async function queueOutbound(env, input, retryDepth = 0) {
     const state = payload.mailRequest && row.state === "completed" ? "sent" : row.state;
     return { messageId: row.message_id, commandId: row.id, state, ...(error ? { error } : {}) };
   };
+  const placeholders = attachmentIds.map(() => "?").join(",");
+  const readAttachments = async () => {
+    if (!attachmentIds.length) return [];
+    const { results } = await env.DB.prepare(`
+      SELECT id, file_name, mime_type, size_bytes, sha256, state, outbound_request_fingerprint
+      FROM attachments WHERE id IN (${placeholders}) AND owner_user_id = ? AND message_id IS NULL
+    `).bind(...attachmentIds, input.userId).all();
+    const byId = new Map(results.map((row) => [row.id, row]));
+    return attachmentIds.map((id) => byId.get(id));
+  };
   const waitForConcurrent = async () => {
     for (let attempt = 0; attempt < 40; attempt += 1) {
       const existing = await readExisting();
       if (existing) return { existing, released: false };
-      const rows = [];
-      for (const id of attachmentIds) {
-        rows.push(await env.DB.prepare(`
-          SELECT state, outbound_request_fingerprint FROM attachments
-          WHERE id = ? AND owner_user_id = ? AND message_id IS NULL
-        `).bind(id, input.userId).first());
-      }
+      const rows = await readAttachments();
       if (rows.every((row) => row?.state === "staged")) return { existing: null, released: true };
       if (rows.some((row) => row?.state === "claiming" &&
           row.outbound_request_fingerprint !== requestFingerprint)) {
@@ -2951,10 +2955,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
   // concurrent retries must never be able to release or consume each other's attachments.
   const claimToken = crypto.randomUUID();
   const files = [];
-  for (const id of attachmentIds) {
-    const row = await env.DB.prepare(`
-      SELECT * FROM attachments WHERE id = ? AND owner_user_id = ? AND message_id IS NULL
-    `).bind(id, input.userId).first();
+  for (const row of await readAttachments()) {
     if (row?.state === "claiming" && row.outbound_request_fingerprint === requestFingerprint) {
       const concurrent = await waitForConcurrent();
       if (concurrent.existing) return concurrent.existing;
@@ -2976,71 +2977,38 @@ async function queueOutbound(env, input, retryDepth = 0) {
     /[\\/:*?"<>|\u0000-\u001f]/.test(String(file.fileName)))) {
     throw new Error("invalid_device_attachment_constraints");
   }
-  const claimedIds = [];
-  try {
-    for (const file of files) {
-      const claimed = await env.DB.prepare(`
-        UPDATE attachments SET state = 'claiming', outbound_claim_token = ?,
-          outbound_request_fingerprint = ?, outbound_claimed_at = ?
-        WHERE id = ? AND owner_user_id = ? AND message_id IS NULL
-          AND state = 'staged'
-      `).bind(claimToken, requestFingerprint, stamp, file.id, input.userId).run();
-      if (!count(claimed.meta?.changes)) throw new Error("attachment_not_available");
-      claimedIds.push(file.id);
-    }
-  } catch (error) {
-    // A D1 UPDATE may commit and still lose its response. Release every candidate
-    // owned by this attempt's token, including the current file whose result threw
-    // before it could be appended to claimedIds.
-    const claimCandidateIds = files.map((file) => file.id);
-    if (claimCandidateIds.length) {
-      const placeholders = claimCandidateIds.map(() => "?").join(",");
-      await env.DB.prepare(`
-        UPDATE attachments SET state = 'staged', outbound_claim_token = NULL,
-          outbound_request_fingerprint = NULL, outbound_claimed_at = NULL
-        WHERE id IN (${placeholders}) AND message_id IS NULL AND state = 'claiming' AND outbound_claim_token = ?
-      `).bind(...claimCandidateIds, claimToken).run();
-    }
-    const concurrent = await waitForConcurrent();
-    if (concurrent.existing) return concurrent.existing;
-    if (concurrent.released && retryDepth < 2) return queueOutbound(env, input, retryDepth + 1);
-    throw error;
-  }
-  // Refresh every claim immediately before the transactional batch. The cron
-  // reclaimer uses the same timestamp predicate, so either it wins first (and
-  // this CAS fails safely) or this refresh makes its stale candidate ineligible.
-  const claimRefreshAt = now();
-  let claimsRefreshed = true;
-  let claimRefreshError;
-  try {
-    for (const file of files) {
-      const refreshed = await env.DB.prepare(`
-        UPDATE attachments SET outbound_claimed_at = ?
-        WHERE id = ? AND owner_user_id = ? AND message_id IS NULL
-          AND state = 'claiming' AND outbound_claim_token = ?
-          AND outbound_request_fingerprint = ?
-      `).bind(claimRefreshAt, file.id, input.userId, claimToken, requestFingerprint).run();
-      if (!count(refreshed.meta?.changes)) {
-        claimsRefreshed = false;
-        break;
-      }
-    }
-  } catch (error) {
-    claimsRefreshed = false;
-    claimRefreshError = error;
-  }
-  if (!claimsRefreshed) {
-    const placeholders = claimedIds.map(() => "?").join(",");
+  const releaseClaims = async () => {
+    if (!files.length) return;
     await env.DB.prepare(`
       UPDATE attachments SET state = 'staged', outbound_claim_token = NULL,
         outbound_request_fingerprint = NULL, outbound_claimed_at = NULL
-      WHERE id IN (${placeholders}) AND message_id IS NULL
+      WHERE id IN (${placeholders}) AND owner_user_id = ? AND message_id IS NULL
         AND state = 'claiming' AND outbound_claim_token = ?
-    `).bind(...claimedIds, claimToken).run();
-    const concurrent = await waitForConcurrent();
-    if (concurrent.existing) return concurrent.existing;
-    if (concurrent.released && retryDepth < 2) return queueOutbound(env, input, retryDepth + 1);
-    throw claimRefreshError ?? new Error("attachment_not_available");
+    `).bind(...attachmentIds, input.userId, claimToken).run();
+  };
+  if (files.length) {
+    try {
+      const claimed = await env.DB.prepare(`
+        UPDATE attachments SET state = 'claiming', outbound_claim_token = ?,
+          outbound_request_fingerprint = ?, outbound_claimed_at = ?
+        WHERE id IN (${placeholders}) AND owner_user_id = ? AND message_id IS NULL AND state = 'staged'
+      `).bind(claimToken, requestFingerprint, stamp, ...attachmentIds, input.userId).run();
+      if (count(claimed.meta?.changes) !== files.length) throw new Error("attachment_not_available");
+      // Refresh the entire set before the batch so the stale-claim reclaimer cannot split it.
+      const refreshed = await env.DB.prepare(`
+        UPDATE attachments SET outbound_claimed_at = ?
+        WHERE id IN (${placeholders}) AND owner_user_id = ? AND message_id IS NULL
+          AND state = 'claiming' AND outbound_claim_token = ? AND outbound_request_fingerprint = ?
+      `).bind(now(), ...attachmentIds, input.userId, claimToken, requestFingerprint).run();
+      if (count(refreshed.meta?.changes) !== files.length) throw new Error("attachment_not_available");
+    } catch (error) {
+      // An update can commit even when its response is lost.
+      await releaseClaims();
+      const concurrent = await waitForConcurrent();
+      if (concurrent.existing) return concurrent.existing;
+      if (concurrent.released && retryDepth < 2) return queueOutbound(env, input, retryDepth + 1);
+      throw error;
+    }
   }
   const messageId = crypto.randomUUID();
   const commandId = crypto.randomUUID();
@@ -3091,28 +3059,23 @@ async function queueOutbound(env, input, retryDepth = 0) {
       WHERE id = ? AND EXISTS (SELECT 1 FROM messages WHERE id = ?)
     `).bind((body || `[附件] ${files[0]?.fileName || ""}`).slice(0, 500), stamp, stamp,
       input.conversationId, messageId),
-    ...files.map((file) => env.DB.prepare(`
+  ];
+  if (files.length) {
+    statements.push(env.DB.prepare(`
       UPDATE attachments SET message_id = ?, connector_id = ?, state = 'queued',
         outbound_claim_token = NULL, outbound_request_fingerprint = NULL, outbound_claimed_at = NULL
-      WHERE id = ? AND owner_user_id = ? AND message_id IS NULL
+      WHERE id IN (${placeholders}) AND owner_user_id = ? AND message_id IS NULL
         AND state = 'claiming' AND outbound_claim_token = ?
         AND EXISTS (SELECT 1 FROM messages WHERE id = ?)
-    `).bind(messageId, conversation.connector_id, file.id, input.userId, claimToken, messageId)),
-  ];
+    `).bind(messageId, conversation.connector_id, ...attachmentIds, input.userId, claimToken, messageId));
+  }
   try {
     const batchResults = await env.DB.batch(statements);
     if (input.leaseGuard && !count(batchResults[0]?.meta?.changes)) {
       throw new Error("invalid_message_lease");
     }
   } catch (error) {
-    if (claimedIds.length) {
-      const placeholders = claimedIds.map(() => "?").join(",");
-      await env.DB.prepare(`
-        UPDATE attachments SET state = 'staged', outbound_claim_token = NULL,
-          outbound_request_fingerprint = NULL, outbound_claimed_at = NULL
-        WHERE id IN (${placeholders}) AND message_id IS NULL AND state = 'claiming' AND outbound_claim_token = ?
-      `).bind(...claimedIds, claimToken).run();
-    }
+    await releaseClaims();
     // D1 batches are atomic. A duplicate idempotency-key insert rolls the losing batch
     // back; return the canonical command instead of surfacing a false send failure.
     const concurrent = await readExisting();

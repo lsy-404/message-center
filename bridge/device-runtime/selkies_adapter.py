@@ -1424,11 +1424,14 @@ def outgoing_files(entry, attachments, command_id):
     folder = "{}-{}".format(digest(str(command_id))[:10], secrets.token_hex(4))
     os.mkdir(os.path.join(host, folder), 0o755)
     staged = []
-    for attachment in attachments:
-        target = os.path.join(host, folder, attachment["fileName"])
+    for index, attachment in enumerate(attachments):
+        # Clipboard images often share a filename within the same message.
+        directory = os.path.join(folder, str(index))
+        os.mkdir(os.path.join(host, directory), 0o755)
+        target = os.path.join(host, directory, attachment["fileName"])
         shutil.copyfile(attachment["localPath"], target)
         os.chmod(target, 0o644)
-        staged.append((attachment, "{}/{}/{}".format(inside, folder, attachment["fileName"])))
+        staged.append((attachment, "{}/{}/{}".format(inside, directory, attachment["fileName"])))
     return staged
 
 

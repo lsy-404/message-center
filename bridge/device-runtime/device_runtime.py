@@ -1129,8 +1129,16 @@ class Relay:
             if driver not in {"qq", "wechat"}:
                 raise RuntimeError("unsupported_connector_driver")
             try:
-                for attachment in payload.get("attachments") or []:
-                    downloaded.append(self.download_attachment(attachment))
+                attachments = payload.get("attachments") or []
+                if len(attachments) == 1:
+                    downloaded.append(self.download_attachment(attachments[0]))
+                elif attachments:
+                    with concurrent.futures.ThreadPoolExecutor(min(len(attachments), PARALLEL_FETCHES)) as pool:
+                        transfers = [pool.submit(self.download_attachment, item) for item in attachments]
+                    # Collect successes in selection order for dispatch or cleanup after a partial failure.
+                    downloaded.extend(job.result() for job in transfers if job.exception() is None)
+                    if len(downloaded) != len(attachments):
+                        raise RuntimeError("attachment_download_failed")
             except Exception:
                 result = {"ok": False, "retryable": True, "dispatched": False, "error": "attachment_download_failed"}
             else:
@@ -1199,7 +1207,7 @@ class Relay:
             raise RuntimeError("invalid_attachment")
         folder = os.path.join(self.media_directory, "outgoing")
         os.makedirs(folder, mode=0o700, exist_ok=True)
-        path = os.path.join(folder, sha256 + "-" + str(int(time.time() * 1000)))
+        path = os.path.join(folder, uuid.uuid4().hex)
         headers = dict(self.headers(), Accept="*/*")
         request = urllib.request.Request(self.base + attachment["downloadPath"], headers=headers, method="GET")
         digest = hashlib.sha256()
