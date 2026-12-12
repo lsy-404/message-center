@@ -12,7 +12,14 @@ async function main() {
       { id: 'qq-account-1', kind: 'im', channelLabel: 'QQ', accountLabel: 'QQ 主账号', displayName: 'QQ', mode: 'cloud', state: 'online', capabilities: ['receive_text'] },
       { id: 'qq-account-2', kind: 'im', channelLabel: 'QQ', accountLabel: 'QQ 工作账号', displayName: 'QQ', mode: 'cloud', state: 'online', capabilities: ['receive_text'] },
       { id: 'wechat-account', kind: 'im', channelLabel: '微信', accountLabel: '微信账号', displayName: '微信', mode: 'cloud', state: 'online', capabilities: ['receive_text'] },
-    ]
+    ].map((connector) => ({
+      ...connector,
+      native: false,
+      nativeDesktop: null,
+      agentAccess: 'none',
+      providerSend: 'deny',
+      filter: { enabled: false, linkDrop: false, spamKeywords: false, alwaysQuiet: false, customRules: [], allowlist: [] },
+    }))
     const conversations = connectors.map((connector, index) => ({
       id: `conv-${index + 1}`,
       connectorId: connector.id,
@@ -31,6 +38,10 @@ async function main() {
       selectedConversationId: 'conv-1',
       connectors,
       conversations,
+      contacts: [],
+      members: [],
+      filteredCount: 0,
+      hasMoreMessages: false,
       messages: [
         { id: 'image-message', direction: 'inbound', senderName: '林女士', senderAvatarPath: '/avatars/lin-v1.svg', body: '描述\n[图片]\n后续文字\n[图片]\n教程里写[图片]作为占位', contentType: 'text', occurredAt: new Date().toISOString(), attachments: [
           { id: 'image-loaded', fileName: 'image-loaded.gif', mimeType: 'image/gif', downloadable: true },
@@ -63,6 +74,12 @@ async function main() {
       }
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(response) })
     })
+    await page.route('**/api/mail/settings', (route) => route.fulfill({
+      status: 200, contentType: 'application/json', body: JSON.stringify({ imageMode: 'prefetch', imageRegion: 'auto', imageRegions: [{ value: 'auto', label: '自动' }] }),
+    }))
+    await page.route('**/api/mail/accounts', (route) => route.fulfill({
+      status: 200, contentType: 'application/json', body: JSON.stringify({ providers: { gmail: false, outlook: false }, accounts: [], routingAddresses: [] }),
+    }))
     await page.route('**/api/files/image-loaded', (route) => route.fulfill({
       status: 200,
       contentType: 'image/svg+xml',
@@ -82,7 +99,7 @@ async function main() {
         : '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#5a82c8"/></svg>',
     }))
     const baseUrl = process.env.UI_TEST_URL || 'http://127.0.0.1:5173'
-    await page.goto(`${baseUrl}/`, { waitUntil: 'networkidle' })
+    await page.goto(`${baseUrl}/?conversation=conv-1`, { waitUntil: 'networkidle' })
 
     const queuedRow = page.locator('.message-row[data-message-id="pending-message"]')
     assert.equal(await queuedRow.locator('.message-delivery-state').textContent(), '等待发送', 'queued outbound message is not presented as sent')
@@ -99,10 +116,10 @@ async function main() {
     assert.equal(await page.locator('.message-row[data-message-id="inbound-state-message"] .message-ai-read').textContent(), 'AI 已读')
     const unreadRow = page.locator('.message-row[data-message-id="agent-unread-message"]')
     assert.equal(await unreadRow.getAttribute('data-ai-read'), 'false')
-    assert.equal(await unreadRow.locator('.message-ai-read').textContent(), 'AI 未读')
+    assert.equal(await unreadRow.locator('.message-ai-read').count(), 0)
     assert.equal(await page.locator('.message-row[data-message-id="agent-message"] .message-ai-read').count(), 0, 'outbound messages do not show an AI read marker')
     assert.equal(await page.locator('.message-row[data-message-id="text-message"] .message-ai-read').count(), 0, 'messages outside the agent queue show no AI read marker')
-    assert.match(await page.locator('.ai-unread-chip').textContent(), /AI 未读\s*1/)
+    assert.equal(await page.locator('.ai-unread-chip').count(), 0)
     assert.equal(await unreadRow.locator('.block-quote .quote-author').textContent(), '李四')
     assert.equal(await unreadRow.locator('.block-quote .quote-text').textContent(), '原文')
     assert.equal(await unreadRow.locator('.block-text').textContent(), '回复内容')
@@ -133,10 +150,11 @@ async function main() {
     assert.equal(await page.locator('.top-bar > .nav-item').count(), 1, 'one management entry')
     assert.equal(await page.locator('.top-bar').evaluate((element) => element.textContent.includes('qq-account-1')), false, 'connector IDs stay out of navigation')
 
+    await page.getByRole('button', { name: '返回收件箱' }).click()
     await page.getByRole('button', { name: '刷新' }).click()
+    await page.locator('.conversation-row').first().click()
     await page.waitForFunction(() => document.querySelector('.message-row[data-message-id="pending-message"] .message-delivery-state')?.textContent === '已发送')
     await page.waitForFunction(() => document.querySelector('.message-row[data-message-id="image-message"] .message-avatar img')?.dataset.avatarPath === '/avatars/lin-v2.svg')
-    await page.locator('.conversation-row').first().click()
     await page.locator('img.attachment-image').evaluateAll((images) => images.forEach((image) => { image.loading = 'eager' }))
     assert.ok(inboxRequestCount > 1, 'a refresh returned the updated sender avatar path')
     const aliceRow = page.locator('.message-row').filter({ hasText: '教程里写' })
@@ -176,8 +194,9 @@ async function main() {
     const stickerRow = page.locator('.message-row[data-message-id="sticker-message"]')
     const stickerImage = stickerRow.locator('.attachment-image-sticker')
     assert.equal(await stickerImage.getAttribute('alt'), 'QQ 表情', 'sticker image hides the native asset label')
-    assert.equal(await stickerImage.evaluate((image) => getComputedStyle(image).maxWidth), '160px', 'sticker display size is capped independently of its 40 MiB byte size')
-    assert.equal(await stickerImage.evaluate((image) => image.getBoundingClientRect().height <= 160), true)
+    const { width, height } = await stickerImage.boundingBox()
+    assert.ok(width > 0 && width <= 160, 'sticker display size is capped independently of its 40 MiB byte size')
+    assert.ok(height > 0 && height <= 160)
     assert.equal(await stickerRow.locator('.attachment').textContent().then((text) => text.includes('private-sticker-name')), false)
     assert.equal(await stickerRow.locator('.block-media').count(), 0, 'loaded sticker does not leak a duplicate media label')
     assert.equal(await page.locator('.message-row[data-message-id="expired-reply-message"] [data-block="reply-quote"]').count(), 1)
@@ -189,7 +208,7 @@ async function main() {
     assert.equal(await expiredReply.textContent().then((text) => text.includes('stale private quote')), false)
     assert.equal(await page.locator('.attachment-button input').isDisabled(), true, 'text-only QQ capability keeps file sending disabled')
     const bodyBlocks = (row) => row.locator('.message-bubble > :not(.attachment)').evaluateAll((items) => items.map((item) =>
-      item.classList.contains('block-media') ? `[media:${item.textContent}]` : item.textContent))
+      item.classList.contains('block-media') ? `[media:${item.textContent.trim()}]` : item.textContent))
     assert.deepEqual(await bodyBlocks(aliceRow), ['描述\n后续文字', '[media:图片]', '教程里写[图片]作为占位'], 'hide one standalone marker only after one image loads; keep the failed and literal markers')
     assert.deepEqual(await bodyBlocks(page.locator('.message-row').nth(1)), ['[media:图片]'], 'keep marker when there is no image attachment')
     assert.deepEqual(await bodyBlocks(page.locator('.message-row').nth(2)), ['[media:图片]'], 'keep marker for a pending image')
@@ -204,8 +223,10 @@ async function main() {
     assert.equal(await page.locator('.conversation-row').count(), 3, 'all filter restores every conversation')
 
     await page.getByRole('button', { name: '接入管理' }).click()
+    await page.locator('.instance-card').last().waitFor()
     assert.equal(await page.locator('.instance-card').count(), 3, 'management shows each account')
     await page.locator('.instance-card').filter({ hasText: 'QQ 工作账号' }).getByRole('button', { name: '查看此账号会话' }).click()
+    await page.locator('.conversation-row').first().waitFor()
     assert.equal(await page.locator('.conversation-row').count(), 1, 'account selection filters conversations')
     assert.equal(await page.locator('.conversation-row').textContent().then((text) => text.includes('会话 2')), true)
     assert.equal(await page.locator('.top-bar').evaluate((element) => element.textContent.includes('qq-account-2')), false, 'connector IDs stay out of navigation after account selection')
