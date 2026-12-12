@@ -61,6 +61,7 @@ OUTGOING_KEEP_S = 24 * 3600
 FILE_SEND_WAIT_S = 90
 CONFIG_PATH = os.path.splitext(os.path.abspath(__file__))[0] + ".json"
 QQ_STORE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qq_store.py")
+QQ_CHAT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qq_chat.py")
 WECHAT_STORE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wechat_store.py")
 STATE_BASE = os.path.splitext(os.path.abspath(__file__))[0]
 
@@ -305,6 +306,23 @@ class Desktop:
     def pointer(self, *arguments):
         """The image's mc-input executor: moves the pointer along a human-like path before it clicks or scrolls."""
         return self.exec("mc-input", *[str(int(a)) if isinstance(a, (int, float)) else a for a in arguments])
+
+    def qq_chat(self, window_id):
+        """Read a plain QQ composer only in the focused desktop window."""
+        env = self.call("/desktop")
+        window = next((w for w in env["windows"] if w["id"] == window_id), None)
+        if not window or env.get("focus") != window_id or window.get("app_id") != APPS["qq"]["app_id"]:
+            raise AdapterError("window_not_focused")
+        if not window.get("pid"):
+            return {}
+        try:
+            with open(QQ_CHAT, "rb") as script:
+                result = subprocess.run([self.docker, "exec", "-i", "-u", "ubuntu", self.name, "env", "DISPLAY=:20",
+                                         "python3", "-", str(window["pid"])], stdin=script, capture_output=True,
+                                        timeout=INPUT_TIMEOUT, check=True)
+            return json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise AdapterError("desktop_unreachable")
 
     def control(self, window_id, pattern):
         return control_in(self.tree(window_id), pattern)
@@ -709,7 +727,7 @@ def check_account(desktop, driver, request):
         raise AdapterError("account_mismatch")
 
 
-def open_client(desktop, driver, target=None):
+def open_client(desktop, driver, target=None, compact=False):
     """Keep a verified foreground conversation in place. Otherwise locate the main chat list."""
     app = APPS[driver]
 
@@ -718,16 +736,21 @@ def open_client(desktop, driver, target=None):
                 if w.get("app_id") == app["app_id"] and w.get("type") == "normal" and w.get("mapped")]
 
     def main_window(windows):
-        windows.sort(key=lambda w: -(w["rect"][2] * w["rect"][3]))
+        windows.sort(key=lambda w: (not (target and w.get("focused")), -(w["rect"][2] * w["rect"][3])))
         for window in windows:
             window_id = int(window["id"])
+            if compact and window.get("focused") and not window.get("minimized"):
+                chat = desktop.qq_chat(window_id)
+                field, draft = chat_input(driver, chat, target)
+                if field and not draft:
+                    return window_id, chat
             tree = desktop.tree(window_id)
             if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
                 raise AdapterError("client_signed_out")
             if target and window.get("focused") and not window.get("minimized") and chat_input(driver, tree, target)[0]:
                 return window_id, tree
             if main_rows(driver, tree) is None and not in_folder(driver, tree):
-                tab = desktop.control(window_id, r'toggle button "消息' if driver == "qq" else r'button "(WeChat|微信)"')
+                tab = control_in(tree, r'toggle button "消息' if driver == "qq" else r'button "(WeChat|微信)"')
                 if not tab:
                     continue
                 desktop.press(tab)
@@ -1467,6 +1490,12 @@ def message_tail(driver, tree):
     return leaves[-16:]
 
 
+def visible_copies(driver, tree, text):
+    tail = message_tail(driver, tree)
+    values = tail if driver == "wechat" else (value for role, value in tail if role == "static")
+    return sum(collapse(value) == text for value in values)
+
+
 def file_landed(driver, tail, before, attachment, as_image):
     if tail == before or not tail:
         return False
@@ -1631,7 +1660,8 @@ def deliver(request, config, held):
         name = target["name"]
         staged = outgoing_files(entry, attachments, request.get("commandId")) if attachments else []
         check_account(desktop, driver, request)
-        window_id, tree = open_client(desktop, driver, name)
+        compact = driver == "qq" and not staged and not mentions
+        window_id, tree = open_client(desktop, driver, name, compact=compact)
         desktop.activate(window_id)
         tree = open_conversation(desktop, driver, window_id, tree, name, bool(target.get("folder")))
         node, draft = chat_input(driver, tree, name)
@@ -1672,26 +1702,47 @@ def deliver(request, config, held):
             return {"ok": True, "receipt": "{}:{}:{}".format(conversation, digest(json.dumps(
                 [a["fileName"] for a in attachments], ensure_ascii=False)), now)}
         before_text, before_count = last_message(driver, tree)
+        expected = collapse(body)
+        identical = collapse(before_text) == expected
+        copies = visible_copies(driver, tree, expected) if identical else 0
+
+        def clear_partial():
+            if desktop.call("/desktop").get("focus") != window_id:
+                return
+            field, value = chat_input(driver, desktop.tree(window_id), name)
+            if not field or not field.get("states", {}).get("focused") or not collapse(value):
+                return
+            if expected.startswith(collapse(value)) or (mentions and
+                    without_mentions(body, mentions).startswith(without_mentions(value, mentions))):
+                clear_input(desktop)
+
         try:
             type_text(desktop, driver, window_id, tree, name, body, mentions)
         except AdapterError:
-            clear_input(desktop)
+            clear_partial()
             raise
         wanted = sum(1 for is_mention, _ in mention_parts(body, mentions) if is_mention)
 
+        def current_chat():
+            if compact:
+                chat = desktop.qq_chat(window_id)
+                if chat_input(driver, chat, name)[0]:
+                    return chat
+            return desktop.tree(window_id)
+
         def typed_in():
-            current = desktop.tree(window_id)
+            current = current_chat()
             node, typed = chat_input(driver, current, name)
             if node is None:
                 return None
             if not mentions:
-                return current if collapse(typed) == collapse(body) else None
+                return current if collapse(typed) == expected else None
             pills = typed.count("\ufffc") + sum(typed.count("@" + m) for m in mentions)
             return current if pills >= wanted and without_mentions(typed, mentions) == without_mentions(body, mentions) \
                 else None
-        tree = wait_for(typed_in, 2, every=0.1)
+        tree = typed_in() or wait_for(typed_in, 2, every=0.1)
         if not tree:
-            clear_input(desktop)
+            clear_partial()
             return refused("input_mismatch")
     except AdapterError as error:
         return refused(str(error))
@@ -1705,21 +1756,23 @@ def deliver(request, config, held):
         elif driver == "wechat" and desktop.call("/desktop").get("focus") == window_id:
             desktop.key("Return")
         else:
+            clear_partial()
             return refused("send_control_missing")
         deadline = time.time() + 5
         while time.time() < deadline:
-            time.sleep(0.1)
-            tree = desktop.tree(window_id)
+            tree = current_chat()
             node, remaining = chat_input(driver, tree, name)
             last, count = last_message(driver, tree)
-            fresh = collapse(before_text) != collapse(body) or count != before_count
-            landed = collapse(last) == collapse(body) or (
+            # A virtualized list can drop an older row as a second identical message appears.
+            fresh = not identical or count != before_count or visible_copies(driver, tree, expected) > copies
+            landed = collapse(last) == expected or (
                 mentions and count != before_count and without_mentions(last, mentions) == without_mentions(body, mentions))
             if node is not None and not collapse(remaining) and landed and fresh:
                 now = int(time.time() * 1000)
-                state["recent"].setdefault(conversation, []).append({"t": digest(collapse(body)), "at": now})
+                state["recent"].setdefault(conversation, []).append({"t": digest(expected), "at": now})
                 save_state(state)
                 return {"ok": True, "receipt": "{}:{}:{}".format(conversation, digest(body), now)}
+            time.sleep(0.1)
     except AdapterError as error:
         print(str(error), file=sys.stderr)
     return {"ok": False, "error": "send_unverified"}

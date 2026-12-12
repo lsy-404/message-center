@@ -2871,13 +2871,14 @@ async function queueOutbound(env, input, retryDepth = 0) {
     to: String(input.mailTo || ""),
     subject: String(input.mailSubject || ""),
   };
-  const requestFingerprint = await sha256Hex(ENCODER.encode(JSON.stringify({
+  const requestFingerprint = attachmentIds.length ? await sha256Hex(ENCODER.encode(JSON.stringify({
     idempotencyKey: input.idempotencyKey,
     userId: input.userId,
     conversationId: input.conversationId,
     body,
+    mentions,
     attachmentIds,
-  })));
+  }))) : null;
   const readExisting = async () => {
     const row = await env.DB.prepare(`
       SELECT id, message_id, state, conversation_id, payload_json, created_by, result_json
@@ -2889,6 +2890,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
       ? payload.attachments.map((file) => String(file?.id || "")) : [];
     if (row.created_by !== input.userId || row.conversation_id !== input.conversationId ||
         String(payload.body || "") !== body ||
+        JSON.stringify(payload.mentions || []) !== JSON.stringify(mentions) ||
         JSON.stringify(storedAttachmentIds) !== JSON.stringify(attachmentIds) ||
         JSON.stringify(payload.mailRequest || { replyToMessageId: "", fromAddress: "", to: "", subject: "" }) !== JSON.stringify(mailRequest)) {
       throw new Error("idempotency_key_conflict");
@@ -3117,21 +3119,23 @@ async function queueOutbound(env, input, retryDepth = 0) {
     if (concurrent) return concurrent;
     throw error;
   }
-  const wake = emailDelivery ? Promise.resolve() : signalCommand(env, conversation.connector_id, true);
-  try {
-    await audit(env, input.userId, "outbound_queued", messageId, { commandId, connectorId: conversation.connector_id });
-  } catch (error) {
+  const recorded = audit(env, input.userId, "outbound_queued", messageId, {
+    commandId, connectorId: conversation.connector_id,
+  }).catch((error) => {
     console.error(JSON.stringify({ event: "audit_write_failed", action: "outbound_queued",
       message: error instanceof Error ? error.message : String(error) }));
-  }
+  });
   if (emailDelivery) {
+    await recorded;
     return deliverEmail(env, emailDelivery, { messageId, commandId, body });
   }
-  await wake;
+  const announced = Promise.all([signalCommand(env, conversation.connector_id, true), recorded]);
+  if (typeof input.ctx?.waitUntil === "function") input.ctx.waitUntil(announced);
+  else await announced;
   return { messageId, commandId, state: "pending" };
 }
 
-async function sendHumanMessage(request, env, identity) {
+async function sendHumanMessage(request, env, identity, ctx) {
   const body = await readJson(request, 64 * 1024);
   const conversationId = String(body.conversationId || "");
   const idempotencyKey = String(body.clientRequestId || request.headers.get("idempotency-key") || "");
@@ -3140,7 +3144,7 @@ async function sendHumanMessage(request, env, identity) {
     throw new Error("invalid_send_request");
   }
   const result = await queueOutbound(env, {
-    conversationId, body: String(body.body || ""), attachmentIds, mentions: body.mentions,
+    ctx, conversationId, body: String(body.body || ""), attachmentIds, mentions: body.mentions,
     userId: identity.id, userName: identity.name, idempotencyKey,
     replyToMessageId: body.replyToMessageId, fromAddress: body.fromAddress, mailTo: body.mailTo, mailSubject: body.mailSubject,
   });
@@ -3370,7 +3374,7 @@ async function leaseCommands(request, env, url) {
   const kind = url.searchParams.get("kind") === "fetch_media" ? "fetch_media" : "";
   const sending = url.searchParams.get("outbound") === "1";
   const background = kind === "fetch_media" && url.searchParams.get("background") === "1";
-  if (!validId(connectorId) || !await connectorRow(env, connectorId)) throw new Error("connector_not_found");
+  if (!validId(connectorId)) throw new Error("connector_not_found");
   const leaseToken = crypto.randomUUID();
   const stamp = now();
   // Device operations are serialized and a two-profile discovery pass can take several minutes.
@@ -3379,13 +3383,15 @@ async function leaseCommands(request, env, url) {
   const result = await env.DB.prepare(`
     UPDATE commands SET state = 'leased', lease_token = ?, lease_expires_at = ?, attempts = attempts + 1
     WHERE id IN (
-      SELECT id FROM commands WHERE connector_id = ? AND (? = '' OR kind = ?)
+      SELECT id FROM commands WHERE connector_id = (SELECT id FROM connector_instances WHERE id = ?)
+      AND (? = '' OR kind = ?)
       ${sending ? "AND kind != 'fetch_media'" : ""}
       ${background ? "AND json_extract(payload_json, '$.open') = 0" : ""}
       AND (state = 'pending' OR (state = 'leased' AND lease_expires_at < ?))
       ORDER BY CASE WHEN kind = 'fetch_media' THEN 1 ELSE 0 END, created_at ASC, id ASC LIMIT ?
     ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at, created_at
   `).bind(leaseToken, leaseExpiresAt, connectorId, kind, kind, stamp, limit).all();
+  if (!result.results?.length && !await connectorRow(env, connectorId)) throw new Error("connector_not_found");
   const commands = (result.results || []).sort((a, b) =>
     Number(a.kind === "fetch_media") - Number(b.kind === "fetch_media") ||
     a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
@@ -5153,7 +5159,7 @@ export default {
       if (url.pathname === "/api/files" && request.method === "POST") return await stageHumanFile(request, env, identity);
       const stagedFile = url.pathname.match(/^\/api\/files\/([a-zA-Z0-9._:-]+)$/);
       if (stagedFile && request.method === "DELETE") return await discardHumanFile(env, ctx, identity, stagedFile[1]);
-      if (url.pathname === "/api/messages/send" && request.method === "POST") return await sendHumanMessage(request, env, identity);
+      if (url.pathname === "/api/messages/send" && request.method === "POST") return await sendHumanMessage(request, env, identity, ctx);
       const retryRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/retry$/);
       if (retryRoute && request.method === "POST") return await retryHumanSend(env, identity, retryRoute[1]);
       const recallRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/recall$/);
