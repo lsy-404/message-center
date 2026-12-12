@@ -22,6 +22,7 @@ import {
   type MailUndoEvent,
 } from '@platform-kit/mail'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { appPath } from '../base'
 import { accountAddresses, type Api, type MailAccounts } from './accounts'
 import { mailErrorText } from './errors'
 import { createMailSource, type MailReplyTarget } from './source'
@@ -32,10 +33,12 @@ const props = defineProps<{
   api: Api
   accounts: MailAccounts
   conversations: readonly MailConversation[]
+  standalone: boolean
 }>()
 
 const emit = defineEmits<{
   notify: [text: string]
+  notifications: []
   changed: []
 }>()
 
@@ -104,7 +107,7 @@ const source: MailDataSource = {
 const folderId = ref('inbox')
 const searchText = ref('')
 const query = ref('')
-const activeId = ref<string | null>(null)
+const activeId = ref<string | null>(props.standalone ? new URLSearchParams(location.search).get('mailMessage') : null)
 const workspace = ref<InstanceType<typeof MailWorkspace> | null>(null)
 const searchForm = ref<HTMLFormElement | null>(null)
 
@@ -215,9 +218,18 @@ function sent() {
   finish()
 }
 
+function openMessage(id: string | null) {
+  activeId.value = id
+  if (!props.standalone) return
+  const url = new URL(location.href)
+  if (id) url.searchParams.set('mailMessage', id)
+  else url.searchParams.delete('mailMessage')
+  window.history.replaceState(window.history.state, '', url)
+}
+
 function go(id: string) {
   folderId.value = id
-  activeId.value = null
+  openMessage(null)
 }
 
 function goRole(role: string) {
@@ -226,7 +238,7 @@ function goRole(role: string) {
 
 function search() {
   query.value = searchText.value.trim()
-  activeId.value = null
+  openMessage(null)
 }
 
 function focusSearch() {
@@ -261,6 +273,12 @@ function undoable(event: MailUndoEvent) {
       <FluentButton class="mail-compose" tone="primary" type="button" @click="begin({ mode: 'new', source: null })">
         <MailIcon name="compose" :size="18" />写邮件
       </FluentButton>
+      <a v-if="!standalone" :href="appPath('/mail')" target="_top" class="mail-folder">
+        打开邮箱应用
+      </a>
+      <button type="button" class="mail-folder" @click="emit('notifications')">
+        通知
+      </button>
       <nav class="mail-folders">
         <button
           v-for="folder in folders"
@@ -298,7 +316,7 @@ function undoable(event: MailUndoEvent) {
           :remote-image-url="remoteImageUrl"
           :remote-images="(message: MailMessage) => mail.imagesShown(message.id)"
           @update:image-region="chooseImageRegion"
-          @open="(id) => (activeId = id)"
+          @open="openMessage"
           @go="goRole"
           @compose="compose"
           @open-draft="openDraft"
@@ -370,6 +388,8 @@ function undoable(event: MailUndoEvent) {
   color: var(--fluent-text);
   cursor: pointer;
   text-align: left;
+  text-decoration: none;
+  white-space: nowrap;
 }
 .mail-folder:hover { background: var(--fluent-control-hover); }
 .mail-folder.active { background: var(--fluent-selection); font-weight: 600; }

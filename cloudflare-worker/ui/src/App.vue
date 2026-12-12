@@ -204,7 +204,9 @@ type AvatarRetryState = {
 
 const emptySnapshot = (): Snapshot => ({ connectors: [], conversations: [], contacts: [], messages: [], hasMoreMessages: false, members: [], selectedConversationId: null, filteredCount: 0 })
 const snapshot = ref<Snapshot>(emptySnapshot())
-const initialConversationId = new URLSearchParams(window.location.search).get('conversation') || ''
+const initialParams = new URLSearchParams(window.location.search)
+const initialConversationId = initialParams.get('conversation') || ''
+const standaloneMail = window.location.pathname === appPath('/mail')
 const selectedId = ref(initialConversationId)
 const selectedContactId = ref('')
 const activeFilter = ref('all')
@@ -218,7 +220,7 @@ const conversationPage = ref(0)
 const conversationListElement = ref<HTMLElement | null>(null)
 const showInstances = ref(false)
 const showFiltered = ref(false)
-const showMail = ref(false)
+const showMail = ref(standaloneMail)
 const filteredMessages = ref<FilteredMessage[]>([])
 const filteredLoading = ref(false)
 const filterDrafts = ref<Record<string, FilterDraft>>({})
@@ -884,7 +886,9 @@ async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Pro
     return api<T>(path, options, attempt + 1)
   }
   if (response.status === 401) {
-    window.top!.location.replace(appPath('/login'))
+    const login = new URL(appPath('/login'), window.location.origin)
+    if (standaloneMail) login.searchParams.set('next', window.location.pathname + window.location.search)
+    window.top!.location.replace(login.href)
     throw new Error('access_required')
   }
   if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`)
@@ -1340,7 +1344,6 @@ function applyConversationSelection(conversations: Conversation[]) {
 function showConnectorManagement() {
   showInstances.value = true
   showFiltered.value = false
-  showMail.value = false
   mobileThread.value = false
 }
 
@@ -2829,12 +2832,12 @@ onUnmounted(() => {
           <span v-else-if="!filter.desktopKey" class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
         </button>
         <button
-          v-if="mailAvailable"
+          v-if="mailAvailable || standaloneMail"
           class="nav-item"
-          :class="{ active: showMail }"
+          :class="{ active: showMail && !showInstances }"
           type="button"
           title="邮件"
-          :aria-current="showMail ? 'page' : undefined"
+          :aria-current="showMail && !showInstances ? 'page' : undefined"
           data-channel="邮件"
           :data-unread-count="mailUnread"
           @click="showMailView"
@@ -3606,10 +3609,13 @@ onUnmounted(() => {
 
     <MailView
       v-if="showMail"
+      v-show="!showInstances"
       class="mail-pane"
       :api="api"
       :accounts="mail"
       :conversations="mailConversations"
+      :standalone="standaloneMail"
+      @notifications="showConnectorManagement"
       @notify="notify"
       @changed="refreshLoop?.wake()"
     />
@@ -3663,7 +3669,7 @@ onUnmounted(() => {
         <p v-else-if="!pushSupported">当前浏览器不支持推送通知。</p>
         <template v-else>
           <p>
-            {{ pushEnabled ? '本设备已开启，私聊和被提及的群聊消息会推送到这里。' : '本设备未开启。' }}
+            {{ pushEnabled ? '本设备已开启，新邮件、私聊和被提及的群聊消息会推送到这里。' : '本设备未开启。' }}
             <span v-if="pushDevices.length">已登记 {{ pushDevices.length }} 台设备：{{ pushDevices.map((device) => device.label).join('、') }}。</span>
           </p>
           <div class="push-actions">

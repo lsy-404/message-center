@@ -7,6 +7,7 @@ export default defineConfig({
   build: {
     target: 'safari15',
     outDir: 'dist',
+    rollupOptions: { input: ['index.html', 'mail.html'] },
     emptyOutDir: true,
     sourcemap: false,
   },

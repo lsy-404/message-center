@@ -76,7 +76,7 @@ export async function notifyInbound(env, messageIds) {
   if (!any) return;
   for (const messageId of messageIds) {
     const row = await env.DB.prepare(`
-      SELECT m.sender_name, m.body, m.queue_class, m.direction, m.metadata_json, c.id AS conversation_id,
+      SELECT m.sender_name, m.body, m.queue_class, m.direction, m.metadata_json, k.kind, c.id AS conversation_id,
         COALESCE(ct.display_name, p.display_name, c.title) AS title, COALESCE(p.is_muted, 0) OR COALESCE(p.placement, '') IN ('folded', 'message_box')
           OR COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) = 1 AS muted
       FROM messages m JOIN conversations c ON c.id = m.conversation_id
@@ -100,6 +100,16 @@ export async function notifyInbound(env, messageIds) {
       WHERE push_conversation_state.last_notified_at <= ?
     `).bind(row.conversation_id, stamp, cutoff).run();
     if (!claimed.meta?.changes) continue;
+
+    if (row.kind === "email") {
+      await deliverPush(env, {
+        title: String(row.sender_name || "邮件").slice(0, 100),
+        body: previewText(row.body),
+        tag: `mail:${messageId}`,
+        mailMessageId: messageId,
+      });
+      continue;
+    }
 
     const sender = String(row.sender_name || "");
     const preview = previewText(row.body);

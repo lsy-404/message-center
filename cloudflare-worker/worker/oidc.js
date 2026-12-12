@@ -14,7 +14,7 @@ import {
   tokenIntrospection,
   tokenRevocation,
 } from "openid-client";
-import { BASE_PATH } from "./base-path.js";
+import { BASE_PATH, readMailLoginTarget } from "./base-path.js";
 import { EncryptJWT, createRemoteJWKSet, jwtDecrypt, jwtVerify } from "jose";
 
 const FLOW_COOKIE = "__Host-message_oidc_flow";
@@ -224,7 +224,8 @@ export async function beginOidcLogin(request, env) {
       code_challenge: challenge,
       code_challenge_method: "S256",
     });
-    flowCookie = await seal({ state, nonce, verifier }, cfg.sessionSecret);
+    const next = readMailLoginTarget(new URL(request.url));
+    flowCookie = await seal({ state, nonce, verifier, next }, cfg.sessionSecret);
     return new Response(null, {
       status: 302,
       headers: {
@@ -282,7 +283,7 @@ export async function completeOidcLogin(request, env) {
     await env.DB.prepare(`INSERT INTO oidc_sessions (session_hash, subject, token_envelope, expires_at, refresh_owner, refresh_until, created_at)
       VALUES (?, ?, ?, ?, NULL, NULL, ?)`)
       .bind(sessionHash, payload.sub, envelope, new Date(expiresAt).toISOString(), new Date().toISOString()).run();
-    const headers = new Headers({ location: `${BASE_PATH}/app`, "cache-control": "no-store" });
+    const headers = new Headers({ location: flow.next || `${BASE_PATH}/app`, "cache-control": "no-store" });
     headers.append("set-cookie", clearCookie(FLOW_COOKIE));
     headers.append("set-cookie", setCookie(SESSION_COOKIE, opaqueId, SESSION_SECONDS));
     return new Response(null, {

@@ -81,9 +81,9 @@
 
 ## 手机通知（PWA + Web Push）
 
-- 网页可安装为 PWA（`manifest.webmanifest`，Service Worker `/messages/sw.js`（作用域 `/messages/`），仅处理 `push` 与 `notificationclick`，不缓存任何数据）。这几个静态文件与图标无需登录即可读取，其余路径照常要求管理员登录；iPhone 需 iOS 16.4+，并先“添加到主屏幕”后从图标打开。
+- 消息中心和邮箱可独立安装为 PWA。邮件视图通过“打开邮箱应用”进入 `/messages/mail`，使用 `mail.webmanifest`，两个应用共用作用域为 `/messages/` 的 Service Worker。Service Worker 缓存带构建哈希的 JS 和 CSS，邮件正文与列表由邮件组件在当前页面内存中短期复用。清单、Service Worker 和图标无需登录即可读取，邮箱与数据接口要求管理员登录。iPhone 上接收通知需要 iOS 16.4+，先“添加到主屏幕”并从图标打开，然后在接入管理中启用通知。
 - 在“接入管理”页顶部的“手机通知”中开启、关闭或发送测试通知。订阅保存在 `push_subscriptions`；推送服务返回 404/410 时自动删除。接口：`GET /api/push/public-key`、`GET|POST|DELETE /api/push/subscriptions`、`POST /api/push/test`。
-- 触发：新入库、未被过滤（`queue_class = 'immediate'`）、会话未免打扰的入站消息，且为私聊或触发方式为 `mention` 的群聊；邮件按私聊处理。同一会话 60 秒内至多推送一次（`push_conversation_state`），经 `ctx.waitUntil` 发送，失败只记日志。
+- 触发：新入库、未被过滤（`queue_class = 'immediate'`）、会话未免打扰的入站消息，且为私聊或触发方式为 `mention` 的群聊。同一会话 60 秒内至多推送一次（`push_conversation_state`）。邮件通知点击后打开该封邮件。通知经 `ctx.waitUntil` 发送，失败只记日志。
 - 发送使用 `@pushforge/builder`（VAPID + aes128gcm，Web Crypto）。生成密钥：`pnpm exec pushforge vapid`；公钥写入 secret `VAPID_PUBLIC_KEY`，私钥 JWK（一行 JSON）写入 secret `VAPID_PRIVATE_KEY`；可选 var `VAPID_SUBJECT`（`mailto:` 或站点 URL，写在私有 `wrangler.local.jsonc`）缺省为站点源。
 
 详细协议见 [CONNECTOR_PROTOCOL.md](./CONNECTOR_PROTOCOL.md)。
@@ -168,4 +168,4 @@ node ../test/worker-smoke.test.mjs
 pnpm dlx wrangler deploy --dry-run
 ```
 
-生产部署时，已有业务 schema 仍须按“远程备份并核对 pending migration → 远程应用 `migrations/`”顺序更新。`oidc_sessions` 是 `worker/schema.sql` 中的幂等建表项，不新增 migration；在部署依赖该表的 Worker 前，使用上面的 `wrangler d1 execute` 命令直接应用 schema。确认业务 migrations 和 OIDC 表均已生效后再运行 `wrangler deploy`。前端以 `@platform-kit/fluent` 的 Fluent Theme、颜色令牌和 Vue 控件为视觉基础；第三方许可与归属说明随 Worker 提供于 `/vendor/fluent/`。邮件视图依赖的 `@platform-kit/mail` 不公开发布，构建前需把它的打包文件放到 `ui/vendor/platform-kit-mail-0.2.60.tgz`（在组件源码目录执行 `pnpm pack` 生成），该目录不纳入版本库。UI 保持原生滚动与轻量卡片布局，避免大面积模糊效果以照顾旧款 iPad。
+生产部署时，已有业务 schema 仍须按“远程备份并核对 pending migration → 远程应用 `migrations/`”顺序更新。`oidc_sessions` 是 `worker/schema.sql` 中的幂等建表项，不新增 migration；在部署依赖该表的 Worker 前，使用上面的 `wrangler d1 execute` 命令直接应用 schema。确认业务 migrations 和 OIDC 表均已生效后再运行 `wrangler deploy`。前端以 `@platform-kit/fluent` 的 Fluent Theme、颜色令牌和 Vue 控件为视觉基础；第三方许可与归属说明随 Worker 提供于 `/vendor/fluent/`。邮件视图依赖的 `@platform-kit/mail` 不公开发布，构建前需把它的打包文件放到 `ui/vendor/platform-kit-mail-0.2.61.tgz`（在组件源码目录执行 `pnpm pack` 生成），该目录不纳入版本库。UI 保持原生滚动与轻量卡片布局，避免大面积模糊效果以照顾旧款 iPad。

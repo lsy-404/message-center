@@ -1,5 +1,35 @@
+const staticCache = 'message-center-static-v1'
+const scope = new URL(self.registration.scope)
+
 self.addEventListener('install', () => self.skipWaiting())
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()))
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event
+  const url = new URL(request.url)
+  if (request.method !== 'GET' || url.origin !== scope.origin || url.search
+    || !url.pathname.startsWith(scope.pathname)
+    || !/^assets\/[\w.-]+-[\w-]{8}\.(js|css)$/.test(url.pathname.slice(scope.pathname.length))
+    || !['script', 'style'].includes(request.destination)) return
+  event.respondWith(readStaticAsset(event))
+})
+
+async function readStaticAsset(event) {
+  const { request } = event
+  const cache = await caches.open(staticCache).catch(() => null)
+  const cached = await cache?.match(request).catch(() => null)
+  if (cached) return cached
+  const response = await fetch(request)
+  if (cache && response.status === 200 && !response.redirected
+    && /(?:^|,\s*)immutable(?:,|$)/i.test(response.headers.get('cache-control') || '')) {
+    event.waitUntil((async () => {
+      await cache.put(request, response.clone())
+      const keys = await cache.keys()
+      await Promise.all(keys.slice(0, Math.max(keys.length - 64, 0)).map((key) => cache.delete(key)))
+    })().catch(() => {}))
+  }
+  return response
+}
 
 self.addEventListener('push', (event) => {
   let data = {}
@@ -7,16 +37,20 @@ self.addEventListener('push', (event) => {
   event.waitUntil(self.registration.showNotification(data.title || 'Message Center', {
     body: data.body || '',
     tag: data.tag || undefined,
-    renotify: Boolean(data.tag),
+    renotify: Boolean(data.tag) && !data.mailMessageId,
     icon: 'icon-192.png',
     badge: 'icon-192.png',
-    data: { conversationId: data.conversationId || null },
+    data: { conversationId: data.conversationId || null, mailMessageId: data.mailMessageId || null },
   }))
 })
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const conversationId = event.notification.data && event.notification.data.conversationId
+  const { conversationId, mailMessageId } = event.notification.data || {}
+  if (mailMessageId) {
+    event.waitUntil(openMail(mailMessageId))
+    return
+  }
   const query = conversationId ? `?conversation=${encodeURIComponent(conversationId)}` : ''
   const panel = new URL(`index.html${query}`, self.registration.scope).href
   const shell = new URL(`app${query}`, self.registration.scope).href
@@ -43,3 +77,18 @@ self.addEventListener('notificationclick', (event) => {
     await self.clients.openWindow(shell)
   })())
 })
+
+async function openMail(id) {
+  const target = new URL('mail', scope)
+  target.searchParams.set('mailMessage', id)
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+  const mail = windows.find((client) => client.frameType !== 'nested' && new URL(client.url).pathname === target.pathname)
+  if (mail && 'navigate' in mail) {
+    const navigated = await mail.navigate(target.href).catch(() => null)
+    if (navigated) {
+      await navigated.focus()
+      return
+    }
+  }
+  await self.clients.openWindow(target.href)
+}

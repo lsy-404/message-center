@@ -5,7 +5,7 @@ import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } f
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
-import { BASE_PATH } from "./base-path.js";
+import { BASE_PATH, loginTarget, readMailLoginTarget } from "./base-path.js";
 import { proxyMailImages } from "./mail-images.js";
 import { availableImageRegions, prefetchMailImages, serveMailImage } from "./mail-image-loader.js";
 import { readMailSettings, saveMailSettings } from "./mail-settings.js";
@@ -3898,6 +3898,7 @@ function runInBackground(ctx, promise) {
 const PUBLIC_PWA_FILES = new Map([
   ["/sw.js", "text/javascript; charset=utf-8"],
   ["/manifest.webmanifest", "application/manifest+json; charset=utf-8"],
+  ["/mail.webmanifest", "application/manifest+json; charset=utf-8"],
   ["/icon-192.png", "image/png"],
   ["/icon-512.png", "image/png"],
   ["/apple-touch-icon.png", "image/png"],
@@ -3985,7 +3986,7 @@ function authenticationResult(response) {
 
 function isHtmlNavigation(request, path) {
   return request.method === "GET" && request.headers.get("accept")?.includes("text/html") &&
-    new Set(["/", "/app", "/index.html", "/login"]).has(path);
+    new Set(["/", "/app", "/index.html", "/mail", "/login"]).has(path);
 }
 
 async function appAssetResponse(request, env, assetPath) {
@@ -4002,8 +4003,13 @@ async function appAssetResponse(request, env, assetPath) {
   const asset = await env.ASSETS.fetch(assetRequest);
   if (!asset.ok) return asset;
   const headers = new Headers(asset.headers);
-  headers.set("cache-control", "private, no-store, max-age=0, must-revalidate");
-  headers.set("expires", "0");
+  const html = assetPath === "/index.html" || assetPath === "/mail";
+  const hashedAsset = /^\/assets\/[\w.-]+-[\w-]{8}\.(js|css)$/.test(assetPath)
+    && !asset.redirected && !headers.has("set-cookie")
+    && /^(?:text\/(?:css|javascript)|application\/javascript)(?:;|$)/i.test(headers.get("content-type") || "");
+  headers.set("cache-control", hashedAsset ? "private, max-age=31536000, immutable" : "private, no-store, max-age=0, must-revalidate");
+  if (hashedAsset) headers.delete("expires");
+  else headers.set("expires", "0");
   headers.delete("etag");
   headers.delete("last-modified");
   headers.set("referrer-policy", "no-referrer");
@@ -4012,7 +4018,7 @@ async function appAssetResponse(request, env, assetPath) {
   headers.set("x-frame-options", assetPath === "/index.html" ? "SAMEORIGIN" : "DENY");
   headers.set("x-robots-tag", "noindex, nofollow");
   headers.set("cross-origin-resource-policy", "same-origin");
-  if (assetPath === "/index.html") {
+  if (html) {
     headers.set("content-security-policy",
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
       "media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; " +
@@ -4720,7 +4726,11 @@ export default {
         return json({ ok: true, service: "message-center", architecture: "cloudflare-worker", storage: ["D1", "R2"] });
       }
       if (url.pathname === "/login" && request.method === "GET") {
-        return await oidcIdentity(request, env, ctx) ? redirect("/app") : authenticationResult(await beginOidcLogin(request, env));
+        if (await oidcIdentity(request, env, ctx)) {
+          const destination = readMailLoginTarget(publicUrl);
+          return redirect(destination ? destination.slice(BASE_PATH.length) : "/app");
+        }
+        return authenticationResult(await beginOidcLogin(request, env));
       }
       if (url.pathname === "/signed-out" && request.method === "GET") return authenticationPage("已退出 Message Center。再次访问需要登录。");
       if (url.pathname === "/api/auth/callback" && request.method === "GET") return authenticationResult(await completeOidcLogin(request, env));
@@ -4776,7 +4786,7 @@ export default {
       if (url.pathname === GMAIL_PUSH_PATH && request.method === "POST") return await receiveGmailPush(request, env, ctx);
 
       const identity = await oidcIdentity(request, env, ctx);
-      if (!identity && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html") && request.method === "GET") return redirect("/login");
+      if (!identity && ["/", "/app", "/index.html", "/mail"].includes(url.pathname) && request.method === "GET") return redirect(loginTarget(publicUrl));
       if (!identity) return fail("access_required", 401, "Administrator sign-in is required at /login.");
       if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && !sameOrigin(request)) return fail("cross_origin_denied", 403);
       if (url.pathname === "/api/mail/accounts" && request.method === "GET") return json(await listMailAccounts(env, identity.id));
@@ -4827,6 +4837,9 @@ export default {
         return await openOwnerSignal(request, env);
       }
 
+      if (request.method === "GET" && url.pathname === "/mail") {
+        return await appAssetResponse(request, env, "/mail");
+      }
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html")) {
         return await appAssetResponse(request, env, "/index.html");
       }
@@ -4918,7 +4931,7 @@ export default {
         if (caught.clearSessionCookie) headers.set("set-cookie", clearOidcSessionCookie());
         if (isHtmlNavigation(request, url.pathname)) {
           if (caught.status < 500) {
-            headers.set("location", BASE_PATH + "/login");
+            headers.set("location", BASE_PATH + loginTarget(publicUrl));
             headers.set("cache-control", "no-store");
             return new Response(null, { status: 303, headers });
           }
