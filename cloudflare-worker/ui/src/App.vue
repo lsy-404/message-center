@@ -304,6 +304,14 @@ let pendingScrollToBottomId: string | null = null
 let threadScopeKey = ''
 let historyPrefetchReady = false
 const historyLoading = ref(false)
+const historyError = ref(false)
+let historyGeneration = 0
+
+function resetHistory() {
+  historyGeneration += 1
+  historyLoading.value = false
+  historyError.value = false
+}
 const draftCache = new Map<string, string>()
 const stagedCache = new Map<string, StagedAttachment[]>()
 const sendingConversationIds = ref(new Set<string>())
@@ -1073,7 +1081,7 @@ async function sendTestPush() {
 
 function sameInbox(left: Snapshot, right: Snapshot) {
   if (left.selectedConversationId !== right.selectedConversationId
-      || left.filteredCount !== right.filteredCount) return false
+      || left.filteredCount !== right.filteredCount || left.hasMoreMessages !== right.hasMoreMessages) return false
   if (left.connectors.length !== right.connectors.length
       || left.conversations.length !== right.conversations.length
       || left.messages.length !== right.messages.length
@@ -1240,18 +1248,16 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     const scopeKey = `${selectedContactId.value}|${nextSelectedId}`
     const priorMessages = snapshot.value.messages
     const sameThread = threadScopeKey === scopeKey && priorMessages.length > 0 && body.messages.length > 0
-    if (historicalThread.value && !selectionChanged && threadScopeKey === scopeKey) {
+    const viewingHistory = historicalThread.value && !selectionChanged && threadScopeKey === scopeKey
+    const overlap = sameThread && !viewingHistory ? priorMessages.findIndex((message) => message.id === body.messages[0].id) : -1
+    const disconnected = sameThread && !viewingHistory && overlap < 0
+    if (threadScopeKey !== scopeKey || disconnected) resetHistory()
+    if (viewingHistory) {
       body.messages = priorMessages
       body.hasMoreMessages = snapshot.value.hasMoreMessages
-    } else if (sameThread) {
-      const oldest = body.messages[0]
-      const overlap = priorMessages.findIndex((message) => message.id === oldest.id)
-      const older = overlap >= 0 ? priorMessages.slice(0, overlap)
-        : priorMessages.filter((message) => message.occurredAt < oldest.occurredAt)
-      if (older.length) {
-        body.messages = [...older, ...body.messages]
-        body.hasMoreMessages = snapshot.value.hasMoreMessages
-      }
+    } else if (overlap > 0) {
+      body.messages = [...priorMessages.slice(0, overlap), ...body.messages]
+      body.hasMoreMessages = snapshot.value.hasMoreMessages
     }
     const currentImageKeys = new Set(body.messages.flatMap((message) =>
       message.attachments.filter(isImage).map((file) => `${message.id}:${file.id}`),
@@ -1283,7 +1289,7 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       return
     }
     const shouldForceScroll = !historicalThread.value && (forceScrollToBottom || pendingScrollToBottomId === nextSelectedId)
-    if (!historicalThread.value && (!sameThread || selectionChanged || shouldForceScroll)) {
+    if (!historicalThread.value && (!sameThread || disconnected || selectionChanged || shouldForceScroll)) {
       historyPrefetchReady = false
       threadVirtualizer.value.scrollToEnd()
       window.requestAnimationFrame(() => { historyPrefetchReady = true; prefetchHistory() })
@@ -1308,14 +1314,17 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
 
 async function loadOlderMessages() {
   const first = snapshot.value.messages[0]
-  if (!first || historyLoading.value || !snapshot.value.hasMoreMessages || document.hidden || !navigator.onLine) return
+  if (!first || historyLoading.value || historyError.value || !snapshot.value.hasMoreMessages || document.hidden || !navigator.onLine) return
+  const generation = historyGeneration
   const scopeKey = threadScopeKey
   const query = new URLSearchParams({ conversationId: selectedId.value, before: first.id, channel: conversationView.value })
   if (selectedContactId.value) query.set('contactId', selectedContactId.value)
   historyLoading.value = true
   try {
     const body = await api<{ messages: Message[]; hasMore: boolean }>(`/api/messages?${query}`)
-    if (threadScopeKey !== scopeKey || `${selectedContactId.value}|${selectedId.value}` !== scopeKey) return
+    if (generation !== historyGeneration || threadScopeKey !== scopeKey
+        || `${selectedContactId.value}|${selectedId.value}` !== scopeKey
+        || snapshot.value.messages[0]?.id !== first.id) return
     const known = new Set(snapshot.value.messages.map((message) => message.id))
     const older = body.messages.filter((message) => !known.has(message.id))
     snapshot.value = {
@@ -1324,10 +1333,18 @@ async function loadOlderMessages() {
       hasMoreMessages: body.hasMore && body.messages.length > 0,
     }
   } catch {
-    // The next scroll near the top retries.
+    if (generation === historyGeneration && threadScopeKey === scopeKey
+        && `${selectedContactId.value}|${selectedId.value}` === scopeKey
+        && snapshot.value.messages[0]?.id === first.id) historyError.value = true
   } finally {
-    historyLoading.value = false
+    if (generation === historyGeneration) historyLoading.value = false
   }
+}
+
+function retryHistory() {
+  if (document.hidden || !navigator.onLine) return
+  historyError.value = false
+  void loadOlderMessages()
 }
 
 function prefetchHistory() {
@@ -1402,6 +1419,7 @@ async function selectConversation(conversation: Conversation, openMobileThread =
     conversationListPath.value = enterConversationListFolder([], folder.id)
   }
   cancelInboxRead()
+  resetHistory()
   storeComposer()
   selectedContactId.value = contactId
   contactPanel.value = ''
@@ -3623,6 +3641,7 @@ onUnmounted(() => {
           <FluentButton type="button" tone="subtle" @click="backToLatest">返回最新</FluentButton>
         </div>
         <div ref="messageScrollEl" class="message-scroll" :class="{ busy: detailLoading }" role="log" aria-label="消息记录" :aria-busy="detailLoading">
+          <div v-if="historyError" class="history-retry" role="alert"><button type="button" class="panel-button" @click="retryHistory">历史消息加载失败，点击重试</button></div>
           <div class="thread-virtual" :style="{ height: `${threadTotalSize}px` }">
           <div
             v-for="{ key, index, start, row: entry } in virtualThreadRows"

@@ -4626,8 +4626,11 @@ async function readMailList(env, params) {
     const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
     const fields = ["m.body", "m.sender_name", "m.sender_id", "json_extract(m.metadata_json, '$.email.subject')",
       "json_extract(m.metadata_json, '$.email.from')", "json_extract(m.metadata_json, '$.email.to')"];
-    where.push("(" + fields.map((field) => field + " LIKE ? ESCAPE '!'").join(" OR ") + ")");
-    values.push(...fields.map(() => pattern));
+    where.push("(" + fields.map((field) => field + " LIKE ? ESCAPE '!'").join(" OR ")
+      + " OR (m.merge_key IS NOT NULL AND EXISTS (SELECT 1 FROM messages copy JOIN connector_instances ck ON ck.id = copy.connector_id "
+      + "WHERE copy.merge_key = m.merge_key AND copy.direction = 'inbound' AND ck.kind = 'email' "
+      + "AND json_extract(copy.metadata_json, '$.email.to') LIKE ? ESCAPE '!')))");
+    values.push(...fields.map(() => pattern), pattern);
   }
   const cursor = String(params.get("cursor") || "");
   if (cursor) {

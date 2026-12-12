@@ -80,10 +80,35 @@ test('Worker returns a bounded 512 conversations and UI can display or search th
   assert.equal(pageConversations(matches, 0)[0].id, inbox.conversations.at(-1).id)
 })
 
-test('conversation cap is separate from the unchanged 300-message cap', () => {
-  const source = readFileSync(new URL('../cloudflare-worker/worker/index.js', import.meta.url), 'utf8')
-  assert.match(source, /ORDER BY COALESCE\(p\.is_pinned, 0\) DESC, COALESCE\(c\.last_message_at, c\.created_at\) DESC LIMIT 512/)
-  assert.equal((source.match(/ORDER BY occurred_at DESC, created_at DESC LIMIT 300/g) || []).length, 2)
+test('conversation cap is separate from the unchanged 300-message cap', async () => {
+  const insert = database.prepare(`
+    INSERT INTO messages (id, conversation_id, connector_id, external_id, direction, sender_name, body, content_type,
+      delivery_state, queue_class, metadata_json, occurred_at, created_at)
+    VALUES (?, 'conversation-512', 'wechat-fixture', ?, 'inbound', 'Fixture', 'fixture', 'text', 'received', 'background', '{}', ?, ?)
+  `)
+  for (let index = 0; index < 401; index += 1) {
+    const id = `message-${String(index).padStart(3, '0')}`
+    const time = new Date(origin + index * 1000).toISOString()
+    insert.run(id, id, time, time)
+  }
+  const request = async (path) => {
+    const response = await worker.fetch(new Request(`https://message.example.com${path}`, { headers: auth.headers }), env, {})
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  const inbox = await request('/api/inbox?conversationId=conversation-512')
+  assert.equal(inbox.messages.length, 300)
+  assert.equal(inbox.hasMoreMessages, true)
+  assert.equal(inbox.messages[0].id, 'message-101')
+  assert.equal(inbox.messages.at(-1).id, 'message-400')
+  const older = await request(`/api/messages?conversationId=conversation-512&before=${inbox.messages[0].id}`)
+  assert.equal(older.messages.length, 100)
+  assert.equal(older.hasMore, true)
+  assert.equal(older.messages[0].id, 'message-001')
+  assert.equal(older.messages.at(-1).id, 'message-100')
+  const oldest = await request(`/api/messages?conversationId=conversation-512&before=${older.messages[0].id}`)
+  assert.deepEqual(oldest.messages.map((message) => message.id), ['message-000'])
+  assert.equal(oldest.hasMore, false)
 })
 
 

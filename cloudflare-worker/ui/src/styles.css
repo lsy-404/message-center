@@ -687,6 +687,7 @@ button { color: inherit; }
   -webkit-overflow-scrolling: touch;
 }
 .message-scroll.busy { min-height: 180px; }
+.history-retry { position: sticky; top: 4px; height: 0; display: flex; justify-content: center; z-index: 2; }
 .thread-virtual { position: relative; width: 100%; }
 .thread-item { position: absolute; top: 0; left: 0; width: 100%; }
 
