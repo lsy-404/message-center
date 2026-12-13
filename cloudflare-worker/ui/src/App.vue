@@ -589,7 +589,6 @@ const conversationListModel = computed(() => buildConversationListModel(filtered
 }))
 const displayedConversations = computed(() => conversationListModel.value.conversations)
 const displayedUnread = computed(() => unreadTotal(conversationListModel.value.scopeConversations))
-const displayedConversationCount = computed(() => conversationListModel.value.scopeConversations.length)
 const listFolders = computed(() => conversationListModel.value.folders)
 const conversationListTitle = computed(() => conversationListPath.value.length
   ? getConversationFolder(conversationListPath.value[0])?.title ?? '' : activeFilterLabel.value)
