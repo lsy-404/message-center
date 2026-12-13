@@ -43,12 +43,20 @@ const SCRIPT = `(() => {
   }
   const login = document.querySelector('meta[name="oidc-login"]').content;
   const original = location.href;
+  const attempted = Number(sessionStorage.getItem('oidc-silent-messages-at')) || 0;
+  if (Date.now() - attempted < 30000) {
+    sessionStorage.removeItem('oidc-silent-messages-at');
+    location.replace(login);
+    return;
+  }
   const id = crypto.randomUUID();
   const frame = document.createElement('iframe');
   let done = false;
   const finish = ok => {
     if (done) return;
     done = true; clearTimeout(timer); frame.remove();
+    // A reported success that still leaves the page anonymous must not retry silently.
+    if (ok) sessionStorage.setItem('oidc-silent-messages-at', String(Date.now()));
     location.replace(ok ? original : login);
   };
   const timer = setTimeout(() => finish(false), 8000);
