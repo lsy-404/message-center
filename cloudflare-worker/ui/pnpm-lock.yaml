@@ -12,8 +12,8 @@ importers:
         specifier: https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz
         version: https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz(vue@3.5.42(typescript@5.9.3))
       '@platform-kit/mail':
-        specifier: file:vendor/platform-kit-mail-0.2.61.tgz
-        version: file:vendor/platform-kit-mail-0.2.61.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))
+        specifier: file:vendor/platform-kit-mail-0.2.62.tgz
+        version: file:vendor/platform-kit-mail-0.2.62.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))
       '@tanstack/vue-virtual':
         specifier: 3.13.60
         version: 3.13.60(vue@3.5.42(typescript@5.9.3))
@@ -233,9 +233,9 @@ packages:
     peerDependencies:
       vue: ^3.5.0
 
-  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.61.tgz':
-    resolution: {integrity: sha512-D3jEllV8hoqIgd7jjBiL6HqATWpb04Qpg1QPgiQnNncLicZybFUf5baHMrp1oQS95P9pmW2KM+a3//q/jGWnfA==, tarball: file:vendor/platform-kit-mail-0.2.61.tgz}
-    version: 0.2.61
+  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.62.tgz':
+    resolution: {integrity: sha512-60GcDOCfMmMmezrtbw7Fqilj0iCJ+tViyT/zpkJOMjMWLwVdfuXHh0cgfhHIQx5Ny9Wx1MZOa/RAojZjwZ7QTA==, tarball: file:vendor/platform-kit-mail-0.2.62.tgz}
+    version: 0.2.62
     peerDependencies:
       '@platform-kit/fluent': '>=0.3.3'
       vue: ^3.5.0
@@ -912,7 +912,7 @@ snapshots:
     dependencies:
       vue: 3.5.42(typescript@5.9.3)
 
-  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.61.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))':
+  '@platform-kit/mail@file:vendor/platform-kit-mail-0.2.62.tgz(@floating-ui/dom@1.8.0)(@platform-kit/fluent@https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz(vue@3.5.42(typescript@5.9.3)))(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(vue@3.5.42(typescript@5.9.3))':
     dependencies:
       '@platform-kit/fluent': https://github.com/lsy-404/platform-kit/releases/download/fluent-v0.3.6/platform-kit-fluent-0.3.6.tgz(vue@3.5.42(typescript@5.9.3))
       '@tiptap/extension-image': 3.35.1(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))
