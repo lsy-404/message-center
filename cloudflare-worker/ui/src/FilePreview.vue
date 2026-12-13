@@ -64,5 +64,5 @@ onUnmounted(() => { active = false; if (objectUrl.value) URL.revokeObjectURL(obj
 .file-preview { overflow: auto; min-height: 100px; padding: 0 18px 16px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 img { display: block; max-width: 100%; height: auto; margin: auto; }
-a { color: var(--accent-aa-text); }
+a { color: var(--accent-soft-text); }
 </style>

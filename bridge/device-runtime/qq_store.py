@@ -5,7 +5,7 @@ reads one JSON object from stdout. It needs only the standard library and the im
 
 - ``{"op": "key"}`` finds the database passphrase in the running client's memory (the container needs SYS_PTRACE)
   and returns ``{"key": ...}``;
-- ``{"op": "locate", "md5": ...}`` returns ``{"path", "size"}`` once the client has the picture in its cache;
+- ``{"op": "locate", "md5": ...}`` returns ``{"path", "size", "original"}`` once the client has the picture in its cache;
 - ``{"op": "recent", "key": ..., "self": <own QQ number>, "after": [time, [ids]] | null, "limit": n, "names": [...]}``
   returns the messages of every chat after the cursor, oldest first, each as shown in the client and with its chat
   (``name``, ``kind``, ``peer``, ``uin``), whether more follow, and the chat for each of ``names``:
@@ -173,12 +173,12 @@ def locate_file(folder, md5):
     for path in glob.glob(base + "/Pic/*/Ori/" + md5 + ".*") + glob.glob(base + "/Emoji/emoji-recv/*/Ori/" + md5 + ".*"):
         with open(path, "rb") as handle:
             if hashlib.md5(handle.read()).hexdigest() == md5:
-                return {"path": path, "size": os.path.getsize(path)}
+                return {"path": path, "size": os.path.getsize(path), "original": True}
     for suffix in ("_0", "_720"):
         for path in glob.glob(base + "/Pic/*/Thumb/" + md5 + suffix + ".*") + \
                 glob.glob(base + "/Emoji/emoji-recv/*/Thumb/" + md5 + suffix + ".*"):
             if os.path.getsize(path) > 0:
-                return {"path": path, "size": os.path.getsize(path)}
+                return {"path": path, "size": os.path.getsize(path), "original": False}
     return None
 
 

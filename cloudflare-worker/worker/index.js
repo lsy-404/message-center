@@ -4426,11 +4426,14 @@ async function appAssetResponse(request, env, assetPath) {
   if (!asset.ok) return asset;
   const headers = new Headers(asset.headers);
   const html = assetPath === "/index.html" || assetPath === "/mail";
-  const hashedAsset = /^\/assets\/[\w.-]+-[\w-]{8}\.(js|css)$/.test(assetPath)
-    && !asset.redirected && !headers.has("set-cookie")
-    && /^(?:text\/(?:css|javascript)|application\/javascript)(?:;|$)/i.test(headers.get("content-type") || "");
-  headers.set("cache-control", hashedAsset ? "private, max-age=31536000, immutable" : "private, no-store, max-age=0, must-revalidate");
-  if (hashedAsset) headers.delete("expires");
+  const cacheable = !asset.redirected && !headers.has("set-cookie");
+  const type = headers.get("content-type") || "";
+  const hashedAsset = cacheable && /^\/assets\/[\w.-]+-[\w-]{8}\.(js|css)$/.test(assetPath)
+    && /^(?:text\/(?:css|javascript)|application\/javascript)(?:;|$)/i.test(type);
+  const face = cacheable && /^\/qq-faces\/s\d+\.png$/.test(assetPath) && /^image\/png(?:;|$)/i.test(type);
+  headers.set("cache-control", hashedAsset ? "private, max-age=31536000, immutable"
+    : face ? "private, max-age=86400" : "private, no-store, max-age=0, must-revalidate");
+  if (hashedAsset || face) headers.delete("expires");
   else headers.set("expires", "0");
   headers.delete("etag");
   headers.delete("last-modified");
@@ -5297,7 +5300,8 @@ export default {
         return await downloadSenderAvatar(request, env, senderAvatarDownload[1], senderAvatarDownload[2]);
       }
       if (url.pathname === "/api/inbox" && request.method === "GET") {
-        return json({ ok: true, ...(await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"), url.searchParams.get("channel"), url.searchParams.get("connectorId"))) });
+        const inbox = await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"), url.searchParams.get("channel"), url.searchParams.get("connectorId"));
+        return json({ ok: true, deploymentId: env.CF_VERSION_METADATA?.id, ...inbox });
       }
       if (url.pathname === "/api/terminal" && request.method === "GET") return json(await readTerminal(env, url.searchParams));
       if (url.pathname === "/api/messages/search" && request.method === "GET") return json(await searchMessages(env, url.searchParams));

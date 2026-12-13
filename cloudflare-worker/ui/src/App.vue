@@ -9,6 +9,8 @@ import { mailErrorText } from './mail/errors'
 import MediaCapture from './MediaCapture.vue'
 import VoiceMessage from './VoiceMessage.vue'
 import MessageTimeline from './MessageTimeline.vue'
+import MessageSearch from './MessageSearch.vue'
+import ConversationFiles from './ConversationFiles.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
 import { createLiveSignal } from './live-signal.mjs'
@@ -165,6 +167,7 @@ type Attachment = {
   mimeType?: string | null
   sizeBytes?: number | null
   downloadable?: boolean
+  previewUrl?: string
   presentation?: 'sticker'
 }
 
@@ -275,12 +278,12 @@ const overlayPane = computed(() => showInstances.value || showFiltered.value || 
 const mobileThread = ref(Boolean(initialConversationId))
 const loading = ref(true)
 const detailLoading = ref(false)
+let deploymentId: string | undefined
+const refreshReason = ref('')
 const draft = ref('')
 const staged = ref<DraftFile[]>([])
 const toast = ref('')
 const MailView = defineAsyncComponent(() => import('./mail/MailView.vue'))
-const MessageSearch = defineAsyncComponent(() => import('./MessageSearch.vue'))
-const ConversationFiles = defineAsyncComponent(() => import('./ConversationFiles.vue'))
 const MailAccountsPanel = defineAsyncComponent(() => import('./mail/MailAccountsPanel.vue'))
 const mail = createMailAccounts(api)
 const mailConversations = computed(() => snapshot.value.conversations.filter((item) => item.connectorKind === 'email'))
@@ -516,7 +519,7 @@ const navItems = computed(() => {
   const [all, ...rest] = orderedFilters.value
   const items = [{ ...all, desktopKey: '', members: [] as string[] }]
   const desktopOf = new Map<string, string>()
-  if (viewMode.value === 'native') {
+  if (nativeViewActive.value) {
     for (const connector of snapshot.value.connectors) {
       const key = connector.nativeDesktop || connector.id
       if (connector.native) desktopOf.set(connector.id, key)
@@ -676,8 +679,9 @@ function threadRow(entry: (typeof threadEntries.value)[number]) {
   const { attachments } = entry.message
   const voiceIndex = blocks.findIndex((block) => block.type === 'media' && block.kind === 'voice')
   const voiceFile = voiceIndex >= 0 ? attachments.find(isAudio) : undefined
-  const imagesOnly = !entry.message.reply && !blocks.length && attachments.length > 0 && attachments.every(isImage)
-  const solo = blocks.length === 1 && !entry.message.attachments.length ? blocks[0] : null
+  const solo = blocks.length === 1 && !attachments.length ? blocks[0] : null
+  const facesOnly = solo?.type === 'text' && solo.text.startsWith('[') && textParts(solo.text).every(part => part.type === 'face')
+  const imagesOnly = !entry.message.reply && (facesOnly || (!blocks.length && attachments.length > 0 && attachments.every(isImage)))
   const recalled = entry.message.deliveryState === 'recalled'
   const explicitSystemText = recalled ? '你撤回了一条消息'
     : entry.message.presentation === 'system' && entry.message.direction === 'inbound'
@@ -992,7 +996,7 @@ function formatBytes(value?: number | null) {
 }
 
 function isImage(file: Attachment) {
-  return Boolean(file.downloadable && file.mimeType?.startsWith('image/'))
+  return Boolean((file.downloadable || file.previewUrl) && file.mimeType?.startsWith('image/'))
 }
 
 function isSticker(file: Attachment) {
@@ -1008,6 +1012,11 @@ function isAudio(file: Attachment) {
 }
 
 function messageBody(message: Message) {
+  const body = message.body || ''
+  if (message.attachments.length && message.attachments.every(isImage)) {
+    const markers = body.match(/\[(?:图片|动画表情|表情)\]/gu)
+    if (markers && markers.length <= message.attachments.length && markers.join('') === body.replace(/\s/g, '')) return ''
+  }
   const loaded = (file: Attachment) => mediaSizes.has(file.id)
   const budget = {
     photo: message.attachments.filter((file) => isImage(file) && !isSticker(file) && loaded(file)).length,
@@ -1015,11 +1024,9 @@ function messageBody(message: Message) {
     video: message.attachments.filter(isVideo).length,
     file: message.attachments.filter((file) => file.downloadable && !isImage(file) && !isVideo(file)).length,
   }
-  if (!budget.photo && !budget.sticker && !budget.video && !budget.file) return message.body || ''
-  // A sticker can arrive with the generic picture marker before its presentation is known.
-  if (budget.sticker && message.body?.trim() === '[图片]') return ''
+  if (!budget.photo && !budget.sticker && !budget.video && !budget.file) return body
   const kinds: Record<string, keyof typeof budget> = { 图片: 'photo', 表情: 'sticker', 动画表情: 'sticker', 视频: 'video', 文件: 'file' }
-  return (message.body || '').split(/\r?\n/).flatMap((line) => {
+  return body.split(/\r?\n/).flatMap((line) => {
     const kept = line.replace(/\[(图片|动画表情|表情|视频)\]|^[ \t]*\[文件\].*$/gu, (token, name) => {
       const kind = kinds[name || '文件']
       if (budget[kind] <= 0) return token
@@ -1046,7 +1053,13 @@ function rememberMediaSize(file: Attachment, event: Event) {
 }
 
 function filePath(file: Attachment) {
-  return appPath(`/api/files/${encodeURIComponent(file.id)}`)
+  return file.previewUrl || appPath(`/api/files/${encodeURIComponent(file.id)}`)
+}
+
+function replayGif(event: Event, file: Attachment) {
+  const image = (event.currentTarget as HTMLButtonElement).closest('.picture')?.querySelector('img')
+  // Reassigning the same src restarts native GIF playback, including finite loops.
+  image?.setAttribute('src', filePath(file))
 }
 
 function avatarRevision(path?: string | null) {
@@ -1360,8 +1373,10 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
   if (selectedContactId.value) query.set('contactId', selectedContactId.value)
   if (smsSourceId.value) query.set('connectorId', smsSourceId.value)
   try {
-    const body = await api<Snapshot & { ok: boolean }>(`/api/inbox?${query}`, { signal: request.controller.signal })
+    const body = await api<Snapshot & { deploymentId?: string }>(`/api/inbox?${query}`, { signal: request.controller.signal })
     if (!inboxReads.isCurrent(request, selectedId.value)) return
+    deploymentId ??= body.deploymentId
+    if (body.deploymentId && body.deploymentId !== deploymentId) refreshReason.value = '刷新到新版'
     let reloadConversationId = ''
     body.contacts ??= []
     if (request.conversationId && request.conversationId === unscopedConversationId) {
@@ -1455,6 +1470,9 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     }
     if (mediaSizes.size) {
       const files = new Set(body.messages.flatMap(message => message.attachments.map(file => file.id)))
+      for (const message of acceptedMessages.value.values()) {
+        for (const file of message.attachments) files.add(file.id)
+      }
       for (const id of mediaSizes.keys()) if (!files.has(id)) mediaSizes.delete(id)
     }
     if (body.messages.some((message) => acceptedMessages.value.has(message.id))) {
@@ -2493,7 +2511,7 @@ function writeStored(key: string, value: string) {
   } catch { /* storage unavailable */ }
 }
 
-const viewMode = ref<'info' | 'native'>(readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
+const viewMode = ref<'info' | 'native'>(initialView === 'chat' && !initialConversationId && readStored(VIEW_MODE_KEY) === 'native' ? 'native' : 'info')
 const nativeDesktopKey = ref(readStored(NATIVE_DESKTOP_KEY))
 
 function readNavOrder() {
@@ -2641,34 +2659,41 @@ function storeDesktopKey(key: string) {
 
 function showInfoStream() {
   showFiltered.value = false
-  if (viewMode.value === 'native' && nativeDesktopKey.value) storeDesktopKey('')
+  if (viewMode.value === 'native') {
+    viewMode.value = 'info'
+    writeStored(VIEW_MODE_KEY, 'info')
+  }
 }
 
 function showInfoView() {
-  const connector = activeNativeDesktop.value?.connector
-  viewMode.value = 'info'
-  writeStored(VIEW_MODE_KEY, 'info')
-  showFiltered.value = false
+  const desktop = activeNativeDesktop.value
+  showInfoStream()
   showInstances.value = false
-  if (!connector) return
+  const selected = selectedConversationConnector.value
+  if (!desktop || (selected?.native && (selected.nativeDesktop || selected.id) === desktop.key)) return
+  const { connector } = desktop
   selectFilter(connector.kind === 'qq' ? 'protocol:qq' : `channel:${channelLabel(connector)}`, connector.id)
 }
 
 function showNativeView(connector?: Connector | null) {
-  if (activeView.value === 'mail') openTerminal({ view: 'chat' })
-  if (connector) {
-    storeDesktopKey(connector.nativeDesktop || connector.id)
+  if (activeView.value !== 'chat') openTerminal({ view: 'chat' })
+  const target = connector ?? activeNativeDesktop.value?.connector ?? selectedConversationConnector.value
+  if (target?.native) {
+    storeDesktopKey(target.nativeDesktop || target.id)
   } else {
     const keys = new Set(filterConnectors(activeFilter.value, activeConnectorId.value)
       .map((item) => item.nativeDesktop || item.id))
-    const inScope = nativeDesktops.value.filter((desktop) => keys.has(desktop.key))
-    storeDesktopKey(inScope.find((desktop) => desktop.key === nativeDesktopKey.value)?.key ?? inScope[0]?.key ?? '')
+    const desktops = nativeDesktops.value
+    const scoped = desktops.filter((desktop) => keys.has(desktop.key))
+    const choices = scoped.length ? scoped : desktops
+    const desktop = choices.find((item) => item.key === nativeDesktopKey.value) ?? choices[0]
+    if (!desktop) return
+    storeDesktopKey(desktop.key)
   }
   viewMode.value = 'native'
   writeStored(VIEW_MODE_KEY, 'native')
   showInstances.value = false
   showFiltered.value = false
-  mobileThread.value = false
 }
 
 function isNavItemActive(item: { id: string, desktopKey: string, connectorId: string }) {
@@ -2745,7 +2770,14 @@ function stageFiles(selectedFiles: File[]) {
   }
 }
 
+function releasePreview(slot: DraftFile) {
+  if (!slot.previewUrl) return
+  URL.revokeObjectURL(slot.previewUrl)
+  slot.previewUrl = undefined
+}
+
 async function discardUpload(slot: DraftFile) {
+  releasePreview(slot)
   await slot.pending
   if (!slot.ready) return
   try {
@@ -3017,11 +3049,23 @@ const localSends = ref<LocalSend[]>([])
 const processingSends = new Set<string>()
 const composerQueue = computed(() => localSends.value.filter((item) => item.conversation.id === selectedId.value))
 
+function localAttachments(item: LocalSend): Attachment[] {
+  if (item.sticker && !item.files.length) {
+    return [{ ...item.sticker, presentation: 'sticker', previewUrl: item.sticker.path }]
+  }
+  if (!item.uploads) return item.files.map((file) => ({ ...file, downloadable: true }))
+  return item.uploads.map((slot) => {
+    if (slot.ready) return { ...slot.ready, downloadable: true }
+    if (slot.source && /^image\/(?:png|jpeg|gif|webp)$/.test(slot.source.type)) {
+      slot.previewUrl ??= URL.createObjectURL(slot.source)
+    }
+    return { id: slot.id, fileName: slot.fileName, mimeType: slot.mimeType, sizeBytes: slot.sizeBytes, previewUrl: slot.previewUrl }
+  })
+}
+
 function updateLocalSendMessage(item: LocalSend) {
   const pending = new Map(acceptedMessages.value)
-  const files = item.uploads?.map((slot) => slot.ready ?? {
-    id: slot.id, fileName: slot.fileName, mimeType: slot.mimeType, sizeBytes: slot.sizeBytes,
-  }) ?? item.files
+  const files = localAttachments(item)
   pending.set(item.id, {
     id: item.id, conversationId: item.conversation.id, connectorId: item.conversation.connectorId,
     channelLabel: channelLabel(item.conversation), accountLabel: connectorAccount(item.conversation.connectorId),
@@ -3029,7 +3073,7 @@ function updateLocalSendMessage(item: LocalSend) {
     occurredAt: item.occurredAt, contentType: files.length ? 'mixed' : 'text',
     deliveryState: item.failed ? (item.paused ? 'local_paused' : 'local_failed')
       : item.uploads ? 'local_uploading' : 'local_waiting',
-    attachments: files.map(file => file.mimeType?.startsWith('audio/') && !item.uploads ? { ...file, downloadable: true } : file),
+    attachments: files,
   })
   acceptedMessages.value = pending
 }
@@ -3048,6 +3092,7 @@ async function processLocalSends(conversationId: string) {
             if (!slot.ready) throw new Error(slot.fileName + ' 上传失败，' + (slot.error || '请重试'))
             return slot.ready
           })
+          item.uploads.forEach(releasePreview)
           item.uploads = undefined
           updateLocalSendMessage(item)
         }
@@ -3115,6 +3160,7 @@ function cancelUploading(message: Pick<Message, 'id'>) {
   if (!item?.uploads || item.failed) return
   const restore = selectedId.value === item.conversation.id && !draft.value && !staged.value.length
   if (restore) {
+    item.uploads.forEach(releasePreview)
     draft.value = item.body
     staged.value = item.uploads
     rememberedMentions.value = item.mentions
@@ -3153,6 +3199,31 @@ function removeLocalSend(message: Pick<Message, 'id'>) {
     next.paused = true
     updateLocalSendMessage(next)
   }
+}
+
+function onPreloadError(event: Event) {
+  event.preventDefault()
+  refreshReason.value = '组件加载失败，重新加载'
+}
+
+function reloadTerminal() {
+  storeComposer()
+  if (localSends.value.length || draftCache.size) {
+    notify('有草稿或待发消息，请处理后再刷新')
+    return
+  }
+  if (mailMounted.value && !window.confirm('请先保存邮件草稿。现在刷新消息中心？')) return
+  const url = new URL(location.href)
+  url.search = new URLSearchParams({ view: activeView.value }).toString()
+  if (showMail.value) {
+    if (mailRoute.value.conversationId) url.searchParams.set('conversation', mailRoute.value.conversationId)
+    if (mailRoute.value.messageId) url.searchParams.set('mailMessage', mailRoute.value.messageId)
+  } else {
+    if (!nativeViewActive.value && selectedId.value) url.searchParams.set('conversation', selectedId.value)
+    if (focusedMessageId.value) url.searchParams.set('messageId', focusedMessageId.value)
+    if (smsSourceId.value) url.searchParams.set('connectorId', smsSourceId.value)
+  }
+  location.replace(url)
 }
 
 function warnPendingSends(event: BeforeUnloadEvent) {
@@ -3512,6 +3583,7 @@ function clearMailResultParams(params: URLSearchParams) {
 
 onMounted(() => {
   window.addEventListener('beforeunload', warnPendingSends)
+  window.addEventListener('vite:preloadError', onPreloadError)
   window.addEventListener('message', onTerminalMessage)
   window.addEventListener('popstate', onTerminalPopState)
   navigator.serviceWorker?.addEventListener('message', onNotificationMessage)
@@ -3570,10 +3642,12 @@ onMounted(() => {
 onUnmounted(() => {
   clearThreadLocation()
   window.removeEventListener('beforeunload', warnPendingSends)
+  window.removeEventListener('vite:preloadError', onPreloadError)
   window.removeEventListener('message', onTerminalMessage)
   window.removeEventListener('popstate', onTerminalPopState)
   navigator.serviceWorker?.removeEventListener('message', onNotificationMessage)
   localMediaObserver?.disconnect()
+  for (const item of localSends.value) item.uploads?.forEach(releasePreview)
   document.removeEventListener('pointerdown', onStickerPointer)
   document.removeEventListener('keydown', onStickerKeydown)
   document.removeEventListener('keydown', onPackDialogKeydown)
@@ -3609,10 +3683,6 @@ onUnmounted(() => {
           <AppIcon name="chat" :size="16" />短信<span v-if="smsUnread" class="nav-count is-unread">{{ smsUnread > 99 ? '99+' : smsUnread }}</span>
         </button>
       </nav>
-      <div v-if="nativeDesktops.length && activeView === 'chat'" class="view-switch" role="group" aria-label="视图">
-        <button type="button" :class="{ active: viewMode === 'info' }" :aria-pressed="viewMode === 'info'" @click="showInfoView()">解析</button>
-        <button type="button" :class="{ active: viewMode === 'native' }" :aria-pressed="viewMode === 'native'" @click="showNativeView()">远程视图</button>
-      </div>
 
       <nav class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类" @wheel="onNavWheel">
         <button
@@ -3676,6 +3746,13 @@ onUnmounted(() => {
           <span class="sr-only">，{{ snapshot.filteredCount }} 条</span>
         </button>
       </nav>
+      <button v-if="refreshReason" type="button" class="quiet-button app-update" :title="refreshReason" :aria-label="refreshReason" @click="reloadTerminal">
+        <AppIcon name="refresh" :size="16" /><span>更新</span>
+      </button>
+      <div v-if="nativeDesktops.length && activeView === 'chat'" class="view-switch" role="group" aria-label="视图">
+        <button type="button" :class="{ active: !nativeViewActive }" :aria-pressed="!nativeViewActive" @click="showInfoView()">解析</button>
+        <button type="button" :class="{ active: nativeViewActive }" :aria-pressed="nativeViewActive" @click="showNativeView()">远程视图</button>
+      </div>
       <button
         class="nav-item icon-only"
         :class="{ active: showInstances }"
@@ -4034,10 +4111,6 @@ onUnmounted(() => {
           <button v-if="qqGroupFilesAvailable" type="button" class="quiet-button thread-tool" aria-label="群文件" title="群文件" @click="conversationFilesOpen = true">
             <AppIcon name="attach" :size="18" /><span>群文件</span>
           </button>
-          <div v-if="selectedConversationConnector?.native" class="segmented" role="group" aria-label="显示模式">
-            <button type="button" class="active" aria-pressed="true">解析</button>
-            <button type="button" aria-pressed="false" @click="showNativeView(selectedConversationConnector)">远程视图</button>
-          </div>
         </header>
 
         <section v-if="contactPanel" class="contact-panel" aria-label="联系人">
@@ -4179,8 +4252,7 @@ onUnmounted(() => {
                       >{{ formatClock(entry.message.occurredAt) }}</time>
                     </p>
                     <div
-                      class="message-bubble"
-                      :class="{ bare: entry.bare, 'images-only': entry.imagesOnly }"
+                      :class="entry.imagesOnly ? 'images-only' : ['message-bubble', { bare: entry.bare }]"
                       :title="entry.continuation ? formatFullStamp(entry.message.occurredAt) : undefined"
                       @contextmenu="onBubbleContextmenu($event, entry.message)"
                     >
@@ -4197,7 +4269,13 @@ onUnmounted(() => {
                         </span>
                       </blockquote>
                       <template v-for="(block, blockIndex) in entry.blocks" :key="blockIndex">
-                        <p v-if="block.type === 'text'" class="block-text"><template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex"><img v-if="part.type === 'face'" class="qq-face" :src="appPath(`/qq-faces/s${part.id}.png`)" :alt="`[${part.name}]`" :title="part.name" draggable="false"><template v-else>{{ part.text }}</template></template></p>
+                        <p v-if="block.type === 'text'" class="block-text">
+                          <template v-for="(part, partIndex) in textParts(block.text)" :key="partIndex">
+                            <img v-if="part.type === 'face'" class="qq-face" :src="appPath(`/qq-faces/s${part.id}.png`)"
+                              :alt="`[${part.name}]`" :title="part.name" draggable="false" loading="lazy" decoding="async">
+                            <template v-else>{{ part.text }}</template>
+                          </template>
+                        </p>
                         <blockquote v-else-if="block.type === 'quote'" class="block-quote" data-block="quote">
                           <AppIcon class="quote-icon" name="quote" :size="14" />
                           <span class="quote-copy">
@@ -4266,7 +4344,10 @@ onUnmounted(() => {
                           <span class="file-icon"><AppIcon name="document" :size="18" /></span>
                           <span class="file-copy"><strong>{{ file.presentation === 'sticker' ? 'QQ 表情' : file.fileName }}</strong><small>等待上传</small></span>
                         </span>
-                        <div v-if="isImage(file) && mediaSizes.has(file.id)" class="picture-actions">
+                        <div v-if="file.downloadable && isImage(file) && mediaSizes.has(file.id)" class="picture-actions">
+                          <button v-if="file.mimeType === 'image/gif'" type="button" aria-label="重新播放 GIF" title="重新播放 GIF" @click="replayGif($event, file)">
+                            <AppIcon name="refresh" :size="16" />
+                          </button>
                           <button
                             v-if="canFavorite(file)" type="button" class="attachment-favorite"
                             :title="favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏'"

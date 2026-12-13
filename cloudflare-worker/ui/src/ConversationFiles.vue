@@ -160,7 +160,7 @@ dialog[open] { display: flex; flex-direction: column; }
 nav { display: flex; gap: 8px; padding: 12px 18px 8px; align-items: center; flex-wrap: wrap; }
 nav small { flex: 1 1 145px; }
 nav button { padding: 7px 14px; border: 1px solid var(--stroke-divider); border-radius: 6px; background: var(--fluent-control); color: inherit; cursor: pointer; }
-nav button[aria-pressed='true'] { color: var(--accent-aa-text); border-color: var(--accent-aa-text); font-weight: 600; }
+nav button[aria-pressed='true'] { color: var(--accent-soft-text); border-color: var(--accent-base); background: var(--accent-soft); font-weight: 600; }
 dialog::backdrop { background: rgb(0 0 0 / 32%); }
 header, .tools, article, footer, .buttons { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 header, footer, .tools { padding: 14px 18px; }
@@ -171,7 +171,7 @@ input { flex: 1; min-width: 0; color: inherit; background: var(--fluent-control)
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 article { padding: 12px 0; border-top: 1px solid var(--stroke-divider); flex-wrap: wrap; }
 .entry { flex: 1; text-align: start; min-width: 100px; padding: 0; color: inherit; border: 0; background: transparent; cursor: pointer; }
-.entry:hover span, a { color: var(--accent-aa-text); text-decoration: underline; }
+.entry:hover span, a { color: var(--accent-soft-text); text-decoration: underline; }
 small, p { font-size: 12px; color: var(--text-secondary); }
 small { margin-top: 4px; }
 .failure { flex-basis: 100%; }

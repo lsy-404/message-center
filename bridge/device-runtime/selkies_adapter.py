@@ -2713,7 +2713,7 @@ def qq_picture_without_opening(desktop, state, request, picture, deadline=None):
         cached = desktop.store({"op": "locate", "md5": md5})
     except AdapterError:
         cached = {}
-    if cached.get("path"):
+    if cached.get("path") and (cached.get("original") or not picture.get("sticker")):
         return stage_cached_picture(desktop, request, dict(cached, md5=md5))
     data = qq_download(desktop, state, picture, int(request.get("maxMediaBytes") or 0), deadline)
     if not data:
@@ -2803,6 +2803,8 @@ def fetch(request, config):
                 save_state(state)
                 if staged:
                     return {"ok": True, "attachment": staged}
+                if found.get("sticker"):
+                    return {"ok": False, "error": "media_not_on_node"}
                 picture = {"md5": found.get("md5")} if found.get("md5") else {}
             if driver == "wechat" and listed and state.get("wechatKeys"):
                 # WeChat keeps every received picture's thumbnail, and the original once downloaded, on disk.

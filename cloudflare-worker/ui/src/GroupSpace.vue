@@ -199,7 +199,7 @@ article { justify-content: space-between; padding: 12px 0; border-top: 1px solid
 .entry { flex: 1; min-width: 100px; overflow: hidden; }
 .entry span, .entry small { display: block; overflow-wrap: anywhere; white-space: normal; }
 .entry small { margin-top: 4px; }
-.folder span { color: var(--accent-aa-text); }
+.folder span { color: var(--accent-soft-text); }
 .folder:hover span { text-decoration: underline; }
 .folder svg { vertical-align: middle; }
 .folder { text-align: start; padding: 0; color: inherit; border: 0; background: transparent; cursor: pointer; }
