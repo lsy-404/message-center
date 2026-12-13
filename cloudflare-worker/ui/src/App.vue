@@ -189,6 +189,7 @@ type Message = {
   contentType: string
   occurredAt: string
   deliveryState?: string | null
+  sendError?: string
   queueClass?: string | null
   authorRole?: 'contact' | 'owner' | 'agent' | string | null
   agentRead?: boolean | null
@@ -909,6 +910,14 @@ function deliveryStateInfo(message: Message): StatusInfo | null {
   if (message.recallError && message.deliveryState === 'delivered') {
     return { label: `撤回失败：${message.recallError}`, tone: 'warning', icon: 'warning' }
   }
+  if (message.deliveryState === 'failed' && message.sendError) {
+    const reason = ({
+      mention_unavailable: '未选中群成员，请重试',
+      mention_identity_unknown: '无法唯一确认群成员，请重新选择',
+      mention_mismatch: '群名片不符，请重新选择成员',
+    } as Record<string, string>)[message.sendError]
+    if (reason) return { label: '发送失败 · ' + reason, tone: 'danger', icon: 'error' }
+  }
   return ({
     local_uploading: { label: '上传后发送', tone: 'muted', icon: 'clock' },
     local_waiting: { label: '等待提交', tone: 'muted', icon: 'clock' },
@@ -1295,7 +1304,7 @@ function sameInbox(left: Snapshot, right: Snapshot) {
         || a.senderName !== b.senderName
         || a.senderAvatarPath !== b.senderAvatarPath || a.localMedia !== b.localMedia
         || a.body !== b.body || a.contentType !== b.contentType || a.occurredAt !== b.occurredAt
-        || a.deliveryState !== b.deliveryState || a.queueClass !== b.queueClass
+        || a.deliveryState !== b.deliveryState || a.sendError !== b.sendError || a.queueClass !== b.queueClass
         || a.authorRole !== b.authorRole || a.agentRead !== b.agentRead
         || a.recallable !== b.recallable || a.recallUntil !== b.recallUntil || a.recallError !== b.recallError
         || a.reply?.sourceText !== b.reply?.sourceText
@@ -2385,10 +2394,10 @@ async function retrySend(message: Message) {
   retryingMessageIds.value = new Set([...retryingMessageIds.value, message.id])
   try {
     await api(`/api/messages/${encodeURIComponent(message.id)}/retry`, { method: 'POST' })
-    notify('已重新加入发送队列')
     await load(selectedId.value, true)
   } catch (error) {
-    notify(`重试失败：${error instanceof Error ? error.message : String(error)}`)
+    const reason = error instanceof Error ? error.message : String(error)
+    notify(reason === 'mention_identity_changed' ? '群成员身份已变化，请重新选择' : `重试失败：${reason}`)
   } finally {
     const next = new Set(retryingMessageIds.value)
     next.delete(message.id)

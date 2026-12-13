@@ -1362,45 +1362,80 @@ def without_mentions(text, mentions):
     return collapse(text.replace("\ufffc", ""))
 
 
-def pick_mention(desktop, driver, window_id, name):
-    """After "@<name>" was typed, chooses the member from the client's suggestion list. WeChat's list is a small
-    window of its own whose rows are not in the tree and whose first row is the best match; QQ lists members in the
-    chat window."""
-    if driver == "wechat":
-        popup = wait_for(lambda: any(w.get("app_id") == "wechat" and w.get("type") == "utility" and w.get("mapped")
-                                     for w in desktop.windows()), 2, every=0.1)
-        if not popup:
-            raise AdapterError("mention_unavailable")
-        # Return without the list open would send the draft.
-        desktop.key("Return")
-        return
+def qq_mentions(field):
+    """QQ wraps each real mention in a section inside the paragraph, unlike ordinary typed text."""
+    tags = []
+    for paragraph in walk(field):
+        if paragraph.get("role") != "paragraph":
+            continue
+        for span in paragraph.get("children") or []:
+            if span.get("role") != "section":
+                continue
+            label = "".join(text_of(child) for child in walk(span) if child.get("role") == "static")
+            if label.startswith("@"):
+                tags.append(label[1:])
+    return tags
 
+
+def pick_qq_mention(desktop, window_id, chat, account, expected):
     def option():
-        return next((n for n in walk(desktop.tree(window_id)) if n.get("bounds")
-                     and n.get("role") in ("list item", "menu item", "option")
-                     and (text_of(n) == name or text_of(n).startswith(name + " ") or
-                          any(text_of(c) == name for c in walk(n) if c is not n))), None)
+        tree = desktop.tree(window_id)
+        field, draft = chat_input("qq", tree, chat)
+        if not field or not field.get("states", {}).get("focused") or not draft.endswith("@" + account):
+            return None
+        menu = find(tree, lambda n: n.get("role") == "embedded" and n.get("name") == "成员列表")
+        rows = (menu or {}).get("children") or []
+        if len(rows) == 1 and rows[0].get("role") == "section" and rows[0].get("bounds"):
+            return rows[0]
+        return None
+
     item = wait_for(option, 2, every=0.1)
     if item is None:
         raise AdapterError("mention_unavailable")
-    desktop.click(item["bounds"])
+    desktop.direct_press(window_id, item)
+
+    def inserted():
+        field, _ = chat_input("qq", desktop.tree(window_id), chat)
+        if not field:
+            return False
+        selected = qq_mentions(field)
+        if len(selected) < len(expected):
+            return False
+        if selected != expected:
+            raise AdapterError("mention_mismatch")
+        return True
+
+    if not wait_for(inserted, 2, every=0.1):
+        raise AdapterError("mention_unavailable")
 
 
-def type_text(desktop, driver, window_id, tree, name, body, mentions=()):
+def type_text(desktop, driver, window_id, tree, name, body, mentions=(), mention_accounts=None):
     node, _ = chat_input(driver, tree, name)
     if node is None or not node.get("bounds"):
         raise AdapterError("input_not_found")
     desktop.focus_composer(window_id, node)
+    selected = []
     for is_mention, text in mention_parts(body, mentions):
-        if is_mention:
-            desktop.type_keys("@")
-            time.sleep(0.3)
-            desktop.type_keys(text)
-            pick_mention(desktop, driver, window_id, text)
-            time.sleep(0.2)
+        if not is_mention:
+            if text:
+                desktop.write(text)
             continue
-        if text:
-            desktop.write(text)
+        desktop.type_keys("@")
+        time.sleep(0.3)
+        if driver == "qq":
+            account = mention_accounts[text]
+            desktop.type_keys(account)
+            selected.append(text)
+            pick_qq_mention(desktop, window_id, name, account, selected)
+        else:
+            desktop.type_keys(text)
+            popup = wait_for(lambda: any(w.get("app_id") == "wechat" and w.get("type") == "utility" and w.get("mapped")
+                                         for w in desktop.windows()), 2, every=0.1)
+            if not popup:
+                raise AdapterError("mention_unavailable")
+            # Return without the list open would send the draft.
+            desktop.key("Return")
+            time.sleep(0.2)
 
 
 def clear_input(desktop):
@@ -1606,7 +1641,7 @@ def plain_draft(driver, node, draft):
     pictures and stickers as U+FFFC objects, and QQ shows them as images inside the input."""
     if driver == "wechat":
         return "\ufffc" not in draft
-    return not any(n.get("role") in ("image", "img", "graphic") for n in walk(node))
+    return not qq_mentions(node) and not any(n.get("role") in ("image", "img", "graphic") for n in walk(node))
 
 
 def put_back_draft(desktop, driver, window_id, name, draft):
@@ -1649,6 +1684,10 @@ def deliver(request, config, held):
     if not isinstance(mentions, list) or len(mentions) > 10 or not all(
             isinstance(m, str) and 0 < len(m) <= 64 and "\n" not in m and "@" + m in body for m in mentions):
         return {"ok": False, "dispatched": False, "error": "invalid_mentions"}
+    accounts = request.get("mentionAccounts") or {}
+    if driver == "qq" and mentions and (not isinstance(accounts, dict) or any(
+            not isinstance(accounts.get(m), str) or not re.fullmatch(r"[1-9][0-9]*", accounts[m]) for m in mentions)):
+        return {"ok": False, "dispatched": False, "error": "mention_identity_unknown"}
     conversation = request.get("conversationExternalId")
     dispatched = False
 
@@ -1710,6 +1749,7 @@ def deliver(request, config, held):
         expected = collapse(body)
         identical = collapse(before_text) == expected
         copies = visible_copies(driver, tree, expected) if identical else 0
+        wanted = [text for is_mention, text in mention_parts(body, mentions) if is_mention]
 
         def clear_partial():
             if desktop.call("/desktop").get("focus") != window_id:
@@ -1717,16 +1757,22 @@ def deliver(request, config, held):
             field, value = chat_input(driver, desktop.tree(window_id), name)
             if not field or not field.get("states", {}).get("focused") or not collapse(value):
                 return
-            if expected.startswith(collapse(value)) or (mentions and
+            partial = collapse(value)
+            if driver == "qq" and mentions:
+                for actual, intended in zip(qq_mentions(field), wanted):
+                    partial = partial.replace("@" + collapse(actual), "@" + collapse(intended), 1)
+                prefix, marker, query = partial.rpartition("@")
+                if marker and query and any(accounts[m].startswith(query) for m in mentions):
+                    partial = prefix + marker
+            if expected.startswith(partial) or (driver == "wechat" and mentions and
                     without_mentions(body, mentions).startswith(without_mentions(value, mentions))):
                 clear_input(desktop)
 
         try:
-            type_text(desktop, driver, window_id, tree, name, body, mentions)
+            type_text(desktop, driver, window_id, tree, name, body, mentions, accounts)
         except AdapterError:
             clear_partial()
             raise
-        wanted = sum(1 for is_mention, _ in mention_parts(body, mentions) if is_mention)
 
         def current_chat():
             if compact:
@@ -1740,10 +1786,12 @@ def deliver(request, config, held):
             node, typed = chat_input(driver, current, name)
             if node is None:
                 return None
+            if driver == "qq" and mentions:
+                return current if qq_mentions(node) == wanted and collapse(typed) == expected else None
             if not mentions:
                 return current if collapse(typed) == expected else None
             pills = typed.count("\ufffc") + sum(typed.count("@" + m) for m in mentions)
-            return current if pills >= wanted and without_mentions(typed, mentions) == without_mentions(body, mentions) \
+            return current if pills >= len(wanted) and without_mentions(typed, mentions) == without_mentions(body, mentions) \
                 else None
         tree = typed_in() or wait_for(typed_in, 2, every=0.1)
         if not tree:

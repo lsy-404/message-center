@@ -2037,7 +2037,13 @@ async function readThreadMessages(env, scope, { before = "", after = "", limit =
         CASE WHEN m.direction = 'outbound' AND m.delivery_state = 'delivered' THEN (
           SELECT MAX(s.completed_at) FROM commands s WHERE s.message_id = m.id
             AND s.kind IN ('send_text', 'send_message_with_files') AND s.state = 'completed'
-        ) END AS sent_at FROM (
+        ) END AS sent_at,
+        CASE WHEN m.direction = 'outbound' AND m.delivery_state = 'failed' THEN (
+          SELECT json_extract(s.result_json, '$.error') FROM commands s
+          WHERE s.connector_id = m.connector_id AND s.message_id = m.id AND s.state = 'failed'
+            AND s.kind IN ('send_text', 'send_message_with_files')
+          ORDER BY s.created_at DESC LIMIT 1
+        ) END AS send_error FROM (
       SELECT * FROM messages WHERE ${where}
       ${ordering}
     ) m LEFT JOIN sender_avatars a
@@ -2097,6 +2103,8 @@ async function readThreadMessages(env, scope, { before = "", after = "", limit =
       senderAvatarPath: row.sender_avatar_sha256
         ? `${BASE_PATH}/api/sender-avatars/${row.connector_id}/${row.sender_id}?v=${encodeURIComponent(row.sender_avatar_sha256)}` : null,
       deliveryState: row.delivery_state, queueClass: row.queue_class, occurredAt: row.occurred_at,
+      ...(["mention_unavailable", "mention_identity_unknown", "mention_mismatch"].includes(row.send_error)
+        ? { sendError: row.send_error } : {}),
       authorRole: row.direction !== "outbound" ? "contact"
         : String(row.created_by || "").startsWith("agent:") ? "agent" : "owner",
       agentRead: row.agent_state ? row.agent_state !== "pending" : null,
@@ -2936,6 +2944,17 @@ function normalizedMentions(value, body) {
   return names;
 }
 
+async function qqMentionAccounts(env, conversationId, mentions) {
+  const rows = await env.DB.prepare(`
+    SELECT sender_name, MIN(sender_id) AS sender_id FROM messages
+    WHERE conversation_id = ? AND direction = 'inbound' AND sender_id GLOB 'qq-[0-9]*'
+      AND sender_name IN (SELECT value FROM json_each(?))
+    GROUP BY sender_name HAVING COUNT(DISTINCT sender_id) = 1
+  `).bind(conversationId, JSON.stringify(mentions)).all();
+  const accounts = new Map((rows.results || []).map(row => [row.sender_name, row.sender_id.slice(3)]));
+  return Object.fromEntries(mentions.map(name => [name, accounts.get(name) || ""]));
+}
+
 function isMentionableGroup(conversation) {
   return conversation.conversation_type === "group" && (conversation.connector_kind === "qq" || conversation.connector_kind === "wechat");
 }
@@ -3037,6 +3056,8 @@ async function queueOutbound(env, input, retryDepth = 0) {
     ? await prepareEmailDelivery(env, conversation, input, mailRequest, attachmentIds)
     : null;
   if (mentions.length && !isMentionableGroup(conversation)) throw new Error("mentions_group_only");
+  const mentionAccounts = mentions.length && conversation.connector_kind === "qq"
+    ? await qqMentionAccounts(env, input.conversationId, mentions) : undefined;
   const stamp = now();
   // The claim belongs to this execution attempt, not to the public idempotency key. Two
   // concurrent retries must never be able to release or consume each other's attachments.
@@ -3137,7 +3158,7 @@ async function queueOutbound(env, input, retryDepth = 0) {
     `).bind(commandId, conversation.connector_id, input.conversationId, messageId,
       files.length ? "send_message_with_files" : "send_text",
       JSON.stringify({ externalConversationId: conversation.external_id, body,
-        ...(mentions.length ? { mentions } : {}),
+        ...(mentions.length ? { mentions, mentionAccounts } : {}),
         ...(emailDelivery ? { mailRequest } : {}),
         attachments: files.map((file) => ({ ...file, downloadPath: `/api/files/${file.id}` })) }),
       emailDelivery ? "manual_review" : "pending", input.idempotencyKey, input.userId, stamp, messageId),
@@ -3246,7 +3267,7 @@ async function retryHumanSend(env, identity, messageId) {
   if (!validId(messageId)) throw new Error("invalid_retry_request");
   // A failed send never left the device, so it goes again under a new key, as the device ledger replays a known key.
   const failed = await env.DB.prepare(`
-    SELECT c.id, c.connector_id FROM commands c
+    SELECT c.id, c.connector_id, c.conversation_id, c.payload_json, k.kind AS connector_kind FROM commands c
     JOIN messages m ON m.id = c.message_id
     JOIN connector_instances k ON k.id = c.connector_id
     WHERE c.message_id = ? AND c.kind IN ('send_text', 'send_message_with_files') AND c.state = 'failed'
@@ -3254,6 +3275,16 @@ async function retryHumanSend(env, identity, messageId) {
     ORDER BY c.created_at DESC LIMIT 1
   `).bind(messageId, identity.id).first();
   if (!failed) throw new Error("message_not_retryable");
+  const payload = JSON.parse(failed.payload_json);
+  if (failed.connector_kind === "qq" && payload.mentions?.length) {
+    const accounts = await qqMentionAccounts(env, failed.conversation_id, payload.mentions);
+    // A retry may resolve a missing account but must never switch to a different person.
+    for (const name of payload.mentions) {
+      const original = payload.mentionAccounts?.[name];
+      if (original && original !== accounts[name]) throw new Error("mention_identity_changed");
+    }
+    payload.mentionAccounts = accounts;
+  }
   const commandId = crypto.randomUUID();
   const stamp = now();
   const queued = "EXISTS (SELECT 1 FROM commands WHERE id = ?)";
@@ -3263,12 +3294,12 @@ async function retryHumanSend(env, identity, messageId) {
         id, connector_id, conversation_id, message_id, kind, payload_json, state,
         idempotency_key, attempts, created_by, created_at
       )
-      SELECT ?, c.connector_id, c.conversation_id, c.message_id, c.kind, c.payload_json, 'pending', ?, 0, ?, ?
+      SELECT ?, c.connector_id, c.conversation_id, c.message_id, c.kind, ?, 'pending', ?, 0, ?, ?
       FROM commands c JOIN messages m ON m.id = c.message_id
       WHERE c.id = ? AND c.state = 'failed' AND m.delivery_state = 'failed'
         AND NOT EXISTS (SELECT 1 FROM commands n WHERE n.message_id = c.message_id AND n.id != c.id
           AND n.created_at >= c.created_at)
-    `).bind(commandId, `retry-${commandId}`, identity.id, stamp, failed.id),
+    `).bind(commandId, JSON.stringify(payload), `retry-${commandId}`, identity.id, stamp, failed.id),
     env.DB.prepare(`UPDATE messages SET delivery_state = 'queued' WHERE id = ? AND ${queued}`).bind(messageId, commandId),
     env.DB.prepare(`UPDATE attachments SET state = 'queued' WHERE message_id = ? AND ${queued}`).bind(messageId, commandId),
   ]);
@@ -4423,7 +4454,7 @@ function statusForError(message) {
   if (message === "request_too_large") return 413;
   if (message === "idempotency_key_conflict" || message === "idempotency_request_in_progress" ||
       message === "inbound_file_cleanup_in_progress" || message === "conversation_already_linked" ||
-      message === "message_not_retryable" || message === "message_in_flight" ||
+      message === "message_not_retryable" || message === "mention_identity_changed" || message === "message_in_flight" ||
       message === "message_not_recallable" || message === "recall_window_closed" ||
       message === "operation_not_running") return 409;
   if (message === "device_unreachable") return 503;

@@ -1098,6 +1098,7 @@ class Relay:
             "externalConversationId": payload.get("externalConversationId"),
             "body": payload.get("body", ""), "attachments": payload.get("attachments", []),
             "files": payload.get("files", []), "mentions": payload.get("mentions") or [], "senderName": payload.get("senderName"),
+            **({"mentionAccounts": payload["mentionAccounts"]} if payload.get("mentionAccounts") else {}),
         }).encode("utf-8")).hexdigest()
         row = self.db.execute("SELECT state,result,retryable,fingerprint FROM command_ledger WHERE connector_id=? AND idempotency_key=?",
                               (self.connector, key)).fetchone()
@@ -1170,6 +1171,7 @@ class Relay:
                 else:
                     request.update({"op": "send", "body": payload.get("body", ""),
                                     "mentions": payload.get("mentions") or [],
+                                    "mentionAccounts": payload.get("mentionAccounts") or {},
                                     "confirmed": True, "targetConfirmed": True,
                                     "attachments": downloaded})
                 if driver == "sms":
