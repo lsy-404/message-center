@@ -11,7 +11,7 @@ ME 提供统一收件箱、聊天、邮件、短信和设备管理。消息 Work
 - 网页是会话列表、消息线程与输入框。实例设置了远程桌面时，可在“解析”与“远程视图”之间切换；远程视图嵌入设备控制台的 `/devices/desktop?desktop=<nativeDesktop>`，由设备控制台提供并鉴权，本 Worker 不转发。
 - `wrangler.jsonc`：本地开发与 Wrangler 生产部署配置。
 - 客户端登录态和供应商凭据只保留在设备 relay 或对应云 relay 中。
-- relay 只向 `message.example.com` 发起出站 HTTPS。
+- relay 只向 `https://me.example.com/messages` 发起出站 HTTPS；Worker 不绑定自定义域名，只经设备控制台的 service binding 在 `/messages` 下提供。
 
 ## 多账号与能力声明
 

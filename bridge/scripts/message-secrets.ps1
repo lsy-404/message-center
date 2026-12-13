@@ -5,7 +5,7 @@ param(
   [string]$SecretPath = (Join-Path $env:LOCALAPPDATA 'MessageCenter\secrets.dpapi.json'),
   [string]$WorkerProject = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\cloudflare-worker')),
   [string]$RelayProject = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')),
-  [string]$MessageUrl = $(if ($env:BRIDGE_MESSAGE_URL) { $env:BRIDGE_MESSAGE_URL } else { 'https://message.example.com' }),
+  [string]$MessageUrl = $(if ($env:BRIDGE_MESSAGE_URL) { $env:BRIDGE_MESSAGE_URL } else { 'https://me.example.com/messages' }),
   [switch]$ForceRotate,
   [string[]]$ConnectorTokenIds = @(),
   [string]$ConnectorId,

@@ -110,11 +110,11 @@ pnpm cloud:deploy
 
 ## 统一 Worker relay
 
-`unified-relay` 连接 `message.example.com` 的多实例协议。每个本地 profile 映射到一个独立实例，并声明账号标签、备注和实际能力；同一渠道可以注册多个实例，能力不会互相继承。
+`unified-relay` 连接 `https://me.example.com/messages` 的多实例协议。每个本地 profile 映射到一个独立实例，并声明账号标签、备注和实际能力；同一渠道可以注册多个实例，能力不会互相继承。
 
 ```powershell
 $env:BRIDGE_MCP_CONFIG = (Resolve-Path .\config.json)
-$env:BRIDGE_MESSAGE_URL = "https://message.example.com"
+$env:BRIDGE_MESSAGE_URL = "https://me.example.com/messages"
 # 从密钥管理器注入 JSON：connectorId -> 专属 token
 $env:BRIDGE_MESSAGE_CONNECTOR_TOKENS = $connectorTokensJson
 $env:BRIDGE_MESSAGE_CONNECTORS = @'

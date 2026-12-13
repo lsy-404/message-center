@@ -23,12 +23,6 @@
 	"triggers": {
 		"crons": ["17 * * * *", "* * * * *"]
 	},
-	"routes": [
-		{
-			"pattern": "message.example.com",
-			"custom_domain": true
-		}
-	],
 	"d1_databases": [
 		{
 			"binding": "DB",

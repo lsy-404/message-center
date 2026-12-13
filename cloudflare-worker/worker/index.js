@@ -5207,7 +5207,6 @@ async function providerRoute(request, env, url) {
 
 export { CommandSignal } from "./command-signal.js";
 
-const LEGACY_PAGES = new Set(["/", "/app", "/index.html", "/login"]);
 
 export default {
   async email(message, env, ctx) {
@@ -5237,16 +5236,7 @@ export default {
     const url = new URL(publicUrl);
     try {
       if (url.pathname === BASE_PATH) return redirect("/");
-      if (url.pathname.startsWith(BASE_PATH + "/")) {
-        url.pathname = url.pathname.slice(BASE_PATH.length);
-      } else if (request.method === "GET" && LEGACY_PAGES.has(url.pathname)) {
-        // Browser pages moved under the base; unprefixed machine routes stay until clients are switched.
-        return Response.redirect(new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + "/" + url.search, 308);
-      }
-      if (request.method === "GET" && ["/", "/app", "/index.html", "/mail"].includes(url.pathname) && env.OIDC_REDIRECT_URI) {
-        const origin = new URL(env.OIDC_REDIRECT_URI).origin;
-        if (publicUrl.origin !== origin) return Response.redirect(origin + BASE_PATH + url.pathname + url.search, 308);
-      }
+      if (url.pathname.startsWith(BASE_PATH + "/")) url.pathname = url.pathname.slice(BASE_PATH.length);
       if (url.pathname === "/healthz" && request.method === "GET") {
         return json({ ok: true, service: "message-center", architecture: "cloudflare-worker", storage: ["D1", "R2"] });
       }
