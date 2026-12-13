@@ -204,12 +204,14 @@ class GroupSpace:
             remaining -= 5
         tree = self.scroll(remaining)
         previous = None
+        stalled = False
         for _ in range(14):
             keys = [anchor(item) for item, _ in entries(tree, limit)]
             if after in keys:
                 return tree
-            if keys == previous:
+            if stalled and keys == previous:
                 break
+            stalled = keys == previous
             previous = keys
             tree = self.scroll(2)
         raise AdapterError("group_space_changed")
@@ -283,7 +285,12 @@ class GroupSpace:
                 rows = list(entries(tree, limit))
                 current = [row_id(item) for item, _ in rows]
                 if current == previous and target_id not in current:
-                    break
+                    # QQ can append a batch below the viewport without changing the visible rows.
+                    tree = self.scroll(step)
+                    rows = list(entries(tree, limit))
+                    current = [row_id(item) for item, _ in rows]
+                    if current == previous:
+                        break
                 if not set(previous).intersection(current):
                     raise AdapterError("group_space_changed")
             if not rows:
