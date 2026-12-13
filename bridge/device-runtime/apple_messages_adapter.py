@@ -177,6 +177,18 @@ def database_generation(path):
     return "%s:%s:%s" % (info.st_dev, info.st_ino, getattr(info, "st_birthtime", 0))
 
 
+def same_database(previous, current):
+    if previous == current:
+        return True
+    if not isinstance(previous, str):
+        return False
+    # macOS can assign a different device number when remounting the same volume.
+    old_device, _, old_file = previous.partition(":")
+    _, inode, created = current.split(":")
+    return (old_device.isdecimal() and int(inode) > 0 and float(created) > 0
+            and old_file == f"{inode}:{created}")
+
+
 def scan_page(db, request, source, service, address, aliases):
     position = db.execute("""
         SELECT MAX(COALESCE((SELECT MAX(ROWID) FROM message), 0),
@@ -192,14 +204,14 @@ def scan_page(db, request, source, service, address, aliases):
     if not isinstance(previous, dict) or any(type(previous.get(key)) is not int or previous[key] < 0
                                              for key in ("rowid", "startNs")):
         raise MessagesError("messages_cursor_invalid")
-    if previous.get("source") != source or position < previous["rowid"]:
+    if not same_database(previous.get("source"), source) or position < previous["rowid"]:
         raise MessagesError("messages_db_changed")
     if previous.get("line") != line:
         raise MessagesError("messages_line_changed")
 
     limit = request["limit"]
     remaining = request["maxBytes"] - 2048
-    cursor = {key: previous[key] for key in ("source", "line", "rowid", "startNs")}
+    cursor = {"source": source, "line": line, "rowid": previous["rowid"], "startNs": previous["startNs"]}
     rows = db.execute(CANDIDATES, (cursor["rowid"], service, limit + 1)).fetchall()
     messages = []
     for item in rows[:limit]:
