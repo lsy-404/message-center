@@ -4252,7 +4252,53 @@ async function agentTool(env, name, args) {
       createdAt: row.created_at,
     })) };
   }
+  if (name === "download_conversation_file") return downloadAgentFile(env, args.fileId);
+  if (name === "list_devices") return listMonitoredDevices(env, args.deviceId);
   throw new Error("tool_not_found");
+}
+
+const AGENT_FILE_LIMIT = 8 * 1024 * 1024;
+
+async function downloadAgentFile(env, fileId) {
+  if (!validId(fileId)) throw new Error("invalid_file_id");
+  const row = await env.DB.prepare(`
+    SELECT a.id, a.file_name, a.mime_type, a.size_bytes, a.sha256, a.object_key, m.conversation_id,
+      c.trust_tier, c.agent_policy_json, k.agent_access
+    FROM attachments a JOIN messages m ON m.id = a.message_id
+    JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = m.connector_id WHERE a.id = ?
+  `).bind(fileId).first();
+  const policy = normalizedPolicy(safeJson(row?.agent_policy_json, DEFAULT_POLICY));
+  if (!row || !row.agent_access || row.agent_access === "none" || row.trust_tier !== "trusted" || !policy.enabled ||
+      !policy.allowedActions.includes("files_download")) throw new Error("files_download_not_allowed_by_policy");
+  if (!row.object_key) throw new Error("file_not_stored");
+  if (Number(row.size_bytes) > AGENT_FILE_LIMIT) throw new Error("file_too_large_for_mcp");
+  const object = await env.FILES.get(row.object_key);
+  if (!object) throw new Error("file_not_found");
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  if (bytes.byteLength > AGENT_FILE_LIMIT) throw new Error("file_too_large_for_mcp");
+  let binary = "";
+  // Chunked so the spread stays under the engine's argument limit.
+  for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  const mimeType = String(row.mime_type || "application/octet-stream");
+  return { file: { id: row.id, conversationId: row.conversation_id, fileName: row.file_name, mimeType,
+    sizeBytes: bytes.byteLength, sha256: row.sha256 }, blob: btoa(binary) };
+}
+
+async function listMonitoredDevices(env, deviceId) {
+  if (!env.DEVICES || typeof env.DEVICES_READ_TOKEN !== "string" || !env.DEVICES_READ_TOKEN) {
+    throw new Error("device_monitor_not_configured");
+  }
+  if (deviceId !== undefined && (typeof deviceId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_#-]{0,63}$/.test(deviceId))) {
+    throw new Error("invalid_device_id");
+  }
+  const origin = env.DEVICES_ORIGIN || "https://me.leisiyu.dev";
+  const path = deviceId ? `/api/health/devices/${encodeURIComponent(deviceId)}` : "/api/health";
+  const response = await env.DEVICES.fetch(new Request(origin + path, {
+    headers: { authorization: `Bearer ${env.DEVICES_READ_TOKEN}`, accept: "application/json" } }));
+  if (response.status === 404) throw new Error("device_not_found");
+  if (!response.ok) throw new Error(`device_monitor_${response.status}`);
+  return response.json();
 }
 
 const MCP_TOOLS = [
@@ -4290,7 +4336,22 @@ const MCP_TOOLS = [
       conversationIds: { type: "array", maxItems: 50, items: { type: "string" } } } } },
   { name: "list_conversation_files", description: "List files from a conversation only when its policy grants files_read.",
     inputSchema: { type: "object", additionalProperties: false, properties: { conversationId: { type: "string" } }, required: ["conversationId"] } },
+  { name: "download_conversation_file", description: "Return the bytes of a stored file (8 MiB at most) only when its conversation policy grants files_download. Images come back as image content, other files as an embedded resource blob.",
+    inputSchema: { type: "object", additionalProperties: false, properties: { fileId: { type: "string" } }, required: ["fileId"] } },
+  { name: "list_devices", description: "Read-only status of the owner's monitored devices from ME: lifecycle, online/degraded/offline state, last report, CPU, memory, disk, GPU, checks and services. Pass deviceId for one device. The device scope is set by ME's read credential.",
+    inputSchema: { type: "object", additionalProperties: false, properties: { deviceId: { type: "string" } } } },
 ];
+
+function mcpToolResult(name, value) {
+  if (name !== "download_conversation_file") {
+    return { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value };
+  }
+  const { file, blob } = value;
+  const body = /^image\/(?:png|jpeg|gif|webp)$/.test(file.mimeType)
+    ? { type: "image", data: blob, mimeType: file.mimeType }
+    : { type: "resource", resource: { uri: `message-center://files/${file.id}`, mimeType: file.mimeType, blob } };
+  return { content: [{ type: "text", text: JSON.stringify(file) }, body], structuredContent: { file } };
+}
 
 async function mcp(request, env) {
   if (!await hasRole(request, env, "agent")) return fail("unauthorized", 401);
@@ -4314,9 +4375,7 @@ async function mcp(request, env) {
   if (body.method === "tools/call") {
     try {
       const value = await agentTool(env, body.params?.name, body.params?.arguments || {});
-      return json({ jsonrpc: "2.0", id: body.id, result: {
-        content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value,
-      }});
+      return json({ jsonrpc: "2.0", id: body.id, result: mcpToolResult(body.params?.name, value) });
     } catch (caught) {
       return json({ jsonrpc: "2.0", id: body.id, result: { isError: true,
         content: [{ type: "text", text: caught instanceof Error ? caught.message : String(caught) }] } });

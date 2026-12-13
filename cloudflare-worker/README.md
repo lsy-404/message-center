@@ -38,8 +38,9 @@ ME 提供统一收件箱、聊天、邮件、短信和设备管理。消息 Work
 - `OIDC_CLIENT_SECRET` 与 `SESSION_SECRET` 是 Worker secrets，不能放入 `vars`、仓库、命令参数或日志。会话密钥独立于 OIDC 客户端密钥。Cloudflare Access 可以作为额外网络边界，但不能替代 Worker 的 OIDC 会话和管理员角色验证。
 - 设备/云 relay：生产环境使用 `CONNECTOR_TOKENS` JSON secret（`connectorId -> token`）。每个请求必须同时携带 `x-connector-id` 和该实例的 bearer，实例之间不能互相冒充。迁移期若确实只接一个实例，可同时设置 `CONNECTOR_TOKEN` 与 `LEGACY_CONNECTOR_ID`；未绑定实例的旧 token 不会被接受。
 - MCP agent：`AGENT_TOKEN` bearer。
+- 设备状态：`DEVICES` service binding 指向 ME 的 `network-control` Worker，`DEVICES_READ_TOKEN` secret 是在 ME 设备监控里创建的只读消费者凭据（可限定设备与有效期）；`DEVICES_ORIGIN` 可覆盖默认的 `https://me.leisiyu.dev`。两者缺一时 `list_devices` 返回 `device_monitor_not_configured`。不要给消息中心 ME 的 connect key，它带远程控制权限。
 - Provider 接口：`PROVIDER_TOKEN` bearer，见下节「Provider 接口」。
-- `CONNECTOR_TOKENS`、`CONNECTOR_TOKEN`、`AGENT_TOKEN`、`PROVIDER_TOKEN`、`OIDC_CLIENT_SECRET` 和 `SESSION_SECRET` 都必须作为 Worker secrets 注入，源码和日志中不保存。
+- `CONNECTOR_TOKENS`、`CONNECTOR_TOKEN`、`AGENT_TOKEN`、`PROVIDER_TOKEN`、`DEVICES_READ_TOKEN`、`OIDC_CLIENT_SECRET` 和 `SESSION_SECRET` 都必须作为 Worker secrets 注入，源码和日志中不保存。
 - 会话默认不可信，只有显式策略才能赋予 agent 项目、动作和回复范围。
 
 ## Provider 接口
@@ -63,7 +64,7 @@ ME 提供统一收件箱、聊天、邮件、短信和设备管理。消息 Work
 - 提及与显式请求附带最多 20 条此前消息上下文。上下文与正文同样是不可信输入，不会扩大项目和动作授权。
 - 普通群聊只提取纯文本，每 5 分钟批量写入统一消息流，并标记 `queue_class=background`；不包含文件、图片、视频、语音或表情包，默认保留 30 天。后台消息和即时消息在收件箱中等价展示，但后台消息不能进入 Agent 即时队列。
 - 原生折叠与消息盒字段规范化为 `normal`、`folded`、`message_box` 或 `unknown`；原生置顶独立规范化为 `is_pinned`，原生免打扰为 `is_muted`（收件箱会话的 `muted`）。网页按置顶优先排序并显示状态，但不会把接入实例名称重复写入会话行或消息详情。
-- 远程 MCP 使用 `listen_messages` 非破坏性查看即时候选、`claim_message` 原子领取、`consume_message` 完成或释放租约，并通过 `reply_message` 形成双向回复（会话策略须含 `send_text`），`owner_activity` 只读返回主人最近的出站时间；旧工具名保留为兼容别名。
+- 远程 MCP 使用 `listen_messages` 非破坏性查看即时候选、`claim_message` 原子领取、`consume_message` 完成或释放租约，并通过 `reply_message` 形成双向回复（会话策略须含 `send_text`），`owner_activity` 只读返回主人最近的出站时间；`list_conversation_files` 列出策略含 `files_read` 的会话文件，`download_conversation_file` 在策略含 `files_download` 时直接返回文件内容（图片为 image 内容，其他为内嵌 resource blob，上限 8 MiB）；`list_devices` 只读返回 ME 监控的设备状态；旧工具名保留为兼容别名。
 - inbox 消息附带只读的 `authorRole`（`contact`、`owner` 或 `agent`）与 `agentRead`（Agent 是否已领取该消息；未进入即时队列为 `null`），不返回 Agent consumer ID 或队列内部状态。网页据此区分 AI 代发与本人发送，并在 Agent 已领取的入站消息下标注“AI 已读”，不标注未读。
 - 网页把 QQ/微信正文中的行首标签渲染为富内容：`[引用] 作者：内容`、`[reply:type-7]` 与微信复制格式 `「作者：内容」` + 虚线分隔显示为引用块；`[小程序]`、`[QQ小程序]`、`[链接]`、`[分享]`、`[卡片]`、`[聊天记录]`、`[视频号]`、`[音乐]`、`[位置]`、`[名片]`、`[公众号]` 后接 `标题 · 摘要 · 来源` 显示为卡片；`[转账]`、`[红包]` 显示为金额卡片，`[拍一拍]` 显示为居中提示；`[picture:…]`、`[file:…]`、`[voice:…]`、`[video:…]`、`[sticker:…]`、`[图片]` 等显示为媒体标签，`[kind:type-N]` 显示为可读名称。标签只在行首生效，其余文字原样显示；会话列表摘要使用同一规则压缩为一行。
 
