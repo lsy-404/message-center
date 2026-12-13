@@ -747,8 +747,7 @@ def open_client(desktop, driver, target=None, compact=False):
                 if field and not draft:
                     return window_id, chat
             tree = desktop.tree(window_id)
-            if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
-                raise AdapterError("client_signed_out")
+            check_sign_in(desktop, driver, window_id, tree)
             if target and window.get("focused") and not window.get("minimized") and chat_input(driver, tree, target)[0]:
                 return window_id, tree
             if main_rows(driver, tree) is None and not in_folder(driver, tree):
@@ -802,26 +801,62 @@ def scan_view(desktop, driver):
     for window in windows:
         window_id = int(window["id"])
         tree = desktop.tree(window_id)
-        if any(text_of(node).startswith(app["sign_in"]) for node in walk(tree)):
-            raise AdapterError("client_signed_out")
+        check_sign_in(desktop, driver, window_id, tree)
         if main_rows(driver, tree) is not None or in_folder(driver, tree) or control_in(tree, tab):
             return window_id, tree
     recover_sign_in(desktop, driver, windows)
     return None, None
 
 
+def login_button(driver, tree):
+    """The saved account's one-press login button on a client's login page, when it is there and enabled."""
+    return next((n for n in walk(tree) if n.get("role") in ("button", "push button")
+                 and (n.get("name") or "").strip() in LOGIN_BUTTONS[driver]
+                 and (n.get("states") or {}).get("enabled", True)), None)
+
+
+# A shell test inside the container that allows one login confirmation per client every ten minutes, so a page that
+# keeps the button (a phone confirmation that was declined) is not pressed in a loop.
+LOGIN_PRESS_GATE = ('f=/tmp/mc-login-press-$0; [ -f "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt {} ] '
+                    '&& exit 1; touch "$f"').format(CLIENT_RESTART_GAP_S)
+
+
+def confirm_login(desktop, driver, window_id, button):
+    """Confirms the saved account's login the way a person would: focuses the login window and presses Enter, which
+    activates its default button; presses the button itself when the page is still there."""
+    try:
+        desktop.exec("sh", "-c", LOGIN_PRESS_GATE, driver)
+    except AdapterError:
+        raise AdapterError("client_signed_out")
+    desktop.activate(window_id)
+    desktop.key("Return")
+    time.sleep(2)
+    still = login_button(driver, desktop.tree(window_id))
+    if still is not None:
+        desktop.press(still)
+    raise AdapterError("client_signing_in")
+
+
+def check_sign_in(desktop, driver, window_id, tree):
+    """Raises when the window is a login page: confirms a saved account's login, else reports the sign-out."""
+    # Enter in a chat window would send its draft, so only a window without the chat list counts as a login page.
+    if main_rows(driver, tree) is not None or in_folder(driver, tree):
+        return
+    button = login_button(driver, tree)
+    if button is not None:
+        confirm_login(desktop, driver, window_id, button)
+    if any(text_of(node).startswith(APPS[driver]["sign_in"]) for node in walk(tree)):
+        raise AdapterError("client_signed_out")
+
+
 def recover_sign_in(desktop, driver, windows):
-    """Signs a client back in from the page a failed start leaves on screen: presses the saved account's login button,
-    or restarts the client when it reports no network. Raises with what it did; returns when it sees neither page."""
+    """Signs a client back in from the page a failed start leaves on screen: confirms the saved account's login, or
+    restarts the client when it reports no network. Raises with what it did; returns when it sees neither page."""
     for window in windows:
         window_id = int(window["id"])
         tree = desktop.tree(window_id)
-        button = next((n for n in walk(tree) if n.get("role") in ("button", "push button")
-                       and (n.get("name") or "").strip() in LOGIN_BUTTONS[driver]
-                       and (n.get("states") or {}).get("enabled", True)), None)
-        if button is not None:
-            desktop.press(button)
-            raise AdapterError("client_signing_in")
+        if login_button(driver, tree) is not None:
+            check_sign_in(desktop, driver, window_id, tree)
         if any(text_of(n).strip() in OFFLINE_TEXTS for n in walk(tree)):
             raise AdapterError("client_restarting" if desktop.restart_client(driver) else "client_offline")
 

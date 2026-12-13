@@ -506,11 +506,19 @@ async function heartbeatConnector(request, env) {
     throw new Error("invalid_connector_state");
   }
   const stamp = now();
+  const previous = await env.DB.prepare(
+    "SELECT json_extract(configuration_json, '$.error') AS error, display_name, kind FROM connector_instances WHERE id = ?",
+  ).bind(connectorId).first();
   const result = await env.DB.prepare(`
     UPDATE connector_instances SET state = ?, last_seen_at = ?, configuration_json = ?, updated_at = ?
     WHERE id = ?
   `).bind(connectorState, stamp, JSON.stringify(body.status || {}), stamp, connectorId).run();
   if (!count(result.meta?.changes)) throw new Error("connector_not_found");
+  if (body.status?.error === "client_signed_out" && previous?.error !== "client_signed_out") {
+    const name = String(previous?.display_name || previous?.kind || connectorId);
+    await deliverPush(env, { view: "chat", title: `${name} 需要重新登录`.slice(0, 100),
+      body: "客户端停在登录页，需要扫码或在手机上确认。", tag: `sign-in:${connectorId}` });
+  }
   return json({ ok: true, observedAt: stamp });
 }
 
