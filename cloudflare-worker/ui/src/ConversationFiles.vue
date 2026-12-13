@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { FluentButton } from '@platform-kit/fluent/vue'
 import { appPath } from './base'
 import GroupSpace from './GroupSpace.vue'
@@ -12,11 +12,13 @@ type Entry = {
 const props = defineProps<{
   api: <T>(path: string, options?: RequestInit) => Promise<T>
   conversation: string
+  open: boolean
   nativeAvailable: boolean
 }>()
 const emit = defineEmits<{ close: [], locate: [id: string], native: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const tab = ref<'files' | 'space'>('files')
+const filesActive = computed(() => props.open && tab.value === 'files')
 const openedSpace = ref(false)
 function openSpace() { openedSpace.value = true; tab.value = 'space' }
 const search = ref('')
@@ -42,7 +44,7 @@ let closed = false
 
 function schedule() {
   clearTimeout(poll)
-  if (!closed && waiting.value) poll = window.setTimeout(() => void load(0, true), 3000)
+  if (!closed && filesActive.value && waiting.value) poll = window.setTimeout(() => void load(0, true), 3000)
 }
 async function load(offset = 0, refresh = false) {
   const token = ++generation
@@ -84,20 +86,21 @@ async function retrieve(row: Entry) {
   }
 }
 
-watch(() => props.conversation, () => {
-  generation++
-  clearTimeout(timer)
-  clearTimeout(poll)
-  tab.value = 'files'
-  openedSpace.value = false
-  preview.value = null
-  search.value = ''
-  clearTimeout(timer)
-  items.value = []
-  next.value = null
-  error.value = ''
-  void load()
-}, { flush: 'sync' })
+watch([dialog, () => props.open], ([element, open]) => {
+  if (open) element?.showModal()
+  else {
+    element?.close()
+    preview.value = null
+  }
+}, { flush: 'post' })
+watch(filesActive, (active) => {
+  if (active) void load(0, items.value.length > 0)
+  else {
+    generation++
+    clearTimeout(timer)
+    clearTimeout(poll)
+  }
+}, { immediate: true })
 watch(search, () => {
   generation++
   clearTimeout(timer)
@@ -107,7 +110,6 @@ watch(search, () => {
   loading.value = true
   timer = window.setTimeout(() => void load(), 250)
 }, { flush: 'sync' })
-onMounted(() => { dialog.value?.showModal(); void load() })
 onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeout(poll) })
 </script>
 
@@ -122,7 +124,10 @@ onUnmounted(() => { closed = true; generation++; clearTimeout(timer); clearTimeo
       <button type="button" :aria-pressed="tab === 'space'" @click="openSpace">群空间</button>
       <small v-if="tab === 'files'">读取群空间会打开 QQ，可能标为已读</small>
     </nav>
-    <GroupSpace v-if="openedSpace" v-show="!preview && tab === 'space'" :api="api" :conversation="conversation" :native-available="nativeAvailable" @native="emit('native')" />
+    <GroupSpace
+      v-if="openedSpace" v-show="tab === 'space'" :active="open && tab === 'space'"
+      :api="api" :conversation="conversation" :native-available="nativeAvailable" @native="emit('native')"
+    />
     <FilePreview v-if="preview && preview.file" :id="preview.file" :name="preview.name" :size="preview.size" />
     <template v-if="tab === 'files'">
       <div v-show="!preview" class="tools">

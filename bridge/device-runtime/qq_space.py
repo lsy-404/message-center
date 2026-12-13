@@ -94,7 +94,8 @@ class GroupSpace:
         self.desktop.tool("look", window=window)
         self.wait(lambda: self.desktop.call("/desktop").get("focus") == window, 2)
         tree = self.current()
-        if query and not find(tree, lambda n: n.get("role") == "entry" and n.get("text") == query):
+        entry = self.search_field(tree)
+        if ((entry or {}).get("text") or "") != query:
             raise AdapterError("group_space_changed")
         return tree
 
@@ -153,18 +154,19 @@ class GroupSpace:
                      any(s in text_of(n) for s in ("暂无文件", "没有文件", "暂无相关", "未找到", "暂无搜索结果", "个文件")))) or \
             any(n.get("role") == "static" and SIZE.fullmatch(label(n)) for n in walk(tree))
 
+    @staticmethod
+    def search_field(tree):
+        return find(tree, lambda n: n.get("role") == "entry" and n.get("bounds")
+                    and n["bounds"]["y"] < tree["bounds"]["y"] + 40)
+
     def search(self, tree, query):
-        top = tree["bounds"]["y"]
-        def field(t):
-            return find(t, lambda n: n.get("role") == "entry" and n.get("bounds")
-                        and n["bounds"]["y"] < top + 40)
-        entry = field(tree)
+        entry = self.search_field(tree)
         if not entry:
             raise AdapterError("group_space_unavailable")
         self.desktop.direct_press(self.window, entry)
         self.desktop.key("ctrl+a")
         self.desktop.write(query)
-        entry = field(self.current())
+        entry = self.search_field(self.current())
         if not entry or entry.get("text") != query or not entry.get("states", {}).get("focused"):
             raise AdapterError("group_space_changed")
         self.desktop.key("Return")
@@ -182,7 +184,8 @@ class GroupSpace:
         x, y = rect["x"] + rect["w"] // 2, rect["y"] + rect["h"] // 2
         if self.desktop.call("/desktop").get("focus") != self.window:
             raise AdapterError("group_space_changed")
-        self.desktop.xdotool("mousemove", str(x), str(y), "click", "--repeat", str(times), "--delay", "42", "5",
+        self.desktop.xdotool("mousemove", str(x), str(y), "click", "--repeat", str(abs(times)),
+                             "--delay", "42", "4" if times < 0 else "5",
                              "mousemove", str(x), str(rect["y"] + 14))
         time.sleep(0.34)
         for _ in range(3):
@@ -250,17 +253,22 @@ class GroupSpace:
         elif query:
             tree = self.search(tree, query)
         notches, after = 0, ""
-        if cursor:
+        if cursor and not (session and target):
             match = re.fullmatch(r"([0-9]{1,4}):([a-f0-9]{20})", cursor)
             if not match or int(match[1]) > MAX_NOTCHES:
                 raise AdapterError("group_space_changed")
             notches, after = int(match[1]), match[2]
             if not session:
                 tree = self.seek(notches, after, limit)
+        # A resumed download starts at the end of the requested page.
+        step = -2 if session and target else 2
+        expected = int(re.search(r"\d+", total)[0]) if total and not (cursor or query or folder or target) else None
         page, seen = [], set()
         previous = None
         more = None
-        for index in range(PAGE_SCROLLS + 1):
+        target_id = row_id(target) if target else None
+        last_scroll = PAGE_SCROLLS + 1 if target else PAGE_SCROLLS
+        for index in range(last_scroll + 1):
             rows = list(entries(tree, limit))
             if after:
                 boundary = next((i for i, (item, _) in enumerate(rows) if anchor(item) == after), None)
@@ -274,7 +282,7 @@ class GroupSpace:
                 tree = self.current()
                 rows = list(entries(tree, limit))
                 current = [row_id(item) for item, _ in rows]
-                if current == previous:
+                if current == previous and target_id not in current:
                     break
                 if not set(previous).intersection(current):
                     raise AdapterError("group_space_changed")
@@ -286,7 +294,7 @@ class GroupSpace:
                 if identity in seen and not target:
                     continue
                 seen.add(identity)
-                if target and row_id(target) == identity and not item["folder"]:
+                if target_id == identity and not item["folder"]:
                     if not item["canDownload"]:
                         raise AdapterError("media_too_large")
                     if current.count(identity) > 1:
@@ -297,21 +305,25 @@ class GroupSpace:
                     rect = fresh[0][1]["bounds"]
                     top = max(rect["y"] + 5, self.bounds["y"] + 142)
                     bottom = min(rect["y"] + 54, self.bounds["y"] + self.bounds["h"] - 60)
-                    if bottom <= top:
+                    center = rect["y"] + rect["h"] // 2
+                    if not top < center < bottom:
+                        step = -1 if center <= top else 1
                         continue
                     area = {"x": rect["x"] + 90, "y": top, "w": 110, "h": bottom - top}
                     return {"bounds": area}, item["name"]
                 page.append(item)
-            if index == PAGE_SCROLLS:
-                if page:
+            if expected and len(page) == expected and not any(item["folder"] for item in page):
+                break
+            if index == last_scroll:
+                if page and not target:
                     more = "{}:{}".format(notches, anchor(rows[-1][0]))
                 break
-            tree = self.scroll(2)
-            notches += 2
+            tree = self.scroll(step)
+            notches += step
         if target:
             raise AdapterError("group_space_changed")
         result = {"ok": True, "items": page, "total": total, "quota": quota, "next": more}
-        if more and request.get("keepWindow"):
+        if request.get("keepWindow") and (more or any(item["canDownload"] for item in page)):
             window = self.preserve()
             if window:
                 result["session"] = {"window": window, "total": total, "quota": quota}

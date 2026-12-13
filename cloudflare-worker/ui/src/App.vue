@@ -4657,8 +4657,9 @@ onUnmounted(() => {
       @locate="(conversation, messageId) => openTerminal({ view: conversationView, connectorId: smsSourceId, conversation, messageId })"
     />
     <ConversationFiles
-      v-if="conversationFilesOpen && selectedConversation && qqGroupFilesAvailable"
+      v-if="selectedConversation && qqGroupFilesAvailable"
       :key="selectedConversation.id"
+      :open="conversationFilesOpen"
       :conversation="selectedConversation.id"
       :api="api"
       :native-available="!!selectedConversationConnector?.native"

@@ -10,7 +10,8 @@ const kind = /\.(txt|md|csv|json|log|srt)$/i.test(props.name) ? 'text'
 const status = ref('正在打开…')
 const text = ref('')
 const objectUrl = ref('')
-let active = true
+const controller = new AbortController()
+const { signal } = controller
 function imageType(bytes: Uint8Array) {
   if (bytes.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((n, i) => bytes[i] === n)) return 'image/png'
   if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg'
@@ -23,29 +24,29 @@ onMounted(async () => {
   if (!kind) { status.value = '此格式不支持预览，请下载后打开。'; return }
   if (kind === 'text' && (props.size ?? Infinity) > 1048576) { status.value = '文本超过 1 MiB 或大小未知，请下载后打开。'; return }
   try {
-    const response = await fetch(appPath('/api/files/' + encodeURIComponent(props.id)), { cache: 'no-store', redirect: 'error' })
-    if (response.status === 404 || response.status === 410) { if (active) emit('expired'); throw new Error('expired') }
+    const response = await fetch(appPath('/api/files/' + encodeURIComponent(props.id)), { cache: 'no-store', redirect: 'error', signal })
+    if (response.status === 404 || response.status === 410) { if (!signal.aborted) emit('expired'); throw new Error('expired') }
     if (!response.ok) throw new Error('fetch')
     const blob = await response.blob()
-    if (!active) return
+    if (signal.aborted) return
     if (kind === 'text') {
       if (blob.size > 1048576) { status.value = '文本超过 1 MiB，请下载后打开。'; return }
       text.value = await blob.text()
-      if (active) status.value = ''
+      if (!signal.aborted) status.value = ''
       return
     }
     const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer())
-    if (!active) return
+    if (signal.aborted) return
     const type = kind === 'pdf' && new TextDecoder('ascii').decode(head.slice(0, 5)) === '%PDF-'
       ? 'application/pdf' : kind === 'image' ? imageType(head) : ''
     if (!type) { status.value = '文件格式与扩展名不符，请下载后查看。'; return }
     objectUrl.value = URL.createObjectURL(blob.slice(0, blob.size, type))
     status.value = ''
   } catch (error) {
-    if (active) status.value = error instanceof Error && error.message === 'expired' ? '文件已过期，请返回后重新取回。' : '无法预览，请下载后打开。'
+    if (!signal.aborted) status.value = error instanceof Error && error.message === 'expired' ? '文件已过期，请返回后重新取回。' : '无法预览，请下载后打开。'
   }
 })
-onUnmounted(() => { active = false; if (objectUrl.value) URL.revokeObjectURL(objectUrl.value) })
+onUnmounted(() => { controller.abort(); if (objectUrl.value) URL.revokeObjectURL(objectUrl.value) })
 </script>
 
 <template>

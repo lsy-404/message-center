@@ -1,33 +1,34 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { FluentButton } from '@platform-kit/fluent/vue'
 import { appPath } from './base'
 import AppIcon from './AppIcon.vue'
 import FilePreview from './FilePreview.vue'
 
 type Entry = { name: string, folder: boolean, detail: string, at: string, sender: string, downloads?: string, canDownload: boolean }
-type Row = { item: Entry, cursor: string | null, key: string }
+type Row = { item: Entry, cursor: string | null, key: string, file?: FileResult['file'] }
 type Page = { ok: true, items: Entry[], total: string, quota: string, next: string | null }
+type Directory = Pick<Page, 'total' | 'quota' | 'next'> & { rows: Row[], updated: string }
 type FileResult = { ok: true, file: { id: string, name: string, size: number } }
 const props = defineProps<{
   api: <T>(path: string, options?: RequestInit) => Promise<T>
   conversation: string
+  active: boolean
   nativeAvailable: boolean
 }>()
 const emit = defineEmits<{ native: [] }>()
-const rows = ref<Row[]>([])
+const directory = shallowRef<Directory>()
+let root: Directory | undefined
+let rootScroll = 0
 const folder = ref('')
 const search = ref('')
 const query = ref('')
-const next = ref<string | null>(null)
-const total = ref('')
-const quota = ref('')
 const busy = ref(false)
 const error = ref('')
-const preview = ref<{ file: FileResult['file'], key: string } | null>(null)
+const preview = shallowRef<{ file: FileResult['file'], row: Row } | null>(null)
 const space = ref<HTMLElement | null>(null)
 const list = ref<HTMLElement | null>(null)
-const files = new Map<string, FileResult['file']>()
+let activation = 0
 let savedScroll = 0
 let savedListScroll = 0
 let generation = 0
@@ -57,15 +58,15 @@ async function load(cursor: string | null = null) {
   try {
     const page = await props.api<Page>(path(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) })
     if (token !== generation) return
-    const merged = new Map((cursor ? rows.value : []).map((row) => [row.key, row]))
+    const merged = new Map((cursor && directory.value ? directory.value.rows : []).map((row) => [row.key, row]))
     for (const item of page.items) {
       const key = rowKey(item)
       if (!merged.has(key)) merged.set(key, { item, cursor, key })
     }
-    rows.value = [...merged.values()]
-    next.value = page.next
-    total.value = page.total
-    quota.value = page.quota
+    directory.value = {
+      rows: [...merged.values()], next: page.next, total: page.total, quota: page.quota,
+      updated: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+    }
     retry.value = null
   } catch (value) {
     if (token === generation) error.value = message(value)
@@ -75,13 +76,19 @@ async function load(cursor: string | null = null) {
 }
 function changeLocation(nextFolder: string, nextQuery: string) {
   if (busy.value) return
+  if (!folder.value && !query.value) {
+    root = directory.value
+    rootScroll = list.value?.scrollTop || 0
+  }
   folder.value = nextFolder
   query.value = nextQuery
-  rows.value = []
-  next.value = null
-  total.value = ''
-  quota.value = ''
-  void load()
+  error.value = ''
+  retry.value = null
+  directory.value = !nextFolder && !nextQuery ? root : undefined
+  if (directory.value) {
+    root = undefined
+    void nextTick(() => { if (list.value) list.value.scrollTop = rootScroll })
+  } else void load()
 }
 function searchFiles() { changeLocation('', search.value.trim()) }
 function clearSearch() { search.value = ''; changeLocation('', '') }
@@ -89,38 +96,39 @@ function clearSearch() { search.value = ''; changeLocation('', '') }
 async function retrieve(row: Row, showPreview: boolean) {
   if (busy.value) return
   const token = ++generation
-  const key = row.key
+  const started = activation
   const params = { ...location(), ...(row.cursor ? { cursor: row.cursor } : {}), download: row.item }
   busy.value = true
   error.value = ''
   retry.value = () => { void retrieve(row, showPreview) }
   try {
-    let file = files.get(key)
+    let file = row.file
     if (!file) {
       const result = await props.api<FileResult>(path(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) })
       if (token !== generation) return
       file = result.file
-      files.set(key, file)
+      row.file = file
     } else if (!showPreview) {
       const response = await fetch(fileUrl(file.id), { method: 'HEAD', cache: 'no-store', redirect: 'error' })
       if (token !== generation) return
       if (response.status === 404 || response.status === 410) {
-        files.delete(key)
+        delete row.file
         throw new Error('file_expired')
       }
       if (!response.ok) throw new Error('file_unavailable')
     }
+    retry.value = null
+    if (started !== activation || !props.active) return
     if (showPreview) {
       savedScroll = space.value?.scrollTop || 0
       savedListScroll = list.value?.scrollTop || 0
-      preview.value = { file, key }
+      preview.value = { file, row }
     } else {
       const link = document.createElement('a')
       link.href = fileUrl(file.id)
       link.download = file.name
       link.click()
     }
-    retry.value = null
   } catch (value) {
     if (token === generation) error.value = value instanceof Error && value.message === 'file_expired'
       ? '文件已过期，请重试取回。' : message(value)
@@ -135,9 +143,14 @@ async function closePreview() {
   if (list.value) list.value.scrollTop = savedListScroll
 }
 function expirePreview() {
-  if (preview.value) files.delete(preview.value.key)
+  if (preview.value) delete preview.value.row.file
 }
 
+watch(() => props.active, (active) => {
+  if (active) return
+  activation++
+  if (preview.value) void closePreview()
+})
 onMounted(() => void load())
 onUnmounted(() => { generation++ })
 </script>
@@ -160,11 +173,14 @@ onUnmounted(() => { generation++ })
         <FluentButton type="submit" :disabled="busy">搜索</FluentButton>
         <FluentButton :disabled="busy || (!search && !query)" @click="clearSearch">清除</FluentButton>
       </form>
-      <div v-if="total || quota" class="summary">群空间{{ total }} <span v-if="quota"> · {{ quota }}</span><span v-if="rows.length"> · 已载入 {{ rows.length }} 项</span></div>
+      <div v-if="directory" class="summary">
+        <span v-if="directory.total">{{ directory.total }} · </span><span v-if="directory.quota">{{ directory.quota }} · </span>
+        已载入 {{ directory.rows.length }} 项 · {{ directory.updated }} 读取
+      </div>
       <div ref="list" class="rows" :aria-busy="busy">
         <p v-if="error" role="alert">{{ error }} <FluentButton v-if="retry" :disabled="busy" @click="retry()">重试</FluentButton></p>
-        <p v-if="!rows.length && !error">{{ busy ? '正在读取群空间…' : '暂无文件' }}</p>
-        <article v-for="row in rows" :key="row.key">
+        <p v-if="!directory?.rows.length && !error">{{ busy ? '正在读取群空间…' : '暂无文件' }}</p>
+        <article v-for="row in directory?.rows" :key="row.key">
           <button v-if="row.item.folder" class="entry folder" :disabled="busy || !!folder" @click="changeLocation(row.item.name, '')">
             <span>{{ row.item.name }} <AppIcon name="arrowRight" :size="14" /></span><small>文件夹 · {{ row.item.detail }}</small>
           </button>
@@ -178,7 +194,7 @@ onUnmounted(() => { generation++ })
             <small v-else>仅原生查看</small>
           </div>
         </article>
-        <FluentButton v-if="next !== null" :disabled="busy" @click="load(next)">更多文件</FluentButton>
+        <FluentButton v-if="directory?.next" :disabled="busy" @click="load(directory.next)">更多文件</FluentButton>
       </div>
       <footer><small v-if="busy">正在处理，请稍候…</small><FluentButton v-if="nativeAvailable" :disabled="busy" @click="emit('native')">打开原生 QQ</FluentButton></footer>
     </div>

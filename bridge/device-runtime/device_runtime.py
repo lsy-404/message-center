@@ -1285,10 +1285,11 @@ class Relay:
 
     def release_space(self):
         if self.space_session:
-            _, session, _ = self.space_session
+            scope, session, _ = self.space_session
             self.space_session = None
+            profile = self.connector_by_id[scope[0]]["profile"]
             with contextlib.suppress(Exception):
-                self.adapter_call({"op": "group_space", "driver": "qq", "profile": self.connectors[0]["profile"],
+                self.adapter_call({"op": "group_space", "driver": "qq", "profile": profile,
                                    "releaseWindow": session["window"]})
 
     def read_space(self, connector_id, frame, queued):
@@ -1300,21 +1301,25 @@ class Relay:
         request = {
             "op": "group_space", "driver": "qq", "profile": connector["profile"],
             "account": connector_account(connector), "conversationExternalId": frame.get("conversationExternalId"),
-            "folder": frame.get("folder"), "q": frame.get("q"), "cursor": frame.get("cursor"),
+            "folder": frame.get("folder") or "", "q": frame.get("q") or "", "cursor": frame.get("cursor") or "",
             "download": frame.get("download"), "mediaDirectory": directory, "maxMediaBytes": MAX_ATTACHMENT_BYTES,
         }
         scope = (connector_id, request["conversationExternalId"], request["folder"], request["q"])
         request["keepWindow"] = not request["download"]
-        if self.space_session and self.space_session[0] == (*scope, request["cursor"]):
-            request["session"] = self.space_session[1]
-            self.space_session = None
-        else:
-            self.release_space()
+        if self.space_session:
+            previous, session, expires = self.space_session
+            cursor = session["page"] if request["download"] else session["next"]
+            if previous == scope and time.monotonic() < expires and request["cursor"] == cursor:
+                request["session"] = session
+                self.space_session = None
+            else:
+                self.release_space()
         with self.operation("fetch"):
             result = self.adapter_call(request)
         session = result.pop("session", None)
-        if session and result.get("next"):
-            self.space_session = ((*scope, result["next"]), session, time.monotonic() + 180)
+        if session:
+            session.update(page=request["cursor"], next=result.get("next") or None)
+            self.space_session = (scope, session, time.monotonic() + 180)
         if result.get("ok") is not True or not frame.get("download"):
             return result
         attachment = self.validate_staged_attachment(result.get("attachment"), any_type=True)
