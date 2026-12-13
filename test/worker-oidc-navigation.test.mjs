@@ -16,10 +16,10 @@ test("terminal browser navigation clears the session cookie and redirects to log
     const response = await worker.fetch(new Request("https://message.example.com/messages/", {
       headers: { cookie, accept: "text/html,application/xhtml+xml" },
     }), fixture.env, {});
-    assert.equal(response.status, 303);
-    assert.equal(response.headers.get("location"), "/messages/login");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.has("location"), false);
     assert.match(response.headers.get("set-cookie"), /__Host-message_oidc=; Path=\/; Max-Age=0/);
-    assert.equal(await response.text(), "");
+    assert.match(await response.text(), /name="oidc-login" content="\/messages\/login"/);
   } finally { fixture.restore(); fixture.sqlite.close(); }
 });
 
@@ -58,8 +58,9 @@ test("terminal administrator-role loss clears the cookie and redirects browser n
     const response = await worker.fetch(new Request("https://message.example.com/messages/", {
       headers: { cookie, accept: "text/html,application/xhtml+xml" },
     }), fixture.env, {});
-    assert.equal(response.status, 303);
-    assert.equal(response.headers.get("location"), "/messages/login");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.has("location"), false);
     assert.match(response.headers.get("set-cookie"), /__Host-message_oidc=; Path=\/; Max-Age=0/);
+    assert.match(await response.text(), /name="oidc-login"/);
   } finally { fixture.restore(); fixture.sqlite.close(); }
 });

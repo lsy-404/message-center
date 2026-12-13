@@ -19,6 +19,7 @@ import { EncryptJWT, createRemoteJWKSet, jwtDecrypt, jwtVerify } from "jose";
 
 const FLOW_COOKIE = "__Host-message_oidc_flow";
 const SESSION_COOKIE = "__Host-message_oidc";
+const FRAME_ID = /^[0-9a-f-]{36}$/;
 const FLOW_SECONDS = 5 * 60;
 const SESSION_SECONDS = 12 * 60 * 60;
 const REFRESH_LEASE_SECONDS = 20;
@@ -215,6 +216,9 @@ export async function beginOidcLogin(request, env) {
       Promise.resolve(randomState()),
       Promise.resolve(randomNonce()),
     ]);
+    const requestUrl = new URL(request.url);
+    const frameId = requestUrl.searchParams.get("frame");
+    const frame = frameId && FRAME_ID.test(frameId) ? frameId : undefined;
     const authorizationUrl = buildAuthorizationUrl(cfg.oidc, {
       redirect_uri: cfg.redirectUri.href,
       scope: "openid profile email offline_access",
@@ -223,9 +227,10 @@ export async function beginOidcLogin(request, env) {
       nonce,
       code_challenge: challenge,
       code_challenge_method: "S256",
+      ...(frame ? { prompt: "none" } : {}),
     });
-    const next = readMailLoginTarget(new URL(request.url));
-    flowCookie = await seal({ state, nonce, verifier, next }, cfg.sessionSecret);
+    const next = readMailLoginTarget(requestUrl);
+    flowCookie = await seal({ state, nonce, verifier, next, ...(frame ? { frame } : {}) }, cfg.sessionSecret);
     return new Response(null, {
       status: 302,
       headers: {
@@ -235,6 +240,15 @@ export async function beginOidcLogin(request, env) {
       },
     });
   } catch (error) { return errorResponse(error); }
+}
+
+export async function oidcFlowFrame(request, env) {
+  try {
+    const cfg = await client(env, request);
+    const sealedFlow = cookieValue(request, FLOW_COOKIE);
+    const flow = sealedFlow ? await unseal(sealedFlow, cfg.sessionSecret) : null;
+    return typeof flow?.frame === "string" && FRAME_ID.test(flow.frame) ? flow.frame : null;
+  } catch { return null; }
 }
 
 export async function completeOidcLogin(request, env) {

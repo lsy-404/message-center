@@ -6,12 +6,13 @@ import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { conversationFiles, groupSpace } from "./conversation-files.js";
 import { handleStickerPackRoute, stickerPackObjectKeys } from "./sticker-packs.js";
 import { deliverPush, deviceLabel, notifyInbound, pushConfigured } from "./push.js";
+import { silentFrameResult, silentScriptResponse, silentSigninPage, SILENT_SCRIPT_PATH } from "./silent-signin.js";
 import { BASE_PATH, loginTarget, readMailLoginTarget } from "./base-path.js";
 import { proxyMailImages } from "./mail-images.js";
 import { availableImageRegions, prefetchMailImages, serveMailImage } from "./mail-image-loader.js";
 import { readMailSettings, saveMailSettings } from "./mail-settings.js";
 import { translateMailMessage } from "./mail-translate.js";
-import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
+import { OidcAuthError, beginOidcLogin, completeOidcLogin, oidcFlowFrame, oidcIdentity, logoutOidc, cleanupOidcSessions, clearOidcSessionCookie } from "./oidc.js";
 import { accountAliases, cleanupMailOAuth, deliveredAlias, disconnectMailAccount, findGmailPushAccount, findMailAccount, findMailPushAccount, finishMailOAuth, knownAddresses, listMailAccounts, mailAddress, mailMergeKey, markMailDue, recordDiscoveredAlias, renewMailPush, sendMailThroughAccount, startMailOAuth, syncMailAccounts } from "./mail-accounts.js";
 
 const JSON_HEADERS = {
@@ -5249,7 +5250,15 @@ export default {
         return authenticationResult(await beginOidcLogin(request, env));
       }
       if (url.pathname === "/signed-out" && request.method === "GET") return authenticationPage("已退出 Message Center 消息服务。再次访问 ME 消息需要登录。");
-      if (url.pathname === "/api/auth/callback" && request.method === "GET") return authenticationResult(await completeOidcLogin(request, env));
+      if (url.pathname === SILENT_SCRIPT_PATH && request.method === "GET") return silentScriptResponse();
+      if (url.pathname === "/api/auth/callback" && request.method === "GET") {
+        const frame = await oidcFlowFrame(request, env);
+        const result = await completeOidcLogin(request, env);
+        if (!frame) return authenticationResult(result);
+        const cookies = new Headers();
+        for (const cookie of result.headers.getSetCookie()) cookies.append("set-cookie", cookie);
+        return silentFrameResult(frame, result.status < 400, cookies);
+      }
       if (url.pathname === "/api/auth/logout" && request.method === "POST") return await logoutOidc(request, env);
       if (url.pathname.startsWith("/api/provider/")) return await providerRoute(request, env, url);
       if (url.pathname === "/mcp") {
@@ -5302,7 +5311,7 @@ export default {
       if (url.pathname === GMAIL_PUSH_PATH && request.method === "POST") return await receiveGmailPush(request, env, ctx);
 
       const identity = await oidcIdentity(request, env, ctx);
-      if (!identity && ["/", "/app", "/index.html", "/mail"].includes(url.pathname) && request.method === "GET") return redirect(loginTarget(publicUrl));
+      if (!identity && ["/", "/app", "/index.html", "/mail"].includes(url.pathname) && request.method === "GET") return silentSigninPage(loginTarget(publicUrl));
       if (!identity) return fail("access_required", 401, "Administrator sign-in is required at /login.");
       if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && !sameOrigin(request)) return fail("cross_origin_denied", 403);
       if (url.pathname === "/api/mail/accounts" && request.method === "GET") return json(await listMailAccounts(env, identity.id));
@@ -5456,11 +5465,7 @@ export default {
         const headers = new Headers(caught.status === 503 ? { "retry-after": String(caught.retryAfter || 1) } : {});
         if (caught.clearSessionCookie) headers.set("set-cookie", clearOidcSessionCookie());
         if (isHtmlNavigation(request, url.pathname)) {
-          if (caught.status < 500) {
-            headers.set("location", BASE_PATH + loginTarget(publicUrl));
-            headers.set("cache-control", "no-store");
-            return new Response(null, { status: 303, headers });
-          }
+          if (caught.status < 500) return silentSigninPage(loginTarget(publicUrl), headers);
           if (caught.code === "auth_refresh_pending") {
             // Another request holds the session refresh; the browser reloads once it has finished.
             headers.set("refresh", String(caught.retryAfter || 1));
