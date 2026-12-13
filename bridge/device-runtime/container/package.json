@@ -8,7 +8,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "ghost-cursor": "1.4.2"
+    "ghost-cursor": "1.4.2",
+    "silk-wasm": "3.7.1"
   },
   "packageManager": "pnpm@10.34.6"
 }

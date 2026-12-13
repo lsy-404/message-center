@@ -916,7 +916,8 @@ class Relay:
                 not isinstance(external_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}", external_id) or
                 not isinstance(file_name, str) or not file_name or len(file_name) > 255 or
                 any(ord(character) < 32 or ord(character) == 127 for character in file_name) or
-                not isinstance(mime_type, str) or not (IMAGE_MIME.fullmatch(mime_type) or (any_type and mime_type == "application/octet-stream")) or
+                not isinstance(mime_type, str) or not (IMAGE_MIME.fullmatch(mime_type) or
+                                                       (any_type and mime_type in ("application/octet-stream", "audio/wav"))) or
                 not isinstance(size, int) or isinstance(size, bool) or size < 1 or size > MAX_ATTACHMENT_BYTES or
                 not isinstance(expected_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_hash)):
             raise RuntimeError("invalid_attachment_metadata")

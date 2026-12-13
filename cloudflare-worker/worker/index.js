@@ -2104,7 +2104,7 @@ async function readThreadMessages(env, scope, { before = "", after = "", limit =
       ...(row.direction === "outbound" && row.delivery_state === "queued" ? { recallable: true } : {}),
       ...(recallUntil ? { recallUntil } : {}),
       ...(metadata.recallError && row.delivery_state === "delivered" ? { recallError: String(metadata.recallError) } : {}),
-      ...(clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
+      ...(!recalled && clientReported(row) && !attachments.length && nodeLocalMedia(row) ? { localMedia: true } : {}),
       ...(reply ? { reply } : {}),
       ...(row.direction === "outbound" && row.delivery_state === "failed" && row.created_by &&
         !String(row.created_by).startsWith("agent:") && row.connector_kind !== "email" ? { retryable: true } : {}),
@@ -2697,7 +2697,10 @@ async function stageHumanFile(request, env, identity) {
   const detectedMediaType = trustedMediaMime(byteView);
   const claimedType = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i.test(file.type)
     ? file.type.toLowerCase() : "";
-  const mimeType = detectedMediaType || (/^(?:image|video)\//.test(claimedType)
+  // The recorder shares the MP4 and WebM containers with video.
+  const recording = (detectedMediaType === "video/webm" && claimedType === "audio/webm")
+    || (detectedMediaType === "video/mp4" && ["audio/mp4", "audio/x-m4a"].includes(claimedType));
+  const mimeType = recording ? claimedType : detectedMediaType || (/^(?:image|video)\//.test(claimedType)
     ? "application/octet-stream" : claimedType || "application/octet-stream");
   const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
     .map((value) => value.toString(16).padStart(2, "0")).join("");
@@ -3476,7 +3479,8 @@ async function leaseCommands(request, env, url) {
       ${sending ? "AND kind != 'fetch_media'" : ""}
       ${background ? "AND json_extract(payload_json, '$.open') = 0" : ""}
       AND (state = 'pending' OR (state = 'leased' AND lease_expires_at < ?))
-      ORDER BY CASE WHEN kind = 'fetch_media' THEN 1 ELSE 0 END, created_at ASC, id ASC LIMIT ?
+      ORDER BY CASE WHEN kind != 'fetch_media' THEN 0 WHEN json_extract(payload_json, '$.kind') = 'voice' THEN 1 ELSE 2 END,
+        created_at ASC, id ASC LIMIT ?
     ) RETURNING id, conversation_id, message_id, kind, payload_json, idempotency_key, lease_token, lease_expires_at, created_at
   `).bind(leaseToken, leaseExpiresAt, connectorId, kind, kind, stamp, limit).all();
   if (!result.results?.length && !await connectorRow(env, connectorId)) throw new Error("connector_not_found");
@@ -3551,11 +3555,13 @@ function fetchableMedia(body) {
 }
 
 const LOCAL_PICTURE = /\[(图片|动画表情)\]/u;
+const LOCAL_VOICE = /^\[语音\](?:\s*\d+\s*["”秒])?$/u;
 
-// A QQ message read from the client's database (`…:m<id>`) is fetched by its own id, so it need not be the newest,
-// and a picture anywhere in its text qualifies.
-// A message the client itself reported: anything received, and the account's own messages read from the client's
-// database (sent from the phone, so their media is on the node like received media).
+function localVoice(kind, externalId, body) {
+  return (kind === "qq" || kind === "wechat") && exactMessageId(externalId) && LOCAL_VOICE.test(String(body || "").trim());
+}
+
+// Outbound messages synced from a phone have the same on-device media as received messages.
 function clientReported(row) {
   return row.direction === "inbound" || (!row.created_by && exactMessageId(row.external_id));
 }
@@ -3564,9 +3570,8 @@ function exactMessageId(externalId) {
   return /:m\d+$/.test(String(externalId || ""));
 }
 
-// QQ keeps pictures of messages read from its database, WeChat keeps every received picture (a thumbnail at least)
-// and downloads files below its size limit itself, so these can be fetched from the node without opening the chat.
 function nodeLocalMedia(row) {
+  if (localVoice(row.connector_kind, row.external_id, row.body)) return true;
   if (row.connector_kind === "qq") return exactMessageId(row.external_id) && LOCAL_PICTURE.test(String(row.body || ""));
   if (row.connector_kind !== "wechat") return false;
   return fetchableMedia(row.body)?.kind === "file"
@@ -3584,47 +3589,90 @@ async function requestMediaFetch(env, identity, messageId, open) {
   const row = await env.DB.prepare(`
     SELECT m.id, m.external_id AS message_external_id, m.body, m.conversation_id, m.occurred_at, m.direction,
       m.created_by, c.external_id, c.connector_id,
-      k.mode, k.state AS connector_state, k.capabilities_json
+      k.kind AS connector_kind, k.mode, k.state AS connector_state, k.capabilities_json
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
     JOIN connector_instances k ON k.id = c.connector_id WHERE m.id = ?
+      AND m.queue_class != 'filtered' AND m.delivery_state IS NOT 'recalled'
   `).bind(messageId).first();
   if (!row || !clientReported({ ...row, external_id: row.message_external_id })) return fail("message_not_found", 404);
-  const media = messageMedia(row.body, row.message_external_id);
+  const voice = localVoice(row.connector_kind, row.message_external_id, row.body);
+  if (voice) {
+    const file = await env.DB.prepare(`
+      SELECT id, file_name, mime_type, size_bytes FROM attachments
+      WHERE message_id = ? AND connector_id = ? AND object_key IS NOT NULL AND mime_type LIKE 'audio/%'
+    `).bind(messageId, row.connector_id).first();
+    if (file) return fetchedMedia(file);
+  }
+  const media = voice ? { kind: "voice" } : messageMedia(row.body, row.message_external_id);
   const capabilities = new Set(safeJson(row.capabilities_json, []));
   if (!media || row.mode !== "device_relay" ||
-      !capabilities.has(media.kind === "file" ? "receive_files" : "receive_images")) {
+      !capabilities.has(media.kind === "image" ? "receive_images" : "receive_files")) {
     return fail("media_fetch_not_supported", 400);
   }
-  const newer = await env.DB.prepare(`
-    SELECT body FROM messages WHERE conversation_id = ? AND direction = 'inbound' AND occurred_at > ?
-      AND (body LIKE '%[图片]%' OR body LIKE '%[动画表情]%' OR body LIKE '%[表情]%' OR body LIKE '%[文件]%')
-    ORDER BY occurred_at DESC LIMIT 20
-  `).bind(row.conversation_id, row.occurred_at).all();
-  if (!exactMessageId(row.message_external_id) && (newer.results || []).some((item) => {
-    const later = fetchableMedia(item.body);
-    return later?.kind === media.kind && (media.kind !== "file" || later.fileName === media.fileName);
-  })) {
-    return fail("media_not_latest", 409);
+  if (!exactMessageId(row.message_external_id)) {
+    const newer = await env.DB.prepare(`
+      SELECT body FROM messages WHERE conversation_id = ? AND direction = 'inbound' AND occurred_at > ?
+        AND (body LIKE '%[图片]%' OR body LIKE '%[动画表情]%' OR body LIKE '%[表情]%' OR body LIKE '%[文件]%')
+      ORDER BY occurred_at DESC LIMIT 20
+    `).bind(row.conversation_id, row.occurred_at).all();
+    if ((newer.results || []).some((item) => {
+      const later = fetchableMedia(item.body);
+      return later?.kind === media.kind && (media.kind !== "file" || later.fileName === media.fileName);
+    })) return fail("media_not_latest", 409);
   }
-  const existing = await env.DB.prepare(`
-    SELECT id, state FROM commands WHERE message_id = ? AND kind = 'fetch_media' AND state IN ('pending', 'leased')
-  `).bind(messageId).first();
-  if (existing) return json({ ok: true, commandId: existing.id, state: existing.state }, 202);
   const commandId = crypto.randomUUID();
-  const stamp = now();
-  await env.DB.batch([
-    env.DB.prepare(`
-      INSERT INTO commands (id, connector_id, conversation_id, message_id, kind, payload_json, state,
-        idempotency_key, attempts, created_by, created_at)
-      VALUES (?, ?, ?, ?, 'fetch_media', ?, 'pending', ?, 0, ?, ?)
-    `).bind(commandId, row.connector_id, row.conversation_id, messageId,
-      JSON.stringify({ externalConversationId: row.external_id, kind: media.kind, fileName: media.fileName || "",
-        messageExternalId: row.message_external_id || "", open }),
-      crypto.randomUUID(), identity.id, stamp),
-  ]);
+  const created = await env.DB.prepare(`
+    INSERT INTO commands (id, connector_id, conversation_id, message_id, kind, payload_json, state,
+      idempotency_key, attempts, created_by, created_at)
+    SELECT ?, ?, ?, ?, 'fetch_media', ?, 'pending', ?, 0, ?, ?
+    WHERE NOT EXISTS (
+      SELECT 1 FROM commands WHERE connector_id = ? AND message_id = ? AND kind = 'fetch_media'
+        AND state IN ('pending', 'leased')
+    )
+  `).bind(commandId, row.connector_id, row.conversation_id, messageId,
+    JSON.stringify({ externalConversationId: row.external_id, kind: media.kind, fileName: media.fileName || "",
+      messageExternalId: row.message_external_id || "", open: voice ? false : open }),
+    crypto.randomUUID(), identity.id, now(), row.connector_id, messageId).run();
+  if (!count(created.meta?.changes)) {
+    const existing = await env.DB.prepare(`
+      SELECT id FROM commands WHERE connector_id = ? AND message_id = ? AND kind = 'fetch_media'
+      ORDER BY created_at DESC LIMIT 1
+    `).bind(row.connector_id, messageId).first();
+    if (!existing) return fail("command_not_found", 404);
+    return mediaFetchStatus(env, messageId, existing.id);
+  }
   await signalCommand(env, row.connector_id);
   await audit(env, identity.id, "media_fetch_requested", messageId, { kind: media.kind });
   return json({ ok: true, commandId, state: "pending" }, 202);
+}
+
+async function mediaFetchStatus(env, messageId, commandId) {
+  if (!validId(messageId) || !validId(commandId)) return fail("invalid_command_id", 400);
+  const command = await env.DB.prepare(`
+    SELECT state, result_json, connector_id FROM commands
+    WHERE id = ? AND message_id = ? AND kind = 'fetch_media'
+  `).bind(commandId, messageId).first();
+  if (!command) return fail("command_not_found", 404);
+  const result = safeJson(command.result_json, {});
+  if (command.state === "pending" || command.state === "leased") return json({ ok: true, commandId, state: command.state }, 202);
+  if (command.state !== "completed") {
+    const error = ["media_not_on_node", "voice_decode_failed", "media_type_unknown"].includes(result?.error)
+      ? result.error : "fetch_failed";
+    return json({ ok: true, state: "failed", error });
+  }
+  const externalId = String(result?.attachment?.externalId || "").slice(0, 200);
+  const attachment = externalId ? await env.DB.prepare(`
+    SELECT id, file_name, mime_type, size_bytes FROM attachments
+    WHERE message_id = ? AND connector_id = ? AND external_id = ? AND object_key IS NOT NULL
+  `).bind(messageId, command.connector_id, externalId).first() : null;
+  return attachment ? fetchedMedia(attachment) : json({ ok: true, commandId, state: "pending" }, 202);
+}
+
+function fetchedMedia(attachment) {
+  return json({ ok: true, state: "completed", attachment: {
+    id: attachment.id, fileName: attachment.file_name, mimeType: attachment.mime_type,
+    sizeBytes: Number(attachment.size_bytes), downloadable: true,
+  } });
 }
 
 async function completeMediaFetch(env, commandId, connectorId, leaseToken, command, body) {
@@ -3656,7 +3704,10 @@ async function completeMediaFetch(env, commandId, connectorId, leaseToken, comma
       AND object_key IS NOT NULL AND message_id IS NULL AND state = 'uploaded_inbound'
     RETURNING id, file_name, mime_type, size_bytes, sha256
   `).bind(command.message_id, connectorId, externalId, String(payload.externalConversationId || "")).first();
-  if (!linked || !message) return json({ ok: true, state: "completed", linked: false });
+  if (!linked || !message) {
+    await env.DB.prepare("UPDATE commands SET state = 'failed' WHERE id = ?").bind(commandId).run();
+    return json({ ok: true, state: "failed", linked: false });
+  }
   const metadata = safeJson(message.metadata_json, {});
   const sticker = messageMedia(message.body, message.external_id)?.sticker === true && String(linked.mime_type).startsWith("image/");
   const attachments = [...(Array.isArray(metadata.attachments) ? metadata.attachments : []), {
@@ -3784,19 +3835,44 @@ async function downloadFile(request, env, ctx, fileId) {
     }
   }
   const metadataOnly = request.method === "HEAD";
-  const object = metadataOnly ? await env.FILES.head(row.object_key) : await env.FILES.get(row.object_key);
-  if (!object) return fail("file_object_not_found", 404);
   const storedMime = String(row.mime_type || "").toLowerCase();
   const inlineImage = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]).has(storedMime);
-  const disposition = inlineImage ? "inline" : "attachment";
-  const renderableType = inlineImage || new Set([
+  const audio = /^audio\/(?:aac|flac|mp4|mpeg|ogg|opus|wav|webm|x-m4a|x-wav)$/.test(storedMime);
+  const ranged = audio && !metadataOnly && !request.headers.has("if-range")
+    ? /^bytes=(?=\d|-\d)(\d*)-(\d*)$/i.exec(request.headers.get("range") || "") : null;
+  const outOfRange = () => new Response(null, { status: 416, headers: {
+    "content-range": `bytes */${row.size_bytes}`, "accept-ranges": "bytes", "cache-control": "private, no-store",
+  } });
+  if (ranged) {
+    const [, start, end] = ranged;
+    if (start ? Number(start) >= row.size_bytes || (end && Number(start) > Number(end)) : !Number(end)) {
+      return outOfRange();
+    }
+  }
+  let object;
+  try {
+    object = metadataOnly ? await env.FILES.head(row.object_key) : await env.FILES.get(row.object_key,
+      ranged ? { range: request.headers } : undefined);
+  } catch (error) {
+    if (!ranged || !String(error?.message || "").endsWith("(10039)")) throw error;
+    return outOfRange();
+  }
+  if (!object) return fail("file_object_not_found", 404);
+  const disposition = (inlineImage || audio) && new URL(request.url).searchParams.get("download") !== "1" ? "inline" : "attachment";
+  const renderableType = inlineImage || audio || new Set([
     "image/heic", "video/mp4", "video/quicktime", "video/webm", "video/x-msvideo", "video/x-matroska",
   ]).has(storedMime);
-  return new Response(metadataOnly ? null : object.body, { headers: {
-    "content-type": renderableType ? storedMime : "application/octet-stream", "content-length": String(row.size_bytes),
+  const range = object.range;
+  const partial = ranged && range && Number.isSafeInteger(range.offset) && Number.isSafeInteger(range.length);
+  const headers = {
+    "content-type": renderableType ? storedMime : "application/octet-stream",
+    "content-length": String(partial ? range.length : object.size),
     "content-disposition": `${disposition}; filename*=UTF-8''${encodeURIComponent(row.file_name)}`,
     "x-content-sha256": row.sha256, "cache-control": "private, no-store", "x-content-type-options": "nosniff",
-  }});
+    ...(audio ? { "accept-ranges": "bytes" } : {}),
+    ...(partial ? { "content-range": `bytes ${range.offset}-${range.offset + range.length - 1}/${object.size}` } : {}),
+  };
+  return new Response(metadataOnly ? null : object.body, { status: partial ? 206 : 200, headers });
 }
 
 const DEFAULT_POLICY = {
@@ -5256,6 +5332,9 @@ export default {
       const directRoute = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/direct$/);
       if (directRoute && request.method === "GET") return await directConversationOf(env, directRoute[1]);
       const mediaFetch = url.pathname.match(/^\/api\/messages\/([a-zA-Z0-9._:-]+)\/fetch-media$/);
+      if (mediaFetch && request.method === "GET") {
+        return await mediaFetchStatus(env, mediaFetch[1], url.searchParams.get("commandId") || "");
+      }
       if (mediaFetch && request.method === "POST") {
         return await requestMediaFetch(env, identity, mediaFetch[1], url.searchParams.get("open") !== "0");
       }

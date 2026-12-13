@@ -20,6 +20,7 @@ let bytes = 0
 let startedAt = 0
 let timer: number | undefined
 let keep = false
+let captureId = 0
 
 const clock = computed(() => {
   const seconds = Math.floor(elapsed.value / 1000)
@@ -47,6 +48,7 @@ function fileName(target: Kind, mime: string) {
 }
 
 function release() {
+  captureId++
   if (timer !== undefined) window.clearInterval(timer)
   timer = undefined
   for (const track of stream.value?.getTracks() ?? []) track.stop()
@@ -60,22 +62,30 @@ function release() {
 async function open(target: Kind) {
   if (kind.value || props.disabled) return
   kind.value = target
+  const id = ++captureId
   try {
-    stream.value = await navigator.mediaDevices.getUserMedia(target === 'audio'
+    const media = await navigator.mediaDevices.getUserMedia(target === 'audio'
       ? { audio: true }
       : { audio: true, video: { width: { ideal: 1280 }, height: { ideal: 720 } } })
+    if (id !== captureId) {
+      for (const track of media.getTracks()) track.stop()
+      return
+    }
+    stream.value = media
+    start()
   } catch (error) {
+    if (id !== captureId) return
     release()
     const denied = error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')
     emit('failed', denied ? `没有${target === 'audio' ? '麦克风' : '摄像头'}权限` : `无法打开${target === 'audio' ? '麦克风' : '摄像头'}`)
     return
   }
-  start()
 }
 
 function start() {
   const media = stream.value
   const target = kind.value
+  const id = captureId
   if (!media || !target) return
   const mimeType = mimeFor(target)
   // Bitrates keep a minute of recording well inside the device relay's 10 MB attachment limit.
@@ -87,8 +97,13 @@ function start() {
   chunks = []
   bytes = 0
   keep = false
+  recorder.onerror = () => {
+    if (id !== captureId) return
+    keep = false
+    emit('failed', '录制失败，请重试')
+  }
   recorder.ondataavailable = (event) => {
-    if (!event.data.size) return
+    if (id !== captureId || !event.data.size) return
     chunks.push(event.data)
     bytes += event.data.size
     if (props.maxBytes && bytes > props.maxBytes * 0.95 && recorder?.state === 'recording') {
@@ -97,6 +112,7 @@ function start() {
     }
   }
   recorder.onstop = () => {
+    if (id !== captureId) return
     const type = (recorder?.mimeType || mimeType || (target === 'audio' ? 'audio/webm' : 'video/webm')).split(';')[0]
     const blob = new Blob(chunks, { type })
     const name = fileName(target, type)
@@ -113,7 +129,7 @@ function start() {
 function finish(save: boolean) {
   keep = save
   if (recorder && recorder.state !== 'inactive') recorder.stop()
-  else release()
+  if (!save) release()
 }
 
 onUnmounted(() => finish(false))

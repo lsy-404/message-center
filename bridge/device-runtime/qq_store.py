@@ -430,6 +430,31 @@ def message_picture(key, message_id, own_uin):
     return {}
 
 
+def message_voice(key, message_id, name, limit):
+    folder = data_dir()
+    for kind, table in ((GROUP, "group_msg_table"), (DIRECT, "c2c_msg_table")):
+        rows = query(folder, key, 'SELECT hex(m."40800") AS body, c."40094" AS name FROM {} m '
+                                  'JOIN recent_contact_v3_table c ON c."40021" = m."40021" AND c."40010" = {} '
+                                  'WHERE m."40001" = {};'.format(table, kind, int(message_id)))
+        for row in rows:
+            if clean_name(row.get("name")) != name:
+                continue
+            for number, element in fields(bytes.fromhex(row["body"] or "")):
+                if number != 40800 or not isinstance(element, bytes):
+                    continue
+                parts = dict(fields(element))
+                digest = parts.get(45406)
+                if parts.get(45002) != VOICE or not isinstance(digest, bytes) or len(digest) != 16:
+                    continue
+                for path in glob.glob(folder + "/nt_data/Ptt/*/Ori/" + digest.hex() + ".amr"):
+                    if 0 < os.path.getsize(path) <= limit:
+                        with open(path, "rb") as handle:
+                            data = handle.read()
+                        if hashlib.md5(data).digest() == digest:
+                            return {"audio": data.hex()}
+    return {}
+
+
 def main(request):
     try:
         if request.get("op") == "key":
@@ -441,6 +466,8 @@ def main(request):
             result = rkeys()
         elif request.get("op") == "message_picture":
             result = message_picture(request["key"], request["id"], request.get("self") or "")
+        elif request.get("op") == "message_voice":
+            result = message_voice(request["key"], request["id"], request["name"], int(request["limit"]))
         elif request.get("op") == "locate":
             md5 = request.get("md5") or ""
             result = (locate_file(data_dir(), md5) or {}) if re.match(r"^[0-9a-f]{32}$", md5) else {}

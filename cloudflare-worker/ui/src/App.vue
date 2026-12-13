@@ -7,6 +7,7 @@ import { appPath } from './base'
 import { createMailAccounts } from './mail/accounts'
 import { mailErrorText } from './mail/errors'
 import MediaCapture from './MediaCapture.vue'
+import VoiceMessage from './VoiceMessage.vue'
 import MessageTimeline from './MessageTimeline.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
@@ -671,6 +672,10 @@ function threadRow(entry: (typeof threadEntries.value)[number]) {
   const blocks = parseMessageBody(messageBody(entry.message)).filter((block) =>
     !entry.message.reply || block.type !== 'quote' || block.author || block.text,
   )
+  const { attachments } = entry.message
+  const voiceIndex = blocks.findIndex((block) => block.type === 'media' && block.kind === 'voice')
+  const voiceFile = voiceIndex >= 0 ? attachments.find(isAudio) : undefined
+  const imagesOnly = !entry.message.reply && !blocks.length && attachments.length > 0 && attachments.every(isImage)
   const solo = blocks.length === 1 && !entry.message.attachments.length ? blocks[0] : null
   const recalled = entry.message.deliveryState === 'recalled'
   const explicitSystemText = recalled ? '你撤回了一条消息'
@@ -683,6 +688,10 @@ function threadRow(entry: (typeof threadEntries.value)[number]) {
     delivery: deliveryStateInfo(entry.message),
     aiRead: entry.message.direction === 'outbound' ? null : entry.message.agentRead ?? null,
     blocks,
+    voiceIndex,
+    voiceFile,
+    imagesOnly,
+    attachments: voiceFile ? attachments.filter(file => file !== voiceFile) : attachments,
     // A lone pat reads as a system line; a lone card or transfer is its own bubble.
     systemText: explicitSystemText || (solo?.type === 'notice' ? solo.text : ''),
     systemPresentation: explicitSystemText ? 'system' : solo?.type === 'notice' ? 'notice' : '',
@@ -985,6 +994,10 @@ function isVideo(file: Attachment) {
   return Boolean(file.downloadable && file.mimeType?.startsWith('video/'))
 }
 
+function isAudio(file: Attachment) {
+  return Boolean(file.downloadable && file.mimeType?.startsWith('audio/'))
+}
+
 function messageBody(message: Message) {
   const loaded = (file: Attachment) => mediaSizes.has(file.id)
   const budget = {
@@ -994,9 +1007,11 @@ function messageBody(message: Message) {
     file: message.attachments.filter((file) => file.downloadable && !isImage(file) && !isVideo(file)).length,
   }
   if (!budget.photo && !budget.sticker && !budget.video && !budget.file) return message.body || ''
-  const kinds: Record<string, keyof typeof budget> = { 图片: 'photo', 表情: 'sticker', 动画表情: 'sticker', 视频: 'video', 语音: 'file', 文件: 'file' }
+  // A sticker can arrive with the generic picture marker before its presentation is known.
+  if (budget.sticker && message.body?.trim() === '[图片]') return ''
+  const kinds: Record<string, keyof typeof budget> = { 图片: 'photo', 表情: 'sticker', 动画表情: 'sticker', 视频: 'video', 文件: 'file' }
   return (message.body || '').split(/\r?\n/).flatMap((line) => {
-    const kept = line.replace(/\[(图片|动画表情|表情|视频|语音)\]|^[ \t]*\[文件\].*$/gu, (token, name) => {
+    const kept = line.replace(/\[(图片|动画表情|表情|视频)\]|^[ \t]*\[文件\].*$/gu, (token, name) => {
       const kind = kinds[name || '文件']
       if (budget[kind] <= 0) return token
       budget[kind] -= 1
@@ -1008,10 +1023,15 @@ function messageBody(message: Message) {
 
 function rememberMediaSize(file: Attachment, event: Event) {
   const element = event.currentTarget as HTMLImageElement | HTMLVideoElement
-  const width = element instanceof HTMLImageElement ? element.naturalWidth : element.videoWidth
-  const height = element instanceof HTMLImageElement ? element.naturalHeight : element.videoHeight
+  const naturalWidth = element instanceof HTMLImageElement ? element.naturalWidth : element.videoWidth
+  const naturalHeight = element instanceof HTMLImageElement ? element.naturalHeight : element.videoHeight
+  if (!naturalWidth || !naturalHeight) return
+  const scale = isSticker(file) ? Math.min(1, 160 / naturalWidth, 160 / naturalHeight)
+    : Math.min(1, 440 / naturalWidth, 420 / naturalHeight)
+  const width = Math.max(1, Math.round(naturalWidth * scale))
+  const height = Math.max(1, Math.round(naturalHeight * scale))
   const size = mediaSizes.get(file.id)
-  if (width && height && (width !== size?.width || height !== size?.height)) {
+  if (width !== size?.width || height !== size?.height) {
     mediaSizes.set(file.id, { width, height })
   }
 }
@@ -1273,7 +1293,7 @@ function sameInbox(left: Snapshot, right: Snapshot) {
     const b = right.messages[index]
     if (a.id !== b.id || a.conversationId !== b.conversationId || a.direction !== b.direction
         || a.senderName !== b.senderName
-        || a.senderAvatarPath !== b.senderAvatarPath
+        || a.senderAvatarPath !== b.senderAvatarPath || a.localMedia !== b.localMedia
         || a.body !== b.body || a.contentType !== b.contentType || a.occurredAt !== b.occurredAt
         || a.deliveryState !== b.deliveryState || a.queueClass !== b.queueClass
         || a.authorRole !== b.authorRole || a.agentRead !== b.agentRead
@@ -2313,11 +2333,49 @@ watch(
 const fetchingMessageIds = ref(new Set<string>())
 
 function canFetchMedia(message: Message, kind: string) {
-  const conversation = selectedConversation.value
-  if ((message.direction !== 'inbound' && !message.localMedia) || message.attachments.length || !conversation) return false
-  if (!['image', 'sticker', 'file'].includes(kind)) return false
-  if (selectedConversationConnector.value?.mode !== 'device_relay' || !connectorReachable.value) return false
-  return conversation.capabilities.includes(kind === 'file' ? 'receive_files' : 'receive_images')
+  if ((message.direction !== 'inbound' && !message.localMedia) || message.attachments.length) return false
+  if (kind === 'voice' && !message.localMedia) return false
+  if (!['image', 'sticker', 'file', 'voice'].includes(kind)) return false
+  const conversation = snapshot.value.conversations.find((item) => item.id === message.conversationId)
+  const connector = snapshot.value.connectors.find((item) => item.id === conversation?.connectorId)
+  if (!conversation || connector?.mode !== 'device_relay' || !['online', 'busy'].includes(connector.state)) return false
+  return conversation.capabilities.includes(kind === 'file' || kind === 'voice' ? 'receive_files' : 'receive_images')
+}
+
+type VoiceFetch = {
+  commandId?: string
+  state: 'pending' | 'leased' | 'failed' | 'completed'
+  error?: string
+  attachment?: Attachment
+}
+
+async function fetchVoice(id: string, signal: AbortSignal) {
+  const path = `/api/messages/${encodeURIComponent(id)}/fetch-media`
+  const findMessage = () => snapshot.value.messages.find((item) => item.id === id)
+  const deadline = Date.now() + 60_000
+  try {
+    let result = await api<VoiceFetch>(`${path}?open=0`, { method: 'POST', signal })
+    const commandId = result.commandId
+    let delay = 450
+    while (commandId && (result.state === 'pending' || result.state === 'leased')) {
+      if (Date.now() >= deadline) throw new Error('timeout')
+      await new Promise((resolve) => window.setTimeout(resolve, delay))
+      delay = Math.min(2000, delay + 350)
+      if (signal.aborted || findMessage()?.attachments.some(isAudio)) return
+      result = await api<VoiceFetch>(`${path}?commandId=${encodeURIComponent(commandId)}`, { signal })
+    }
+    const current = findMessage()
+    if (signal.aborted || !current || current.attachments.some(isAudio)) return
+    if (result.state !== 'completed' || !result.attachment || !isAudio(result.attachment)) throw new Error(result.error)
+    current.attachments.push(result.attachment)
+    current.localMedia = false
+  } catch (cause) {
+    const code = cause instanceof Error ? cause.message : ''
+    if (code === 'media_not_on_node') throw new Error('设备上没有这条录音')
+    if (code === 'media_type_unknown' || code === 'voice_decode_failed') throw new Error('设备无法解码这条语音')
+    if (code === 'timeout') throw new Error('取回超时，请稍后重试')
+    throw new Error('取回失败，请重试')
+  }
 }
 
 const retryingMessageIds = ref(new Set<string>())
@@ -2358,8 +2416,7 @@ async function fetchMedia(message: Message, quiet = false) {
   }
 }
 
-// Media already on the node (QQ pictures, files WeChat downloaded itself) is fetched without opening the chat once the
-// message scrolls into view; each is tried once per page load, after which the 取回 button retries it.
+// Prefetch visible pictures and files once, leaving voice recordings for an explicit play or download.
 const localMediaTried = new Set<string>()
 const localMediaMessages = new WeakMap<Element, Message>()
 const localMediaObserver = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
@@ -2907,7 +2964,6 @@ async function favoriteAttachment(file: Attachment) {
   try {
     await api('/api/sticker-favorites', packJson('POST', { attachmentId: file.id }))
     favoritedAttachmentIds.value = new Set([...favoritedAttachmentIds.value, file.id])
-    notify('已收藏')
   } catch (error) {
     notify(`收藏失败：${error instanceof Error ? error.message : String(error)}`)
   }
@@ -2964,7 +3020,7 @@ function updateLocalSendMessage(item: LocalSend) {
     occurredAt: item.occurredAt, contentType: files.length ? 'mixed' : 'text',
     deliveryState: item.failed ? (item.paused ? 'local_paused' : 'local_failed')
       : item.uploads ? 'local_uploading' : 'local_waiting',
-    attachments: files,
+    attachments: files.map(file => file.mimeType?.startsWith('audio/') && !item.uploads ? { ...file, downloadable: true } : file),
   })
   acceptedMessages.value = pending
 }
@@ -4057,7 +4113,7 @@ onUnmounted(() => {
                 </article>
                 <article
                   v-else
-                  v-local-media="entry.message.localMedia ? entry.message : null"
+                  v-local-media="entry.message.localMedia && entry.voiceIndex < 0 ? entry.message : null"
                   :data-message-id="entry.message.id"
                   :data-focused="entry.message.id === focusedMessageId || undefined"
                   class="message-row"
@@ -4115,7 +4171,7 @@ onUnmounted(() => {
                     </p>
                     <div
                       class="message-bubble"
-                      :class="{ bare: entry.bare }"
+                      :class="{ bare: entry.bare, 'images-only': entry.imagesOnly }"
                       :title="entry.continuation ? formatFullStamp(entry.message.occurredAt) : undefined"
                       @contextmenu="onBubbleContextmenu($event, entry.message)"
                     >
@@ -4157,6 +4213,12 @@ onUnmounted(() => {
                           <span class="money-foot">{{ block.label }}<template v-if="block.status"> · {{ block.status }}</template></span>
                         </div>
                         <p v-else-if="block.type === 'notice'" class="block-notice" data-block="notice"><AppIcon name="handWave" :size="14" />{{ block.text }}</p>
+                        <VoiceMessage
+                          v-else-if="block.type === 'media' && block.kind === 'voice' && blockIndex === entry.voiceIndex"
+                          :file="entry.voiceFile" :label="block.label"
+                          :fetch-voice="canFetchMedia(entry.message, 'voice') ? signal => fetchVoice(entry.message.id, signal) : undefined"
+                          :unavailable="entry.message.localMedia ? '设备不可用' : undefined"
+                        />
                         <span v-else class="block-media" data-block="media" :data-media-kind="block.kind">
                           <AppIcon :name="MEDIA_ICONS[block.kind]" :size="14" />{{ block.label }}
                           <button
@@ -4169,7 +4231,8 @@ onUnmounted(() => {
                           >{{ fetchingMessageIds.has(entry.message.id) ? (entry.message.localMedia ? '加载中' : '取回中') : '取回' }}</button>
                         </span>
                       </template>
-                      <div v-for="file in entry.message.attachments" :key="file.id" class="attachment" @dragstart="onAttachmentDragStart($event, file)">
+                      <div v-for="file in entry.attachments" :key="file.id" class="attachment"
+                        :class="{ picture: isImage(file), sticker: isSticker(file) }" @dragstart="onAttachmentDragStart($event, file)">
                         <img
                           v-if="isImage(file)"
                           class="attachment-image"
@@ -4184,6 +4247,7 @@ onUnmounted(() => {
                         >
                         <video v-else-if="isVideo(file)" class="attachment-video" :src="filePath(file)" controls preload="metadata"
                           v-bind="mediaSizes.get(file.id)" @loadedmetadata="rememberMediaSize(file, $event)" @error="mediaSizes.delete(file.id)" />
+                        <VoiceMessage v-else-if="isAudio(file)" :file="file" />
                         <a v-else-if="file.downloadable" class="attachment-link" :href="filePath(file)" :download="file.fileName">
                           <span class="file-icon"><AppIcon name="document" :size="18" /></span>
                           <span class="file-copy"><strong>{{ file.fileName }}</strong><small>{{ formatBytes(file.sizeBytes) }}</small></span>
@@ -4193,13 +4257,23 @@ onUnmounted(() => {
                           <span class="file-icon"><AppIcon name="document" :size="18" /></span>
                           <span class="file-copy"><strong>{{ file.presentation === 'sticker' ? 'QQ 表情' : file.fileName }}</strong><small>等待上传</small></span>
                         </span>
-                        <button
-                          v-if="isImage(file) && canFavorite(file) && mediaSizes.has(file.id)"
-                          type="button"
-                          class="attachment-favorite"
-                          :disabled="favoritedAttachmentIds.has(file.id)"
-                          @click="favoriteAttachment(file)"
-                        >{{ favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏' }}</button>
+                        <div v-if="isImage(file) && mediaSizes.has(file.id)" class="picture-actions">
+                          <button
+                            v-if="canFavorite(file)" type="button" class="attachment-favorite"
+                            :title="favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏'"
+                            :aria-label="favoritedAttachmentIds.has(file.id) ? '已收藏' : '收藏'"
+                            :disabled="favoritedAttachmentIds.has(file.id)"
+                            @click="favoriteAttachment(file)"
+                          >
+                            <AppIcon v-if="favoritedAttachmentIds.has(file.id)" name="check" :size="16" />
+                            <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true">
+                              <path d="m8 1 2.1 4.6 5 .6-3.7 3.4 1 5L8 12l-4.4 2.6 1-5L.9 6.2l5-.6Z" />
+                            </svg>
+                          </button>
+                          <a :href="filePath(file) + '?download=1'" :download="file.fileName" aria-label="下载图片" title="下载图片">
+                            <AppIcon name="download" :size="16" />
+                          </a>
+                        </div>
                       </div>
                     </div>
                     <p v-if="entry.delivery || entry.aiRead" class="message-status">
@@ -4264,8 +4338,15 @@ onUnmounted(() => {
           </div>
           <div v-if="staged.length" class="staged-files" aria-label="待发送附件">
             <template v-for="(file, index) in staged" :key="file.id">
+              <div v-if="file.mimeType?.startsWith('audio/')" class="staged-voice">
+                <VoiceMessage :file="file.ready || file" :preview="file.source" />
+                <span v-if="file.pending" class="spinner small" aria-label="正在上传" />
+                <button type="button" :aria-label="`移除附件 ${file.fileName}`" title="移除录音" @click="removeStaged(index)">
+                  <AppIcon name="dismiss" :size="14" />
+                </button>
+              </div>
               <button
-                type="button"
+                v-else type="button"
                 :aria-label="`移除附件 ${file.fileName}`"
                 :title="file.error || `移除 ${file.fileName}`"
                 @click="removeStaged(index)"

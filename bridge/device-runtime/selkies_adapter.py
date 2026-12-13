@@ -15,6 +15,7 @@ import base64
 import datetime
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 import zlib
 
 import network
@@ -2696,15 +2698,39 @@ def capture_picture(desktop, driver, window_id, tree, target, request, md5=None)
     raise AdapterError("media_not_visible" if not nodes else "media_not_loaded")
 
 
+def fetch_voice(desktop, request, state, target):
+    conversation = request["conversationExternalId"]
+    listed = re.fullmatch(re.escape(conversation) + r":m([0-9]+)", str(request.get("messageExternalId") or ""))
+    if not listed or not int(listed.group(1)):
+        raise AdapterError("invalid_fetch")
+    limit = int(request["maxMediaBytes"])
+    source = {"op": "message_voice", "id": listed.group(1), "name": target["name"], "limit": limit}
+    if request["driver"] == "qq":
+        result = desktop.store(dict(source, key=state.get("qqKey") or ""))
+    else:
+        result = desktop.store(dict(source, keys=state.get("wechatKeys") or {}), WECHAT_STORE)
+    if not result.get("audio"):
+        raise AdapterError("media_not_on_node")
+    data = bytes.fromhex(result["audio"])
+    if not data.startswith((b"\x02#!SILK_V3", b"#!SILK_V3")):
+        raise AdapterError("media_type_unknown")
+    try:
+        pcm = subprocess.run([desktop.docker, "exec", "-i", desktop.name, "node", "/opt/mc-input/voice.mjs",
+                              str(limit - 44)], input=data, capture_output=True, timeout=20, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise AdapterError("voice_decode_failed")
+    recording = io.BytesIO()
+    with wave.open(recording, "wb") as audio:
+        audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        audio.writeframes(pcm)
+    return stage_media(request, recording.getvalue(), "voice-{}.wav".format(listed.group(1)), "audio/wav")
+
+
 def fetch(request, config):
-    """Fetches the last image, sticker or named file of a chat and stages it for upload. A QQ picture already in the
-    client's cache, a WeChat picture on disk, and a file WeChat already downloaded, are taken from there; otherwise
-    the chat is opened (which
-    marks it read), images and stickers come from the client's download (QQ) or a screenshot, and files are saved
-    through the client's 另存为."""
+    """Stage a recording by message ID without opening the chat, or retrieve an image or named file."""
     driver, kind = request.get("driver"), request.get("kind")
     file_name = request.get("fileName") if isinstance(request.get("fileName"), str) else ""
-    if driver not in APPS or kind not in ("image", "file") or (kind == "file" and not SAFE_FILE_NAME.match(file_name)):
+    if driver not in APPS or kind not in ("image", "file", "voice") or (kind == "file" and not SAFE_FILE_NAME.match(file_name)):
         return {"ok": False, "error": "invalid_fetch"}
     try:
         desktop, entry = container(config, request.get("profile"))
@@ -2713,6 +2739,8 @@ def fetch(request, config):
         if not target:
             return {"ok": False, "error": "conversation_unknown"}
         check_account(desktop, driver, request)
+        if kind == "voice":
+            return {"ok": True, "attachment": fetch_voice(desktop, request, state, target)}
         if kind == "image":
             picture = {}
             listed = re.search(r":m(\d+)$", str(request.get("messageExternalId") or ""))

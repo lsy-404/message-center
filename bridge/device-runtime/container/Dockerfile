@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm xdot
  && rm -rf /var/lib/apt/lists/*
 COPY --chmod=755 xdg-open /usr/local/bin/xdg-open
 WORKDIR /opt/mc-input
-COPY package.json pnpm-lock.yaml mc-input.mjs ./
+COPY package.json pnpm-lock.yaml mc-input.mjs voice.mjs ./
 RUN corepack pnpm install --prod --frozen-lockfile \
  && chmod 755 mc-input.mjs && ln -s /opt/mc-input/mc-input.mjs /usr/local/bin/mc-input
 WORKDIR /config

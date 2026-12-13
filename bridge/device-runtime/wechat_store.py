@@ -535,12 +535,37 @@ def message_picture(keys, server_id):
     return {"path": target, "size": os.path.getsize(target), "md5": md5}
 
 
+def message_voice(keys, server_id, name, limit):
+    folder, _ = storage()
+    database = "message/media_0.db"
+    rows = query(folder, keys, database,
+                 "SELECT n.user_name AS user, hex(v.voice_data) AS audio FROM VoiceInfo v "
+                 "JOIN Name2Id n ON n.rowid = v.chat_name_id WHERE v.svr_id = {} "
+                 "AND length(v.voice_data) BETWEEN 1 AND {} LIMIT 2;".format(int(server_id), limit))
+    if len(rows) != 1 or not rows[0].get("user"):
+        return {}
+    user = rows[0]["user"].replace("'", "''")
+    contacts = query(folder, keys, "contact/contact.db",
+                     "SELECT remark, nick_name FROM contact WHERE username = '{}';".format(user))
+    contact = contacts[0] if contacts else {}
+    title = contact.get("remark") or contact.get("nick_name")
+    if not title:
+        sessions = query(folder, keys, "session/session.db",
+                         "SELECT session_title FROM SessionNoContactInfoTable WHERE username = '{}';".format(user))
+        title = sessions[0].get("session_title") if sessions else ""
+    if (title or "").strip() != name:
+        return {}
+    return {"audio": rows[0]["audio"]}
+
+
 def main(request):
     try:
         if request.get("op") == "keys":
             result = find_keys()
         elif request.get("op") == "message_picture":
             result = message_picture(request.get("keys") or {}, int(request.get("id") or 0))
+        elif request.get("op") == "message_voice":
+            result = message_voice(request.get("keys") or {}, request["id"], request["name"], int(request["limit"]))
         elif request.get("op") == "avatars":
             result = avatars(request.get("keys") or {}, request.get("users") or [])
         elif request.get("op") == "recent":
