@@ -87,11 +87,12 @@ type FilterSettings = {
   linkDrop: boolean
   spamKeywords: boolean
   alwaysQuiet: boolean
+  hiddenFromList: boolean
   customRules: FilterRule[]
   allowlist: string[]
 }
 
-type FilterDraft = Omit<FilterSettings, 'allowlist' | 'alwaysQuiet'> & { allowlistText: string, dirty: boolean }
+type FilterDraft = Omit<FilterSettings, 'allowlist' | 'alwaysQuiet' | 'hiddenFromList'> & { allowlistText: string, dirty: boolean }
 
 type FilteredMessage = {
   id: string
@@ -154,6 +155,7 @@ type Conversation = {
   placement?: string | null
   pinned?: boolean
   muted?: boolean
+  hidden?: boolean
   title: string
   avatarLabel?: string | null
   avatarPath?: string | null
@@ -485,14 +487,15 @@ const filters = computed(() => {
     sources.set(label, [...(sources.get(label) ?? []), connector])
   }
   return [
-    { id: 'all', label: conversationView.value === 'sms' ? '全部线路' : '全部', channel: '', connectorId: '', state: null,
-      ...summarize(smsSourceId.value ? aggregateContacts(
+    { id: 'all', label: conversationView.value === 'sms' ? '全部线路' : '全部', channel: '', connectorId: '', state: null, hidden: false,
+      ...summarize(filterConversations(smsSourceId.value ? aggregateContacts(
         snapshot.value.conversations.filter((item) => conversationViewFor(item.connectorKind) === 'sms'), snapshot.value.contacts,
-      ) : listItems.value) },
+      ) as Conversation[] : listItems.value)) },
     ...[...sources.entries()].flatMap(([label, connectors]) => connectors.map((connector) => ({
       id: conversationView.value === 'sms' ? 'sms' : connector.kind === 'qq' ? 'protocol:qq' : `channel:${label}`,
       label: conversationView.value === 'sms' ? sourceName(connector)
         : connectors.length > 1 ? `${label} · ${connector.accountLabel}` : label,
+      hidden: connector.filter.hiddenFromList,
       channel: label,
       connectorId: connector.id,
       state: connector.state as ConnectorState | null,
@@ -530,7 +533,7 @@ const navItems = computed(() => {
       placed.add(desktop.key)
       items.push({
         id: `native:${desktop.key}`, label: desktop.label, channel: desktop.channel,
-        count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '', state: desktop.state as ConnectorState | null,
+        count: 0, unread: desktop.unread, desktopKey: desktop.key, connectorId: '', state: desktop.state as ConnectorState | null, hidden: false,
         members: rest.filter((item) => desktopOf.get(item.connectorId) === desktop.key).map((item) => item.connectorId),
       })
     }
@@ -1781,6 +1784,13 @@ async function setAlwaysQuiet(connector: Connector, event: Event) {
   else input.checked = connector.filter.alwaysQuiet
 }
 
+async function setShownInList(connector: Connector, event: Event) {
+  const input = event.target as HTMLInputElement
+  const filter = { ...connector.filter, hiddenFromList: !input.checked }
+  if (await saveConnectorSettings(connector, { filter })) await refreshNow()
+  else input.checked = !connector.filter.hiddenFromList
+}
+
 const markingAllRead = ref(false)
 
 async function markAllRead() {
@@ -1823,6 +1833,7 @@ async function saveFilter(connector: Connector) {
     linkDrop: draft.linkDrop,
     spamKeywords: draft.spamKeywords,
     alwaysQuiet: connector.filter.alwaysQuiet,
+    hiddenFromList: connector.filter.hiddenFromList,
     customRules: draft.customRules
       .map((rule) => ({ type: rule.type, pattern: rule.pattern.trim() }))
       .filter((rule) => rule.pattern),
@@ -3513,11 +3524,12 @@ onUnmounted(() => {
             'is-dragging': navDrag === filter,
             'drop-before': navDrop?.key === navKey(filter) && !navDrop.after,
             'drop-after': navDrop?.key === navKey(filter) && navDrop.after,
+            'is-hidden': filter.hidden,
           }"
           type="button"
           :draggable="filter.members.length > 0"
           :data-nav-key="filter.members.length ? navKey(filter) : undefined"
-          :title="filter.label"
+          :title="filter.hidden ? `${filter.label}（不在消息列表显示）` : filter.label"
           :aria-current="isNavItemActive(filter) ? 'page' : undefined"
           :data-channel="filter.channel || undefined"
           :data-unread-count="filter.unread"
@@ -4620,6 +4632,10 @@ onUnmounted(() => {
                 <option value="approval">需要批准</option>
                 <option value="allow">允许</option>
               </select>
+            </label>
+            <label class="setting-row">
+              <span>在消息列表显示</span>
+              <input type="checkbox" :checked="!connector.filter.hiddenFromList" @change="setShownInList(connector, $event)">
             </label>
             <label class="setting-row">
               <span>始终安静</span>

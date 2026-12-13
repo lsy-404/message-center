@@ -203,8 +203,11 @@ export function filterConversations(conversations, options = {}) {
   const query = String(options.query || '').trim().toLowerCase()
   const getChannelLabel = options.getChannelLabel
   const unreadOnly = Boolean(options.unreadOnly)
+  // Accounts hidden from the list stay reachable when that account is picked in the source filter.
+  const showHidden = Boolean(connectorId)
 
   const inScope = (conversation) => {
+    if (conversation.hidden && !showHidden) return false
     if (connectorKind && conversation.connectorKind !== connectorKind) return false
     if (connectorId && conversation.connectorId !== connectorId) return false
     if (!channelLabel) return true

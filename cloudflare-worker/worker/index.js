@@ -2313,6 +2313,7 @@ async function readTerminal(env, params) {
       LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
       WHERE ${category} AND m.queue_class IN ('immediate', 'background') AND COALESCE(p.is_muted, 0) = 0
         AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
+        AND COALESCE(json_extract(k.filter_settings_json, '$.hiddenFromList'), 0) != 1
         ${mail ? `AND m.mail_box IS NULL AND (m.direction != 'inbound' OR ${firstMailCopy("m", "inbox")})` : ""}
         ${unreadOnly ? "AND " + unread : ""}
         AND (?1 = '' OR (m.delivery_state != 'recalled' AND m.body LIKE ?2 ESCAPE '!') OR m.sender_name LIKE ?2 ESCAPE '!'
@@ -2439,7 +2440,8 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
     connectorChannelLabel: row.conversation_channel_label || row.connector_channel_label || row.connector_kind,
     conversationType: row.conversation_type, placement: row.placement,
     pinned: Boolean(row.is_pinned),
-    muted: Boolean(row.is_muted) || parseFilterSettings(row.filter_settings_json).alwaysQuiet, title: row.profile_title,
+    muted: Boolean(row.is_muted) || parseFilterSettings(row.filter_settings_json).alwaysQuiet,
+    hidden: parseFilterSettings(row.filter_settings_json).hiddenFromList, title: row.profile_title,
     avatarLabel: row.avatar_label, trustTier: row.trust_tier, unreadCount: row.connector_kind === "email" ? count(row.mail_unread) : visibleUnread(row.unread_count, row.read_baseline),
     avatarPath: row.avatar_object_key
       ? `${BASE_PATH}/api/avatars/${encodeURIComponent(row.connector_id)}/${encodeURIComponent(row.external_id)}?v=${encodeURIComponent(row.avatar_sha256 || "")}` : null,

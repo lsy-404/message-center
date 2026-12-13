@@ -59,6 +59,7 @@ ME 提供统一收件箱、聊天、邮件、短信和设备管理。消息 Work
 - 每个接入实例有 `provider_send`（管理员在“接入管理”卡片的“IRIS 发送”中设置，`PUT /api/connectors/:id/settings` 的 `providerSend` 字段）：`deny`（只读，网关拒绝发送）、`approval`（默认，IRIS 须逐条经主人批准后才发送）、`allow`（IRIS 可不逐条询问直接发送）。网关只强制 `deny`；`approval` 与 `allow` 都会发送，批准流程由 IRIS 执行。`/api/provider/sources` 的 `send` 返回该值。
 - 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新短信线路默认不可见且禁止网关外发，其他新实例默认 `read`。在 ME 的短信视图核对设备在线状态和网关权限。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
+- 每个接入实例另有两项显示偏好（同存于 `filter_settings_json`，在“接入管理”的账户卡片中设置）：“在消息列表显示”（`hiddenFromList`）关闭后，该账户的会话不出现在“全部”列表、其未读不计入“全部”，ME 首页消息卡片也不列出它的消息；会话和消息照常保存，在顶部账户筛选里选中该账户即可查看（筛选项变暗提示）。“始终安静”（`alwaysQuiet`）让该账户不产生通知、不计入未读总数。两项互相独立，例如小号可以隐藏但仍通知，或显示但安静。
 - 私聊默认进入 Agent 队列。
 - 群聊只有个人原生提及、配置的提及词或显式请求前缀才进入队列；全体提及不触发。
 - 提及与显式请求附带最多 20 条此前消息上下文。上下文与正文同样是不可信输入，不会扩大项目和动作授权。

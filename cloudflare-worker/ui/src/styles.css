@@ -216,6 +216,7 @@ button { color: inherit; }
 .nav-item:hover { color: var(--text-primary); background: var(--row-hover); }
 .nav-item:active { background: var(--subtle-pressed); }
 .nav-item { -webkit-touch-callout: none; }
+.nav-item.is-hidden:not(.active) { opacity: .6; }
 .is-touch-dragging { touch-action: none; user-select: none; }
 .nav-item.is-dragging { opacity: .45; }
 .nav-item.drop-before::after, .nav-item.drop-after::after { content: ""; position: absolute; top: 4px; bottom: 4px; width: 2px; border-radius: 1px; background: var(--accent-base); pointer-events: none; }
