@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { observeElementRect, useVirtualizer } from '@tanstack/vue-virtual'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { FluentButton, FluentField, FluentTheme } from '@platform-kit/fluent/vue'
+import { FluentButton, FluentField } from '@platform-kit/fluent/vue'
 import AppIcon from './AppIcon.vue'
 import { appPath } from './base'
 import { createMailAccounts } from './mail/accounts'
@@ -13,7 +13,7 @@ import MessageSearch from './MessageSearch.vue'
 import ConversationFiles from './ConversationFiles.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
-import { createLiveSignal } from './live-signal.mjs'
+import type { MessageTarget as TerminalRoute, MessageView as TerminalView } from './navigation'
 import {
   clearPendingSendRequestKey,
   getPendingSendRequestKey,
@@ -53,16 +53,26 @@ import { splitQqFaces, type QqFaceTable } from './qq-faces.mjs'
 import { parseMessageBody, previewText, type CardKind, type MediaKind, type MoneyKind } from './rich-body.mjs'
 
 type ConversationView = 'chat' | 'sms'
-type TerminalView = ConversationView | 'mail'
-type TerminalRoute = { view: TerminalView, connectorId?: string, conversation?: string, mailMessage?: string, messageId?: string, q?: string }
+const props = defineProps<{
+  target: TerminalRoute
+  active: boolean
+  revision: number
+  connected: boolean
+  mailUnread: number
+}>()
+const emit = defineEmits<{
+  navigate: [route: TerminalRoute, replace: boolean]
+  changed: []
+  login: []
+  notifications: []
+  notice: [text: string]
+}>()
+const container = ref<HTMLElement>()
+let currentRoute = props.target
 
 function conversationViewFor(kind: string): TerminalView {
   if (kind === 'email') return 'mail'
   return kind === 'sms' || kind === 'imessage' ? 'sms' : 'chat'
-}
-
-function isTerminalView(value: unknown): value is TerminalView {
-  return value === 'chat' || value === 'sms' || value === 'mail'
 }
 
 type ConnectorState = 'online' | 'busy' | 'fault' | 'offline'
@@ -234,36 +244,31 @@ type AvatarRetryState = {
 
 const emptySnapshot = (): Snapshot => ({ connectors: [], conversations: [], contacts: [], messages: [], hasMoreMessages: false, members: [], selectedConversationId: null, filteredCount: 0 })
 const snapshot = ref<Snapshot>(emptySnapshot())
-const initialParams = new URLSearchParams(window.location.search)
-const standaloneMail = window.location.pathname === appPath('/mail')
-const embedded = window.parent !== window
-const initialViewParam = initialParams.get('view')
-const initialView = standaloneMail || initialParams.has('mailMessage') ? 'mail'
-  : isTerminalView(initialViewParam) ? initialViewParam : 'chat'
-const initialConversationId = initialView === 'mail' ? '' : initialParams.get('conversation') || ''
+const initialView = props.target.view
+const initialConversationId = initialView === 'mail' ? '' : props.target.conversation || ''
 const activeView = ref<TerminalView>(initialView)
 const conversationView = ref<ConversationView>(initialView === 'sms' ? 'sms' : 'chat')
 const selectedId = ref(initialConversationId)
-let unscopedConversationId = !initialViewParam ? initialConversationId : ''
-const pendingMessageFocus = ref(initialView === 'mail' ? '' : initialParams.get('messageId') || '')
+let unscopedConversationId = props.target.inferConversation ? initialConversationId : ''
+const pendingMessageFocus = ref(initialView === 'mail' ? '' : props.target.messageId || '')
 const focusedMessageId = ref('')
 const historicalThread = ref(false)
 let aroundRequest: AbortController | undefined
 const searchOpen = ref<'all' | 'conversation' | ''>('')
 const conversationFilesOpen = ref(false)
 const mailRoute = ref({
-  conversationId: initialView === 'mail' ? initialParams.get('conversation') || '' : '',
-  messageId: initialParams.get('mailMessage') || '',
-  query: initialView === 'mail' ? initialParams.get('q') || '' : '',
+  conversationId: initialView === 'mail' ? props.target.conversation || '' : '',
+  messageId: props.target.mailMessage || '',
+  query: initialView === 'mail' ? props.target.q || '' : '',
 })
 const mailMounted = ref(initialView === 'mail')
 const showMail = computed(() => activeView.value === 'mail')
 const selectedContactId = ref('')
-const initialSource = initialView === 'sms' ? initialParams.get('connectorId') || '' : ''
+const initialSource = initialView === 'sms' ? props.target.connectorId || '' : ''
 const activeFilter = ref(initialSource ? 'sms' : 'all')
 const activeConnectorId = ref(initialSource)
 const conversationListPath = ref<string[]>([])
-const conversationSearch = ref(initialView === 'mail' ? '' : initialParams.get('q') || '')
+const conversationSearch = ref(initialView === 'mail' ? '' : props.target.q || '')
 const unreadOnly = ref(false)
 const manualRefreshing = ref(false)
 const nowTick = ref(Date.now())
@@ -282,7 +287,6 @@ let deploymentId: string | undefined
 const refreshReason = ref('')
 const draft = ref('')
 const staged = ref<DraftFile[]>([])
-const toast = ref('')
 const MailView = defineAsyncComponent(() => import('./mail/MailView.vue'))
 const MailAccountsPanel = defineAsyncComponent(() => import('./mail/MailAccountsPanel.vue'))
 const mail = createMailAccounts(api)
@@ -293,7 +297,6 @@ function inConversationScope(item: Conversation) {
     && (!smsSourceId.value || item.connectorId === smsSourceId.value)
 }
 const scopedConversations = computed(() => snapshot.value.conversations.filter(inConversationScope))
-const mailUnread = computed(() => unreadTotal(mailConversations.value))
 const smsConnectors = computed(() => snapshot.value.connectors.filter((item) => conversationViewFor(item.kind) === 'sms'))
 const smsSource = computed(() => smsConnectors.value.find((item) => item.id === smsSourceId.value))
 const smsReachable = computed(() => smsConnectors.value.some((item) => item.state === 'online' || item.state === 'busy'))
@@ -350,19 +353,11 @@ const SMS_CONNECTION_ERRORS: Record<string, string> = {
   messages_event_too_large: '一条短信超过桥接的同步上限。',
   messages_scan_failed: 'Mac 上的消息读取失败。请检查设备桥接日志。',
 }
-const smsUnread = computed(() => unreadTotal(snapshot.value.conversations.filter((item) => conversationViewFor(item.connectorKind) === 'sms')))
-const chatUnread = computed(() => unreadTotal(snapshot.value.conversations.filter((item) => conversationViewFor(item.connectorKind) === 'chat')))
-function reportUnread() {
-  parentMessage({ type: 'terminal-counts', unread: { chat: chatUnread.value, mail: mailUnread.value, sms: smsUnread.value } })
-}
-watch([chatUnread, mailUnread, smsUnread], reportUnread)
-const conversationPositions = new Map<ConversationView, { id: string, contactId: string, filter: string, connectorId: string, path: string[], query: string, unread: boolean, mobile: boolean }>()
+const conversationPositions = new Map<ConversationView, { filter: string, connectorId: string, path: string[], query: string, unread: boolean }>()
 const inboxReads = createInboxReadGate()
 let returningToLatest = false
 let inboxTimeout: number | undefined
 let refreshLoop: ReturnType<typeof createInboxRefreshLoop> | undefined
-const liveSignal = createLiveSignal(() => { if (refreshAllowed()) refreshLoop?.wake() })
-let toastTimer: number | undefined
 let clockTimer: number | undefined
 let threadScopeKey = ''
 let historyPrefetchReady = false
@@ -767,7 +762,7 @@ async function locateHour(messageId: string) {
   const located = await focusThreadMessage(messageId)
   if (selectedId.value !== selection || aroundRequest || located === undefined) return
   if (located) {
-    writeTerminalRoute({ view: conversationView.value, conversation: selection, messageId, q: routeFromUrl().q })
+    writeTerminalRoute({ view: conversationView.value, conversation: selection, messageId, q: currentRoute.q })
   } else {
     void timeline.value?.refresh()
   }
@@ -1161,9 +1156,7 @@ function restoreComposer(conversationId: string) {
 }
 
 function notify(message: string) {
-  toast.value = message
-  if (toastTimer) window.clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => { toast.value = '' }, 3000)
+  emit('notice', message)
 }
 
 async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Promise<T> {
@@ -1177,104 +1170,11 @@ async function api<T>(path: string, options: RequestInit = {}, attempt = 0): Pro
     return api<T>(path, options, attempt + 1)
   }
   if (response.status === 401) {
-    const login = new URL(appPath('/login'), window.location.origin)
-    if (standaloneMail) login.searchParams.set('next', window.location.pathname + window.location.search)
-    window.top!.location.replace(login.href)
+    if (props.active) emit('login')
     throw new Error('access_required')
   }
   if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`)
   return body as T
-}
-
-const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
-const iosNeedsInstall = (/iPhone|iPad|iPod/.test(navigator.userAgent)
-  || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
-  && !((navigator as Navigator & { standalone?: boolean }).standalone === true
-    || window.matchMedia('(display-mode: standalone)').matches)
-const pushEnabled = ref(false)
-const pushBusy = ref(false)
-const pushDevices = ref<{ endpoint: string, label: string, createdAt: string, lastSuccessAt: string | null }[]>([])
-
-function vapidKeyBytes(key: string) {
-  const base64 = key.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(key.length / 4) * 4, '=')
-  return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
-}
-
-async function currentPushSubscription() {
-  const registration = await navigator.serviceWorker.getRegistration(appPath('/'))
-  return registration ? registration.pushManager.getSubscription() : null
-}
-
-async function refreshPush() {
-  if (!pushSupported) return
-  try {
-    const body = await api<{ devices: typeof pushDevices.value }>('/api/push/subscriptions')
-    pushDevices.value = body.devices
-    const subscription = await currentPushSubscription()
-    pushEnabled.value = Boolean(subscription && body.devices.some((device) => device.endpoint === subscription.endpoint))
-  } catch { /* the section stays in its last known state */ }
-}
-
-async function enablePush() {
-  pushBusy.value = true
-  try {
-    if (await Notification.requestPermission() !== 'granted') {
-      notify('未获得通知权限，请在系统设置中允许')
-      return
-    }
-    const { publicKey } = await api<{ publicKey: string | null }>('/api/push/public-key')
-    if (!publicKey) {
-      notify('服务器尚未配置推送密钥')
-      return
-    }
-    const registration = await navigator.serviceWorker.ready
-    const subscription = await registration.pushManager.getSubscription()
-      ?? await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes(publicKey) })
-    await api('/api/push/subscriptions', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(subscription.toJSON()),
-    })
-    await refreshPush()
-    notify('已开启手机通知')
-  } catch (error) {
-    notify(`开启失败：${error instanceof Error ? error.message : String(error)}`)
-  } finally {
-    pushBusy.value = false
-  }
-}
-
-async function disablePush() {
-  pushBusy.value = true
-  try {
-    const subscription = await currentPushSubscription()
-    if (subscription) {
-      await api('/api/push/subscriptions', {
-        method: 'DELETE',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ endpoint: subscription.endpoint }),
-      })
-      await subscription.unsubscribe()
-    }
-    await refreshPush()
-    notify('已关闭本设备的手机通知')
-  } catch (error) {
-    notify(`关闭失败：${error instanceof Error ? error.message : String(error)}`)
-  } finally {
-    pushBusy.value = false
-  }
-}
-
-async function sendTestPush() {
-  pushBusy.value = true
-  try {
-    const result = await api<{ sent: number }>('/api/push/test', { method: 'POST' })
-    notify(result.sent ? '测试通知已发送' : '没有可用的已订阅设备')
-  } catch (error) {
-    notify(`发送失败：${error instanceof Error ? error.message : String(error)}`)
-  } finally {
-    pushBusy.value = false
-  }
 }
 
 function sameInbox(left: Snapshot, right: Snapshot) {
@@ -1343,17 +1243,22 @@ function cancelInboxRead() {
   returningToLatest = false
 }
 
-// An open chat counts as read: its unread badge clears here and stays clear until new messages arrive.
 function markSelectedRead(body: Snapshot) {
-  if (document.hidden || !displayed() || (!mobileThread.value && window.matchMedia('(max-width: 820px)').matches)) return
+  if (!displayed() || document.hidden || !mobileThread.value || !container.value?.clientWidth) return
   const open = body.conversations.find((item) => item.id === body.selectedConversationId)
   if (!open || !(open.unreadCount > 0)) return
+  const unread = open.unreadCount
   open.unreadCount = 0
-  void api(`/api/conversations/${encodeURIComponent(open.id)}/read`, { method: 'POST' }).catch(() => {})
+  void api(`/api/conversations/${encodeURIComponent(open.id)}/read`, { method: 'POST' })
+    .then(() => emit('changed'))
+    .catch(() => {
+      const current = snapshot.value.conversations.find((item) => item.id === open.id)
+      if (current && !current.unreadCount) current.unreadCount = unread
+    })
 }
 
 async function load(conversationId = selectedId.value, silent = false, forceScrollToBottom = false) {
-  if (document.hidden || !navigator.onLine) {
+  if (!refreshAllowed()) {
     if (!silent) detailLoading.value = false
     loading.value = false
     return
@@ -1392,11 +1297,9 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
         }
       }
     }
-    const waitForSelection = conversationView.value === 'sms' && !conversationId && (unreadOnly.value || conversationSearch.value.trim())
-    const scope = waitForSelection ? [] : body.conversations.filter(inConversationScope)
-    if (!scope.some((item) => item.id === body.selectedConversationId)) {
-      body.selectedConversationId = scope[0]?.id || null
-      reloadConversationId = body.selectedConversationId || ''
+    const scope = body.conversations.filter(inConversationScope)
+    if (!conversationId || !scope.some((item) => item.id === body.selectedConversationId)) {
+      body.selectedConversationId = null
       body.messages = []
       body.members = []
       body.hasMoreMessages = false
@@ -1423,7 +1326,7 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
         body.hasMoreMessages = false
       }
     }
-    if (conversationListPath.value.length) {
+    if (conversationId && conversationListPath.value.length) {
       const scopedConversations = filterConversations(
         aggregateContacts(scope, body.contacts), conversationFilterOptions(),
       )
@@ -1605,7 +1508,7 @@ watch(
 
 function clearThreadLocation(nextConversation?: string) {
   if (nextConversation !== undefined) {
-    const route = routeFromUrl()
+    const route = currentRoute
     if (route.conversation || route.messageId) {
       writeTerminalRoute({ view: conversationView.value, conversation: nextConversation, q: route.q })
     }
@@ -1674,7 +1577,7 @@ function backToLatest() {
   aroundRequest = undefined
   if (!historicalThread.value) {
     focusedMessageId.value = ''
-    const route = routeFromUrl()
+    const route = currentRoute
     if (route.messageId) writeTerminalRoute({ view: conversationView.value, conversation: selectedId.value, q: route.q })
     releaseReadingAnchor()
     threadVirtualizer.value.scrollToEnd()
@@ -1685,8 +1588,9 @@ function backToLatest() {
   })
 }
 
-async function selectConversation(conversation: Conversation, openMobileThread = true, contactId = '') {
-  clearThreadLocation(conversation.id)
+async function selectConversation(conversation: Conversation, contactId = '') {
+  clearThreadLocation()
+  writeTerminalRoute({ view: conversationView.value, conversation: conversation.id })
   conversationFilesOpen.value = false
   const folder = contactId ? null : conversationFolderOf(conversation)
   if (folder && folderScopeKinds.value.includes(folder.scopeKind) && !conversationListPath.value.length) {
@@ -1698,7 +1602,7 @@ async function selectConversation(conversation: Conversation, openMobileThread =
   contactPanel.value = ''
   selectedId.value = conversation.id
   restoreComposer(conversation.id)
-  mobileThread.value = openMobileThread
+  mobileThread.value = true
   showInstances.value = false
   showInfoStream()
   mediaSizes.clear()
@@ -1736,13 +1640,13 @@ function showPreviousConversationPage() {
   conversationPage.value = previousConversationPage(conversationPage.value)
 }
 
-function selectListItem(item: Conversation, openMobileThread = true) {
+function selectListItem(item: Conversation) {
   const contact = item.contactId ? snapshot.value.contacts.find((entry) => entry.id === item.contactId) : null
-  if (!contact) return selectConversation(item, openMobileThread)
+  if (!contact) return selectConversation(item)
   const members = item.members ?? []
   const target = (selectedContactId.value === contact.id && members.find((member) => member.id === selectedId.value))
     || members.find((member) => member.id === contact.defaultConversationId) || members[0]
-  return selectConversation(target, openMobileThread, contact.id)
+  return selectConversation(target, contact.id)
 }
 
 function selectConversationById(conversationId: string) {
@@ -1754,6 +1658,11 @@ function selectConversationById(conversationId: string) {
 
 function isRowActive(row: ConversationListItem) {
   return row.contactId ? selectedContactId.value === row.contactId : !selectedContactId.value && selectedId.value === row.id
+}
+
+function backToList() {
+  setConversationSelection('')
+  writeTerminalRoute({ view: conversationView.value }, true)
 }
 
 function selectFilter(id: string, connectorId = '') {
@@ -1772,13 +1681,8 @@ function selectFilter(id: string, connectorId = '') {
   showInfoStream()
   const choices = conversationListModel.value.selectionConversations
   if (!sourceChanged) return applyConversationSelection(choices)
-  const current = choices.find((item) => item.id === selectionKey.value) || choices[0]
-  if (current) {
-    void selectListItem(current, false)
-  } else {
-    setConversationSelection('')
-    void refreshNow()
-  }
+  setConversationSelection('')
+  void refreshNow()
 }
 
 function enterListFolder(folderId: string) {
@@ -1796,17 +1700,8 @@ function navigateConversationListTo(level: number) {
 
 function applyConversationSelection(conversations: Conversation[]) {
   const selection = resolveConversationSelection(conversations, selectionKey.value)
-  if (selection.action === 'select' && selection.conversation) {
-    void selectListItem(selection.conversation, false)
-  } else if (selection.action === 'clear') {
-    storeComposer()
-    cancelInboxRead()
-    clearThreadLocation()
-    selectedContactId.value = ''
-    selectedId.value = ''
-    restoreComposer('')
-    snapshot.value.messages = []
-    snapshot.value.hasMoreMessages = false
+  if (selection.action !== 'keep' && selectedId.value) {
+    setConversationSelection('')
     detailLoading.value = false
   }
 }
@@ -1957,48 +1852,22 @@ function showFilteredView() {
   void loadFiltered()
 }
 
-function parentMessage(message: { type: string, view?: TerminalView, connectorId?: string, unread?: Record<TerminalView, number> }) {
-  if (embedded) window.parent.postMessage(message, location.origin)
-}
-
 watch(smsSourceId, (connectorId) => {
   newSmsOpen.value = false
   newSmsConnector.value = ''
-  if (conversationView.value !== 'sms') return
-  if (embedded) return parentMessage({ type: 'sms-source', connectorId })
-  const url = new URL(location.href)
-  if ((url.searchParams.get('connectorId') || '') === connectorId) return
-  if (connectorId) url.searchParams.set('connectorId', connectorId)
-  else url.searchParams.delete('connectorId')
-  url.searchParams.delete('conversation')
-  url.searchParams.delete('messageId')
-  history.replaceState(history.state, '', url)
+  if (activeView.value !== 'sms' || !props.active || (currentRoute.connectorId || '') === connectorId) return
+  writeTerminalRoute({ view: 'sms', connectorId }, true)
 })
 
-function routeFromUrl(): TerminalRoute {
-  const params = new URLSearchParams(location.search)
-  const view = params.get('view')
-  return {
-    view: standaloneMail || params.has('mailMessage') ? 'mail' : isTerminalView(view) ? view : 'chat',
-    connectorId: view === 'sms' ? params.get('connectorId') || '' : undefined,
-    conversation: params.get('conversation') || undefined,
-    mailMessage: params.get('mailMessage') || undefined,
-    messageId: params.get('messageId') || undefined,
-    q: params.get('q') || undefined,
-  }
+function writeTerminalRoute(route: TerminalRoute, replace = false) {
+  if (!props.active) return
+  currentRoute = route.view === 'sms' ? { ...route, connectorId: route.connectorId ?? smsSourceId.value } : route
+  emit('navigate', currentRoute, replace)
 }
 
-function writeTerminalRoute(route: TerminalRoute) {
-  if (standaloneMail || window.parent !== window) return
-  const url = new URL(location.href)
-  for (const [key, value] of Object.entries({
-    view: route.view, conversation: route.conversation, mailMessage: route.mailMessage, messageId: route.messageId, q: route.q,
-    connectorId: route.view === 'sms' ? route.connectorId ?? smsSourceId.value : undefined,
-  })) {
-    if (value) url.searchParams.set(key, value)
-    else url.searchParams.delete(key)
-  }
-  if (url.href !== location.href) history.pushState(history.state, '', url)
+function onMailLocation(mailMessage: string, conversation: string, q: string) {
+  if (!showMail.value || !props.active) return
+  writeTerminalRoute({ view: 'mail', mailMessage, conversation, q }, true)
 }
 
 function setConversationSelection(conversationId: string, contactId = '', mobile = false) {
@@ -2018,9 +1887,9 @@ function setConversationSelection(conversationId: string, contactId = '', mobile
 function setConversationView(view: ConversationView) {
   if (conversationView.value === view) return
   conversationPositions.set(conversationView.value, {
-    id: selectedId.value, contactId: selectedContactId.value, filter: activeFilter.value,
+    filter: activeFilter.value,
     connectorId: activeConnectorId.value, path: conversationListPath.value,
-    query: conversationSearch.value, unread: unreadOnly.value, mobile: mobileThread.value,
+    query: conversationSearch.value, unread: unreadOnly.value,
   })
   conversationView.value = view
   const position = conversationPositions.get(view)
@@ -2029,7 +1898,7 @@ function setConversationView(view: ConversationView) {
   conversationListPath.value = position?.path || []
   conversationSearch.value = position?.query || ''
   unreadOnly.value = position?.unread ?? false
-  setConversationSelection(position?.id || '', position?.contactId, position?.mobile)
+  setConversationSelection('')
 }
 
 function openTerminal(route: TerminalRoute, { history = true, inferConversation = false } = {}) {
@@ -2037,24 +1906,12 @@ function openTerminal(route: TerminalRoute, { history = true, inferConversation 
   showFiltered.value = false
   searchOpen.value = ''
   conversationFilesOpen.value = false
-  if (standaloneMail && route.view !== 'mail') {
-    const url = new URL(appPath('/app'), location.origin)
-    url.searchParams.set('view', route.view)
-    if (route.view === 'sms' && route.connectorId) url.searchParams.set('connectorId', route.connectorId)
-    if (route.conversation) url.searchParams.set('conversation', route.conversation)
-    if (route.messageId) url.searchParams.set('messageId', route.messageId)
-    if (route.q) url.searchParams.set('q', route.q)
-    location.assign(url)
-    return
-  }
   if (history) writeTerminalRoute(route)
-  const previousView = activeView.value
+  else currentRoute = route
   activeView.value = route.view
   if (route.view === 'mail') {
     mailMounted.value = true
-    if (route.conversation !== undefined || route.mailMessage !== undefined || route.q !== undefined) {
-      mailRoute.value = { conversationId: route.conversation || '', messageId: route.mailMessage || '', query: route.q || '' }
-    }
+    mailRoute.value = { conversationId: route.conversation || '', messageId: route.mailMessage || '', query: route.q || '' }
   } else {
     const scopeChanged = conversationView.value !== route.view
     if (route.conversation && !route.messageId && (focusedMessageId.value || historicalThread.value)) clearThreadLocation()
@@ -2070,6 +1927,7 @@ function openTerminal(route: TerminalRoute, { history = true, inferConversation 
       unreadOnly.value = false
       if (sourceChanged) setConversationSelection('')
     }
+    if (!route.conversation && selectedId.value) setConversationSelection('')
     if (route.conversation) {
       unscopedConversationId = inferConversation ? route.conversation : ''
       if (route.conversation !== selectedId.value || scopeChanged || snapshot.value.selectedConversationId !== route.conversation) {
@@ -2085,46 +1943,14 @@ function openTerminal(route: TerminalRoute, { history = true, inferConversation 
       void load(selectedId.value).catch((error) => {
         if (!(error instanceof DOMException && error.name === 'AbortError')) notify('会话加载失败')
       })
-    } else if (previousView === 'mail' && mobileThread.value) {
-      nextTick(() => threadVirtualizer.value.scrollToEnd())
     }
   }
-  if (activeView.value !== previousView) parentMessage({ type: 'terminal-view', view: activeView.value })
+  if (!history && route.view !== props.target.view) writeTerminalRoute(route, true)
 }
 
-function onTerminalMessage(event: MessageEvent) {
-  if (event.source !== window.parent || event.origin !== location.origin || window.parent === window) return
-  const data = event.data
-  if (data?.type !== 'terminal-open' || !isTerminalView(data.view)) return
-  openTerminal({
-    view: data.view,
-    connectorId: typeof data.connectorId === 'string' ? data.connectorId : undefined,
-    conversation: typeof data.conversation === 'string' ? data.conversation : undefined,
-    mailMessage: typeof data.mailMessage === 'string' ? data.mailMessage : undefined,
-    messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
-    q: typeof data.q === 'string' ? data.q : undefined,
-  }, { history: false })
-}
-
-function onNotificationMessage(event: MessageEvent) {
-  if (event.origin && event.origin !== location.origin) return
-  const data = event.data
-  if (data?.type === 'notification-open' && typeof data.mailMessage === 'string') {
-    openTerminal({ view: 'mail', mailMessage: data.mailMessage })
-    event.ports[0]?.postMessage('opened')
-  } else if (data?.type === 'notification-open' && typeof data.conversation === 'string') {
-    const kind = snapshot.value.conversations.find((item) => item.id === data.conversation)?.connectorKind
-    parentMessage({ type: 'open-messages' })
-    openTerminal({ view: kind ? conversationViewFor(kind) : 'chat', conversation: data.conversation }, { inferConversation: !kind })
-    event.ports[0]?.postMessage('opened')
-  }
-}
-
-function onTerminalPopState() {
-  const route = routeFromUrl()
-  openTerminal({ ...route, q: route.q ?? '', ...(route.view === 'mail' ? { mailMessage: route.mailMessage ?? '' } : {}) },
-    { history: false, inferConversation: !new URLSearchParams(location.search).has('view') })
-}
+watch(() => props.target, (route) => {
+  openTerminal(route, { history: false, inferConversation: route.inferConversation })
+})
 
 const CONTACT_ERRORS: Record<string, string> = {
   group_conversation_not_linkable: '群聊不能关联到联系人',
@@ -2190,6 +2016,11 @@ async function linkMailContact(conversationId: string, contactId: string, name: 
   } catch (error) {
     throw new Error(contactErrorText(error))
   }
+}
+
+function gatewayStatus(connector: Connector) {
+  if (connector.agentAccess === 'none') return '网关未接入'
+  return { deny: '网关只读', approval: '网关发送需批准', allow: '网关可发送' }[connector.providerSend]
 }
 
 function sourceName(connector: Connector) {
@@ -3202,6 +3033,7 @@ function removeLocalSend(message: Pick<Message, 'id'>) {
 }
 
 function onPreloadError(event: Event) {
+  if (!props.active) return
   event.preventDefault()
   refreshReason.value = '组件加载失败，重新加载'
 }
@@ -3212,7 +3044,7 @@ function reloadTerminal() {
     notify('有草稿或待发消息，请处理后再刷新')
     return
   }
-  if (mailMounted.value && !window.confirm('请先保存邮件草稿。现在刷新消息中心？')) return
+  if (mailMounted.value && !window.confirm('请先保存邮件草稿。现在刷新 ME？')) return
   const url = new URL(location.href)
   url.search = new URLSearchParams({ view: activeView.value }).toString()
   if (showMail.value) {
@@ -3540,10 +3372,24 @@ function onComposerKeydown(event: KeyboardEvent) {
   }
 }
 
-const displayed = () => !window.frameElement || window.frameElement.getClientRects().length > 0
+const displayed = () => props.active
+
+watch(() => props.active, () => {
+  if (!props.active) {
+    stickerOpen.value = false
+    packManageOpen.value = false
+    avatarMenu.value = null
+    searchOpen.value = ''
+    conversationFilesOpen.value = false
+  }
+  onVisibilityChange()
+}, { flush: 'post' })
+watch(() => props.revision, () => {
+  if (refreshAllowed()) refreshLoop?.wake()
+})
 
 function refreshAllowed() {
-  return !document.hidden && navigator.onLine
+  return props.active && !document.hidden && navigator.onLine
 }
 
 function onPageShow() {
@@ -3584,13 +3430,6 @@ function clearMailResultParams(params: URLSearchParams) {
 onMounted(() => {
   window.addEventListener('beforeunload', warnPendingSends)
   window.addEventListener('vite:preloadError', onPreloadError)
-  window.addEventListener('message', onTerminalMessage)
-  window.addEventListener('popstate', onTerminalPopState)
-  navigator.serviceWorker?.addEventListener('message', onNotificationMessage)
-  if (initialConversationId) parentMessage({ type: 'open-messages' })
-  parentMessage({ type: 'terminal-ready' })
-  parentMessage({ type: 'terminal-view', view: activeView.value })
-  reportUnread()
   void mail.load().catch(() => {})
   const mailParams = new URLSearchParams(window.location.search)
   const mailResult = mailParams.get('mail')
@@ -3606,9 +3445,6 @@ onMounted(() => {
   fetch(appPath('/qq-faces/index.json')).then((response) => (response.ok ? response.json() : null)).then((table) => {
     if (table && typeof table === 'object') qqFaceTable.value = table
   }, () => {})
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register(appPath('/sw.js'), { scope: appPath('/') }).then(refreshPush, () => {})
-  }
   let firstLoad = true
   // With the live socket open, changes arrive as wake-ups; the slow poll only refreshes connector presence.
   refreshLoop = createInboxRefreshLoop(async () => {
@@ -3623,9 +3459,8 @@ onMounted(() => {
       }
       throw error
     }
-  }, refreshAllowed, window, () => (!displayed() ? 1_000 : liveSignal.connected() ? 60_000 : 5_000))
+  }, refreshAllowed, window, () => props.connected ? 60_000 : 5_000)
   refreshLoop.start(true)
-  liveSignal.start()
   clockTimer = window.setInterval(() => { nowTick.value = Date.now() }, 60_000)
   window.addEventListener('pageshow', onPageShow)
   document.addEventListener('pointerdown', onStickerPointer)
@@ -3643,9 +3478,6 @@ onUnmounted(() => {
   clearThreadLocation()
   window.removeEventListener('beforeunload', warnPendingSends)
   window.removeEventListener('vite:preloadError', onPreloadError)
-  window.removeEventListener('message', onTerminalMessage)
-  window.removeEventListener('popstate', onTerminalPopState)
-  navigator.serviceWorker?.removeEventListener('message', onNotificationMessage)
   localMediaObserver?.disconnect()
   for (const item of localSends.value) item.uploads?.forEach(releasePreview)
   document.removeEventListener('pointerdown', onStickerPointer)
@@ -3655,9 +3487,7 @@ onUnmounted(() => {
   document.removeEventListener('keydown', onMenuKeydown)
   cancelAvatarPress()
   refreshLoop?.stop()
-  liveSignal.stop()
   cancelInboxRead()
-  if (toastTimer) window.clearTimeout(toastTimer)
   if (clockTimer) window.clearInterval(clockTimer)
   window.removeEventListener('pageshow', onPageShow)
   window.removeEventListener('pagehide', onOffline)
@@ -3669,24 +3499,13 @@ onUnmounted(() => {
 
 
 <template>
-  <FluentTheme mode="system">
+  <div ref="container" class="message-workspace">
   <main class="mc-shell" :class="{ 'is-thread-open': mobileThread, 'is-instances-open': overlayPane }">
     <header class="top-bar" aria-label="导航">
-      <nav v-if="!standaloneMail && !embedded" class="terminal-channels" aria-label="消息渠道">
-        <button type="button" class="terminal-channel" :aria-current="activeView === 'chat' && !showInstances && !showFiltered ? 'page' : undefined" @click="openTerminal({ view: 'chat' })">
-          <AppIcon name="chat" :size="16" />聊天
-        </button>
-        <button type="button" class="terminal-channel" :aria-current="activeView === 'mail' && !showInstances && !showFiltered ? 'page' : undefined" @click="openTerminal({ view: 'mail' })">
-          <AppIcon name="mail" :size="16" />邮件<span v-if="mailUnread" class="nav-count is-unread">{{ mailUnread > 99 ? '99+' : mailUnread }}</span>
-        </button>
-        <button type="button" class="terminal-channel" :aria-current="activeView === 'sms' && !showInstances && !showFiltered ? 'page' : undefined" @click="openTerminal({ view: 'sms' })">
-          <AppIcon name="chat" :size="16" />短信<span v-if="smsUnread" class="nav-count is-unread">{{ smsUnread > 99 ? '99+' : smsUnread }}</span>
-        </button>
-      </nav>
-
-      <nav class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类" @wheel="onNavWheel">
+      <strong v-if="showMail" class="mail-title">邮件</strong>
+      <nav v-else class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类" @wheel="onNavWheel">
         <button
-          v-for="filter in showMail ? [] : navItems"
+          v-for="filter in navItems"
           :key="`${filter.id}:${filter.connectorId}`"
           class="nav-item"
           :class="{
@@ -3732,7 +3551,6 @@ onUnmounted(() => {
           <span v-else-if="!filter.desktopKey" class="sr-only">，{{ filter.count }} 个会话，{{ filter.unread }} 条未读</span>
         </button>
         <button
-          v-if="!showMail"
           class="nav-item"
           :class="{ active: showFiltered }"
           type="button"
@@ -3887,7 +3705,10 @@ onUnmounted(() => {
                     {{ connector.phoneNumber ? connector.displayName : sourceName(connector) }}
                     <strong v-if="connector.phoneNumber" dir="ltr">{{ connector.phoneNumber }}</strong>
                   </span>
-                  <span class="presence" :class="connector.state"><span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}</span>
+                  <span class="sms-route-status">
+                    <span class="presence" :class="connector.state"><span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}</span>
+                    <small>{{ gatewayStatus(connector) }}</small>
+                  </span>
                   <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
                 </button>
                 <button v-if="connector.phoneNumber" type="button" class="header-text-button sms-copy"
@@ -4051,7 +3872,7 @@ onUnmounted(() => {
       </div>
       <template v-if="selectedConversation && threadIdentity">
         <header class="thread-header" :class="{ 'sms-thread': conversationView === 'sms' }">
-          <button class="quiet-button mobile-back" type="button" :aria-label="activeView === 'sms' ? '返回短信列表' : '返回收件箱'" @click="mobileThread = false">
+          <button class="quiet-button mobile-back" type="button" :aria-label="activeView === 'sms' ? '返回短信列表' : '返回收件箱'" @click="backToList">
             <AppIcon name="back" :size="18" />
           </button>
           <span class="avatar thread-avatar" :class="`avatar-tone-${avatarTone(threadIdentity.title)}`">
@@ -4642,7 +4463,7 @@ onUnmounted(() => {
 
       <div v-else class="empty-state welcome-state">
         <span class="empty-glyph"><AppIcon name="chat" :size="22" /></span>
-        <p>选择一个会话</p>
+        <p>{{ conversationView === 'sms' ? '选择一条短信查看内容' : '选择一个会话' }}</p>
       </div>
     </section>
 
@@ -4674,15 +4495,16 @@ onUnmounted(() => {
       :api="api"
       :accounts="mail"
       :conversations="mailConversations"
-      :standalone="standaloneMail"
-      :visible="showMail && !showInstances && !showFiltered"
+      :unread="mailUnread"
+      :visible="active && showMail && !showInstances && !showFiltered"
       :route="mailRoute"
       :contacts="contactsWithChannels"
       :link-contact="linkMailContact"
       @open-conversation="openLinkedConversation"
-      @notifications="showConnectorManagement"
+      @notifications="emit('notifications')"
+      @location="onMailLocation"
       @notify="notify"
-      @changed="refreshLoop?.wake()"
+      @changed="refreshLoop?.wake(); emit('changed')"
     />
 
     <section v-if="showFiltered" class="instances-pane" aria-label="已过滤">
@@ -4728,22 +4550,9 @@ onUnmounted(() => {
         </div>
         <a class="license-link" :href="appPath('/vendor/fluent/NOTICE')" target="_blank" rel="noreferrer">许可</a>
       </header>
-      <section class="push-panel" aria-label="手机通知">
-        <h2>手机通知</h2>
-        <p v-if="iosNeedsInstall">iPhone 需要先在 Safari 中点“分享”，选择“添加到主屏幕”，再从主屏幕图标打开本应用后开启通知。</p>
-        <p v-else-if="!pushSupported">当前浏览器不支持推送通知。</p>
-        <template v-else>
-          <p>
-            {{ pushEnabled ? '本设备已开启，新邮件、私聊和被提及的群聊消息会推送到这里。' : '本设备未开启。' }}
-            <span v-if="pushDevices.length">已登记 {{ pushDevices.length }} 台设备：{{ pushDevices.map((device) => device.label).join('、') }}。</span>
-          </p>
-          <div class="push-actions">
-            <FluentButton v-if="!pushEnabled" class="accent-button" tone="primary" type="button" :disabled="pushBusy" @click="enablePush">开启通知</FluentButton>
-            <FluentButton v-else type="button" :disabled="pushBusy" @click="disablePush">关闭通知</FluentButton>
-            <FluentButton type="button" :disabled="pushBusy || !pushDevices.length" @click="sendTestPush">发送测试通知</FluentButton>
-          </div>
-        </template>
-      </section>
+      <div class="push-panel">
+        <FluentButton type="button" @click="emit('notifications')">聊天、邮件和短信通知</FluentButton>
+      </div>
       <MailAccountsPanel :accounts="mail" @notify="notify" />
       <div class="instance-grid">
         <article
@@ -4797,7 +4606,7 @@ onUnmounted(() => {
           </dl>
           <div class="instance-settings">
             <label class="setting-row">
-              <span>AI 权限</span>
+              <span>网关与 AI 权限</span>
               <select :value="connector.agentAccess" @change="setAgentAccess(connector, $event)">
                 <option value="none">不可见</option>
                 <option value="read">只读</option>
@@ -4875,8 +4684,5 @@ onUnmounted(() => {
     </template>
     <button v-else type="button" role="menuitem" @click="recallMessage">{{ avatarMenu.message.recallable ? '取消发送' : '撤回' }}</button>
   </div>
-  <Transition name="toast">
-    <div v-if="toast" class="toast" role="status">{{ toast }}</div>
-  </Transition>
-</FluentTheme>
+  </div>
 </template>

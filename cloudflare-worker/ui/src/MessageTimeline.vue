@@ -354,7 +354,7 @@ onUnmounted(() => {
   overscroll-behavior: contain;
 }
 .hour-menu .hour { width: 100%; min-height: 38px; }
-@media (max-width: 960px) {
+@container messages (max-width: 960px) {
   .timeline { padding: 8px 3px 0 0; }
   .timeline-toggle { justify-content: center; padding: 0; }
   .timeline .tick, .timeline-toggle span { display: none; }

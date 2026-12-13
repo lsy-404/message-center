@@ -1,11 +1,11 @@
 # Message Center
 
-`message.example.com` 是一个完全运行在 Cloudflare Worker 上的统一消息中心。一个 Worker 同时提供前端、HTTP 接入协议与远程 MCP；D1 保存规范化消息、策略、队列和审计记录，R2 保存私有附件。
+ME 提供统一收件箱、聊天、邮件、短信和设备管理。消息 Worker 提供接入协议、授权、Web Push 与远程 MCP。D1 保存消息、策略、队列和审计记录，R2 保存私有附件。
 
 ## 运行架构
 
 - `worker/index.js`：唯一生产运行时入口；不依赖 Pages、Sites、服务器或入站设备端口。
-- `ui/`：Vue 3 + Vite 前端。Worker 在认证后通过静态资产绑定返回带哈希的构建产物；页面与 API 均显式禁用缓存。图标为内联的 Fluent UI System Icons；会话行与消息带 `data-*` 状态属性、`<time datetime>` 时间与 ARIA 语义，供浏览器中的 AI agent 直接读取。收件箱在页面可见且联网时轮询，请求结束后才安排下一次刷新；失败时指数退避至最多 60 秒，页面隐藏或离线时暂停，恢复后立即刷新。
+- `ui/` 提供 `@me/messages` Vue 组件，由 ME 按需加载。ME 共用一条实时连接，按可见性和网络状态更新未读数。组件预览页仅供本地开发，生产页面由 ME 提供。消息 Worker 提供 `/messages/api/`、表情资源和通知服务。
 - `worker/schema.sql`：D1 schema。`connector_instances` 是连接实例表，不对渠道类型设置唯一约束。
 - `connector_instances.native_desktop`：实例所在原生客户端远程桌面的名称，由 `POST /api/connectors/register` 的 `nativeDesktop` 写入。`/api/inbox` 的 `connectors[]` 返回 `nativeDesktop` 与 `native`（已设置桌面名称）。
 - 网页是会话列表、消息线程与输入框。实例设置了远程桌面时，可在“解析”与“远程视图”之间切换；远程视图嵌入设备控制台的 `/devices/desktop?desktop=<nativeDesktop>`，由设备控制台提供并鉴权，本 Worker 不转发。
@@ -56,7 +56,7 @@
 
 - 邮件：Worker 的 `email` 处理器接收 Cloudflare Email Routing（catch-all）投递的邮件，渠道为 `email`（实例 `email-routing`，显示名“邮件”），每个收件地址一个会话（外部 ID `to:<地址>`，标题为收件地址），发件人为 From，正文为主题加纯文本（无纯文本时由 HTML 转换）。原始 .eml 存入 R2 `email/` 并作为 `message/rfc822` 附件可下载；回复由 Worker 经 `send_email` 绑定（Cloudflare Email Service，绑定名 `EMAIL`）以原邮件的收件地址为发件人发出，收件人只能是原邮件的 Reply-To（没有时用 From），主题默认加 `Re:` 且可修改，并按来信的 Message-ID 写入 In-Reply-To/References，发送失败记为投递失败；发信需要发件域已在 Email Service 开通发信，且 Workers 为付费计划（免费计划只能发给已验证地址）；邮件不出现在聊天列表，统一在网页的“邮件”视图（`@platform-kit/mail` 的列表、阅读窗格和写信窗口）中按收件箱、已加星标、已发送、草稿、归档、已过滤、已删除浏览，数据来自 `GET /api/mail/messages`（`folder`、`q`、`cursor`、`limit`）、`GET /api/mail/messages/:id` 与 `GET /api/mail/messages/:id/attachments/:index`；已读、星标、归档和删除按单封邮件记录并作用于同一 Message-ID 的所有副本（`POST /api/mail/messages/state`，删除只移入“已删除”可还原，不永久删除），仅保存在本应用、不回写 Gmail/Outlook；草稿只保存在当前浏览器；不进入 Agent 即时队列，不拒收未知地址；超过 25 MiB 的邮件不保存原文，超过 10 MiB 或解析失败时保留原文并写入占位消息。
 - 每个接入实例有 `provider_send`（管理员在“接入管理”卡片的“IRIS 发送”中设置，`PUT /api/connectors/:id/settings` 的 `providerSend` 字段）：`deny`（只读，网关拒绝发送）、`approval`（默认，IRIS 须逐条经主人批准后才发送）、`allow`（IRIS 可不逐条询问直接发送）。网关只强制 `deny`；`approval` 与 `allow` 都会发送，批准流程由 IRIS 执行。`/api/provider/sources` 的 `send` 返回该值。
-- 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新实例默认 `read`；迁移时已有已登记（trusted 且策略启用）会话的实例升为 `send`。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
+- 每个接入实例有 `agent_access`：`none`（Agent 看不到该实例的任何消息、文件和主人活动）、`read`（可 listen/claim/consume 与读取文件，不能回复）、`send`（可回复，仍受会话策略约束）。新短信线路默认不可见且禁止网关外发，其他新实例默认 `read`。在 ME 的短信视图核对设备在线状态和网关权限。`connector_status` 返回 `agentAccess`；网页人工发送不受影响。在“接入管理”的卡片中修改。
 - 每个接入实例可启用消息过滤（`filter_settings_json`）：内置规则 `link_drop`（无出站历史的私聊中，正文基本只是链接）、`spam_keywords`（`worker/message-filter.js` 中的短词表），以及自定义规则（发件人含 / 正文含 / 正则，规则 ≤ 200 字符、≤ 50 条）和白名单（发件人 ID、名称或会话 ID，命中即不过滤）。入库时评估，命中的消息仍保存，`queue_class = 'filtered'`、`metadata.filter = {rule, detail}`，不进入 Agent 队列，不更新会话摘要和未读，仅在收件箱“已过滤”视图出现，可恢复（可同时加入白名单）。
 - 私聊默认进入 Agent 队列。
 - 群聊只有个人原生提及、配置的提及词或显式请求前缀才进入队列；全体提及不触发。
@@ -81,9 +81,9 @@
 
 ## 手机通知（PWA + Web Push）
 
-- 消息中心和邮箱可独立安装为 PWA。邮件视图通过“打开邮箱应用”进入 `/messages/mail`，使用 `mail.webmanifest`，两个应用共用作用域为 `/messages/` 的 Service Worker。Service Worker 缓存带构建哈希的 JS 和 CSS，邮件正文与列表由邮件组件在当前页面内存中短期复用。清单、Service Worker 和图标无需登录即可读取，邮箱与数据接口要求管理员登录。iPhone 上接收通知需要 iOS 16.4+，先“添加到主屏幕”并从图标打开，然后在接入管理中启用通知。
-- 在“接入管理”页顶部的“手机通知”中开启、关闭或发送测试通知。订阅保存在 `push_subscriptions`；推送服务返回 404/410 时自动删除。接口：`GET /api/push/public-key`、`GET|POST|DELETE /api/push/subscriptions`、`POST /api/push/test`。
-- 触发：新入库、未被过滤（`queue_class = 'immediate'`）、会话未免打扰的入站消息，且为私聊或触发方式为 `mention` 的群聊。同一会话 60 秒内至多推送一次（`push_conversation_state`）。邮件通知点击后打开该封邮件。通知经 `ctx.waitUntil` 发送，失败只记日志。
+- 从 ME 首页安装应用。聊天、邮件与短信共用导航栏的“通知设置”和 `/messages/` 下的推送订阅。点击通知会在 ME 打开相应会话、短信线路或邮件。iPhone 从主屏幕打开 ME 并开启通知。
+- 在“通知设置”中查看订阅、开启、恢复或关闭本设备通知。订阅保存在 `push_subscriptions`，推送服务返回 404 或 410 时自动清除。接口包括 `GET /api/push/public-key`、`GET|POST|DELETE /api/push/subscriptions` 和 `POST /api/push/test`。
+- 通知跳过静音、过滤、系统提示和本人外发。聊天通知包括私聊和群聊提及，同一会话 60 秒内合并。短信与新邮件逐条通知，邮件副本按合并键去重，首次同步和邮箱重建期间导入的邮件不推送。
 - 发送使用 `@pushforge/builder`（VAPID + aes128gcm，Web Crypto）。生成密钥：`pnpm exec pushforge vapid`；公钥写入 secret `VAPID_PUBLIC_KEY`，私钥 JWK（一行 JSON）写入 secret `VAPID_PRIVATE_KEY`；可选 var `VAPID_SUBJECT`（`mailto:` 或站点 URL，写在私有 `wrangler.local.jsonc`）缺省为站点源。
 
 详细协议见 [CONNECTOR_PROTOCOL.md](./CONNECTOR_PROTOCOL.md)。

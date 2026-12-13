@@ -22,7 +22,6 @@ import {
   type MailUndoEvent,
 } from '@platform-kit/mail'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { appPath } from '../base'
 import { accountAddresses, type Api, type MailAccounts } from './accounts'
 import { mailErrorText } from './errors'
 import { CONTACT_FOLDER_PREFIX, createMailSource, type MailReplyTarget } from './source'
@@ -35,7 +34,7 @@ const props = defineProps<{
   api: Api
   accounts: MailAccounts
   conversations: readonly MailConversation[]
-  standalone: boolean
+  unread: number
   visible: boolean
   route: { conversationId: string, messageId: string, query: string }
   contacts: readonly Contact[]
@@ -45,6 +44,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   notify: [text: string]
   notifications: []
+  location: [mailMessage: string, conversation: string, q: string]
   changed: []
   openConversation: [id: string, view: Channel['view']]
 }>()
@@ -123,14 +123,13 @@ const linkingContact = ref(false)
 const workspace = ref<InstanceType<typeof MailWorkspace> | null>(null)
 const searchForm = ref<HTMLFormElement | null>(null)
 
-const unread = computed(() => props.conversations.reduce((total, item) => total + item.unreadCount, 0))
 const linkedFolderName = computed(() => {
   const contact = props.contacts.find((item) => item.conversationIds.includes(contactFolder.value))
   return contact?.name ?? props.contacts.flatMap((item) => item.channels).find((item) => item.id === contactFolder.value)?.title ?? '关联邮件'
 })
 const folders = computed<MailFolder[]>(() => [
   ...(contactFolder.value ? [{ id: CONTACT_FOLDER_PREFIX + contactFolder.value, role: 'custom' as const, label: linkedFolderName.value, moveTarget: false }] : []),
-  { id: 'inbox', role: 'inbox', label: '收件箱', unread: unread.value },
+  { id: 'inbox', role: 'inbox', label: '收件箱', unread: props.unread },
   { id: 'starred', role: 'custom', label: '已加星标', moveTarget: false },
   { id: 'sent', role: 'sent', label: '已发送', moveTarget: true },
   { id: 'drafts', role: 'drafts', label: '草稿' },
@@ -141,7 +140,7 @@ const folders = computed<MailFolder[]>(() => [
 const target = computed(() => ({ folder: folderId.value, q: query.value, scope: 'folder' as const }))
 const activity = computed(() => props.conversations.map((item) => `${item.id}:${item.lastMessageAt ?? ''}:${item.unreadCount}`).join('|'))
 
-watch(activity, () => { if (props.visible) void workspace.value?.refresh() })
+watch([activity, () => props.unread], () => { if (props.visible) void workspace.value?.refresh() })
 watch(() => props.visible, (visible) => { if (visible) void workspace.value?.refresh() })
 watch(searchText, (value) => { if (!value.trim()) query.value = '' })
 watch(() => props.route, (route) => {
@@ -246,13 +245,7 @@ function sent() {
 function openMessage(id: string | null) {
   if (id !== activeId.value) linkMessageId.value = ''
   activeId.value = id
-  if (!props.standalone) return
-  const url = new URL(location.href)
-  for (const [key, value] of Object.entries({ mailMessage: id, conversation: contactFolder.value, q: query.value })) {
-    if (value) url.searchParams.set(key, value)
-    else url.searchParams.delete(key)
-  }
-  window.history.replaceState(window.history.state, '', url)
+  if (props.visible) emit('location', id || '', contactFolder.value, query.value)
 }
 
 function go(id: string) {
@@ -269,14 +262,6 @@ function search() {
   query.value = searchText.value.trim()
   openMessage(null)
 }
-
-const standaloneHref = computed(() => {
-  const url = new URL(appPath('/mail'), location.origin)
-  if (activeId.value) url.searchParams.set('mailMessage', activeId.value)
-  if (contactFolder.value) url.searchParams.set('conversation', contactFolder.value)
-  if (query.value) url.searchParams.set('q', query.value)
-  return url.href
-})
 
 function linkedContact(messageId: string) {
   const ids = mail.identity(messageId)?.conversationIds
@@ -341,9 +326,6 @@ function undoable(event: MailUndoEvent) {
       <FluentButton class="mail-compose" tone="primary" type="button" @click="begin({ mode: 'new', source: null })">
         <MailIcon name="compose" :size="18" />写邮件
       </FluentButton>
-      <a v-if="!standalone" :href="standaloneHref" target="_blank" rel="noopener" class="mail-folder">
-        打开邮箱应用
-      </a>
       <button type="button" class="mail-folder" @click="emit('notifications')">
         通知
       </button>
@@ -517,7 +499,7 @@ function undoable(event: MailUndoEvent) {
 .mail-search { padding: 10px 12px; border-bottom: 1px solid var(--fluent-border); }
 .mail-workspace { flex: 1; min-height: 0; }
 
-@media (max-width: 820px) {
+@container messages (max-width: 820px) {
   .mail-view { flex-direction: column; }
   .mail-nav {
     flex: 0 0 auto;

@@ -346,7 +346,7 @@ function normalizeInboundEvent(item, connectorKind) {
     context: trigger === "mention" || trigger === "explicit_request" ? context : [],
     isSelf,
     presentation,
-    suppress: !isSelf && conversationType === "group" && trigger === "background" && presentation !== "system",
+    suppress: connectorKind !== "sms" && !isSelf && conversationType === "group" && trigger === "background" && presentation !== "system",
   };
 }
 
@@ -1989,7 +1989,9 @@ function visibleUnread(unread, baseline) {
 
 async function markConversationRead(env, conversationId) {
   if (!validId(conversationId)) throw new Error("invalid_conversation_id");
-  await env.DB.prepare("UPDATE conversations SET read_baseline = unread_count WHERE id = ?").bind(conversationId).run();
+  const result = await env.DB.prepare("UPDATE conversations SET read_baseline = unread_count WHERE id = ? AND read_baseline != unread_count")
+    .bind(conversationId).run();
+  if (result.meta?.changes) await signalOwner(env);
   return json({ ok: true });
 }
 
@@ -2011,10 +2013,12 @@ async function markAllRead(request, env) {
       await env.DB.prepare(`UPDATE conversations SET read_baseline = unread_count
         WHERE id IN (${marks})${clauses.length ? ` AND ${clauses.join(" AND ")}` : ""}`).bind(...chunk, ...values).run();
     }
+    if (ids.length) await signalOwner(env);
     return json({ ok: true });
   }
   await env.DB.prepare(`UPDATE conversations SET read_baseline = unread_count${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`)
     .bind(...values).run();
+  await signalOwner(env);
   return json({ ok: true });
 }
 
@@ -2240,8 +2244,10 @@ function terminalView(kind) {
 async function readTerminal(env, params) {
   const query = String(params.get("q") || "").trim().slice(0, 200);
   const pattern = "%" + query.replace(/[!%_]/g, (character) => "!" + character) + "%";
+  const countsOnly = params.get("counts") === "1";
+  const unreadOnly = params.get("unread") === "1";
   const [connectorRows, unreadRows, mailUnread, live] = await Promise.all([
-    env.DB.prepare("SELECT * FROM connector_instances ORDER BY kind, display_name").all(),
+    countsOnly ? null : env.DB.prepare("SELECT * FROM connector_instances ORDER BY kind, display_name").all(),
     env.DB.prepare(`SELECT c.unread_count, c.read_baseline, k.kind FROM conversations c
       JOIN connector_instances k ON k.id = c.connector_id
       LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
@@ -2253,10 +2259,11 @@ async function readTerminal(env, params) {
       WHERE k.kind = 'email' AND m.direction = 'inbound' AND m.queue_class = 'immediate'
         AND m.mail_read = 0 AND m.mail_box IS NULL AND ${firstMailCopy("m", "inbox")} AND COALESCE(p.is_muted, 0) = 0
         AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).first(),
-    liveSignals(env),
+    countsOnly ? null : liveSignals(env),
   ]);
   const counts = { chat: 0, mail: count(mailUnread?.total), sms: 0 };
   for (const row of unreadRows.results || []) counts[terminalView(row.kind)] += visibleUnread(row.unread_count, row.read_baseline);
+  if (countsOnly) return { ok: true, counts };
   const channels = (connectorRows.results || []).map((row) => {
     const phoneNumber = smsLineNumber(row);
     const view = terminalView(row.kind);
@@ -2269,65 +2276,71 @@ async function readTerminal(env, params) {
     sms: "k.kind IN ('sms', 'imessage')",
   };
   const activeCategories = [...new Set(channels.map(({ view }) => categories[view]))];
-  const pages = await Promise.all(activeCategories.map((category) => env.DB.prepare(`
-    SELECT m.id, m.conversation_id, m.sender_name, m.sender_id, m.body, m.occurred_at,
-      m.direction, m.queue_class, m.mail_read, m.metadata_json, m.merge_key, m.delivery_state,
-      c.unread_count, c.read_baseline, COALESCE(p.display_name, c.title) AS title,
-      k.kind, k.display_name, k.channel_label, k.account_label
-    FROM ${query ? `(SELECT m.* FROM messages m JOIN connector_instances k ON k.id = m.connector_id
-      WHERE ${category} AND m.queue_class IN ('immediate', 'background')
-      ORDER BY m.occurred_at DESC LIMIT 3000) m` : "messages m"}
-    JOIN conversations c ON c.id = m.conversation_id
-    JOIN connector_instances k ON k.id = m.connector_id
-    LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
-    WHERE ${category} AND m.queue_class IN ('immediate', 'background') AND COALESCE(p.is_muted, 0) = 0
-      AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
-      AND (k.kind != 'email' OR m.mail_box IS NULL)
-      ${category === categories.mail ? `AND (m.direction != 'inbound' OR ${firstMailCopy("m", "inbox")})` : ""}
-      ${query ? "" : `AND m.id IN (
-        SELECT id FROM (SELECT m.id FROM messages m JOIN connector_instances k ON k.id = m.connector_id
-          JOIN conversations c ON c.id = m.conversation_id
-          LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
-          WHERE ${category} AND m.queue_class = 'immediate' AND COALESCE(p.is_muted, 0) = 0
-            AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
-            AND (k.kind != 'email' OR m.mail_box IS NULL) ORDER BY m.occurred_at DESC LIMIT 120)
-        UNION ALL
-        SELECT id FROM (SELECT m.id FROM messages m JOIN connector_instances k ON k.id = m.connector_id
-          JOIN conversations c ON c.id = m.conversation_id
-          LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
-          WHERE ${category} AND m.queue_class = 'background' AND COALESCE(p.is_muted, 0) = 0
-            AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
-            AND (k.kind != 'email' OR m.mail_box IS NULL) ORDER BY m.occurred_at DESC LIMIT 120))`}
-      AND (? = '' OR (m.delivery_state != 'recalled' AND m.body LIKE ? ESCAPE '!') OR m.sender_name LIKE ? ESCAPE '!'
-        OR m.sender_id LIKE ? ESCAPE '!' OR c.title LIKE ? ESCAPE '!'
-        OR p.display_name LIKE ? ESCAPE '!' OR json_extract(m.metadata_json, '$.email.subject') LIKE ? ESCAPE '!'
-        OR json_extract(m.metadata_json, '$.email.from') LIKE ? ESCAPE '!'
-        OR json_extract(m.metadata_json, '$.email.to') LIKE ? ESCAPE '!'
-        OR EXISTS (SELECT 1 FROM contact_conversations cc JOIN contacts ct ON ct.id = cc.contact_id
-          WHERE cc.conversation_id = c.id AND ct.display_name LIKE ? ESCAPE '!'))
-    ORDER BY m.occurred_at DESC, m.id DESC LIMIT 120
-  `).bind(query, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern).all()));
+  const pages = await Promise.all(activeCategories.map((category) => {
+    const mail = category === categories.mail;
+    const unread = mail
+      ? "m.direction = 'inbound' AND m.mail_read = 0 AND m.queue_class = 'immediate'"
+      : "c.unread_count > 0 AND c.unread_count != c.read_baseline";
+    const source = query
+      ? `(SELECT m.* FROM messages m JOIN connector_instances k ON k.id = m.connector_id
+           WHERE ${category} AND m.queue_class IN ('immediate', 'background')
+           ORDER BY m.occurred_at DESC LIMIT 3000) m
+         JOIN conversations c ON c.id = m.conversation_id
+         JOIN connector_instances k ON k.id = m.connector_id`
+      : mail
+        ? `connector_instances k JOIN messages m ON m.connector_id = k.id
+           JOIN conversations c ON c.id = m.conversation_id`
+        : `conversations c JOIN connector_instances k ON k.id = c.connector_id
+           JOIN messages m ON m.id = (
+             SELECT latest.id FROM messages latest
+             WHERE latest.conversation_id = c.id AND latest.queue_class IN ('immediate', 'background')
+             ORDER BY latest.occurred_at DESC, latest.rowid DESC LIMIT 1)`;
+    return env.DB.prepare(`
+      SELECT m.id, m.connector_id, m.conversation_id, m.sender_name, m.body, m.occurred_at,
+        m.direction, m.queue_class, m.mail_read, m.metadata_json, m.merge_key, m.delivery_state,
+        c.unread_count, c.read_baseline, COALESCE(p.display_name, c.title) AS title,
+        k.kind, k.display_name, k.channel_label, k.account_label
+      FROM ${source}
+      LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+      WHERE ${category} AND m.queue_class IN ('immediate', 'background') AND COALESCE(p.is_muted, 0) = 0
+        AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1
+        ${mail ? `AND m.mail_box IS NULL AND (m.direction != 'inbound' OR ${firstMailCopy("m", "inbox")})` : ""}
+        ${unreadOnly ? "AND " + unread : ""}
+        AND (?1 = '' OR (m.delivery_state != 'recalled' AND m.body LIKE ?2 ESCAPE '!') OR m.sender_name LIKE ?2 ESCAPE '!'
+          OR m.sender_id LIKE ?2 ESCAPE '!' OR c.title LIKE ?2 ESCAPE '!'
+          OR k.display_name LIKE ?2 ESCAPE '!' OR k.account_label LIKE ?2 ESCAPE '!'
+          OR p.display_name LIKE ?2 ESCAPE '!' OR json_extract(m.metadata_json, '$.email.subject') LIKE ?2 ESCAPE '!'
+          OR json_extract(m.metadata_json, '$.email.from') LIKE ?2 ESCAPE '!'
+          OR json_extract(m.metadata_json, '$.email.to') LIKE ?2 ESCAPE '!'
+          OR EXISTS (SELECT 1 FROM contact_conversations cc JOIN contacts ct ON ct.id = cc.contact_id
+            WHERE cc.conversation_id = c.id AND ct.display_name LIKE ?2 ESCAPE '!'))
+      ORDER BY m.occurred_at DESC, m.id DESC LIMIT ?3
+    `).bind(query, pattern, query || unreadOnly ? 30 : 10).all();
+  }));
   const seen = new Set();
   const items = [];
   for (const row of pages.flatMap((page) => page.results || [])) {
     const view = terminalView(row.kind);
-    const key = view === "mail" && row.merge_key ? "mail:" + row.merge_key : !query && view !== "mail" ? "conversation:" + row.conversation_id : "message:" + row.id;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (view === "mail" && row.merge_key) {
+      if (seen.has(row.merge_key)) continue;
+      seen.add(row.merge_key);
+    }
     const email = safeJson(row.metadata_json, {}).email || {};
     const date = new Date(row.occurred_at);
     if (!Number.isFinite(date.getTime())) continue;
     const subject = text(email.subject);
     items.push({ view, id: row.id, conversation: row.conversation_id,
+      connectorId: view === "sms" ? row.connector_id : undefined,
       title: view === "mail" ? subject || "(无主题)" : row.title,
       preview: (row.delivery_state === "recalled" ? "" : view === "mail" && row.direction === "inbound" ? mailInboundText(row, subject) : String(row.body || "")).replace(/\s+/g, " ").trim().slice(0, 200),
-      source: [row.sender_name || row.display_name || row.channel_label || row.kind, view === "sms" && row.account_label]
+      source: (view === "sms" ? [row.display_name, row.account_label]
+        : view === "mail" ? [row.sender_name, row.direction === "inbound" ? text(email.to) : text(email.from)]
+        : [row.channel_label || row.display_name || row.kind, row.sender_name !== row.title && row.sender_name])
         .filter(Boolean).join(" · "),
       at: date.toISOString(), unread: view === "mail" ? Number(row.direction === "inbound" && row.queue_class === "immediate" && !row.mail_read) : visibleUnread(row.unread_count, row.read_baseline) });
   }
   items.sort((a, b) => b.at.localeCompare(a.at));
-  const totals = { chat: 0, mail: 0, sms: 0 };
-  return { ok: true, counts, channels, items: query ? items.slice(0, 30) : items.filter((item) => ++totals[item.view] <= 10) };
+  return { ok: true, counts, channels, items };
 }
 
 const LINE_ERRORS = new Set([
@@ -2389,9 +2402,10 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
       }
     }
   }
-  if (source && visible.length === 512) {
-    const sourceRows = await env.DB.prepare(`${conversationQuery} AND c.connector_id = ? AND k.kind IN ('sms', 'imessage')
-      ORDER BY COALESCE(p.is_pinned, 0) DESC, COALESCE(c.last_message_at, c.created_at) DESC LIMIT 512`).bind(source).all();
+  if (channel === "sms" && visible.length === 512) {
+    const sourceRows = await env.DB.prepare(`${conversationQuery} AND k.kind IN ('sms', 'imessage')
+      AND (?1 = '' OR c.connector_id = ?1)
+      ORDER BY COALESCE(p.is_pinned, 0) DESC, COALESCE(c.last_message_at, c.created_at) DESC LIMIT 512`).bind(source || "").all();
     const existing = new Set(visible.map((row) => row.id));
     for (const row of sourceRows.results || []) if (!existing.has(row.id)) visible.push(row);
   }
@@ -2430,7 +2444,7 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
     ? ["sms", "imessage"].includes(item.connectorKind) && (!source || item.connectorId === source)
     : channel === "chat" ? !["email", "sms", "imessage"].includes(item.connectorKind) : true);
   const selected = selectable.some((item) => item.id === selectedConversationId)
-    ? selectedConversationId : selectable[0]?.id || null;
+    ? selectedConversationId : channel ? null : selectable[0]?.id || null;
   const scope = threadScope(selected, contact?.id, channel, source);
   const { messages, hasMore: hasMoreMessages } = selected
     ? await readThreadMessages(env, scope) : { messages: [], hasMore: false };
@@ -2490,13 +2504,14 @@ async function restoreFilteredMessage(request, env, identity, messageId) {
 async function releaseFilteredMessage(env, identity, messageId, allowlist) {
   const row = await env.DB.prepare(`
     SELECT m.id, m.connector_id, m.conversation_id, m.sender_id, m.sender_name, m.metadata_json,
-      c.external_id AS conversation_external_id
+      c.external_id AS conversation_external_id, k.kind
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
+    JOIN connector_instances k ON k.id = m.connector_id
     WHERE m.id = ? AND m.queue_class = 'filtered'
   `).bind(messageId).first();
   if (!row) throw new Error("filtered_message_not_found");
   const { filter: _verdict, ...metadata } = safeJson(row.metadata_json, {});
-  const queueClass = metadata.trigger === "background" ? "background" : "immediate";
+  const queueClass = row.kind !== "sms" && metadata.trigger === "background" ? "background" : "immediate";
   const stamp = now();
   const statements = [env.DB.prepare(`
     UPDATE messages SET queue_class = ?, metadata_json = ? WHERE id = ? AND queue_class = 'filtered'
@@ -4317,21 +4332,11 @@ function runInBackground(ctx, promise) {
   if (typeof ctx?.waitUntil === "function") ctx.waitUntil(guarded);
 }
 
-const PUBLIC_PWA_FILES = new Map([
-  ["/sw.js", "text/javascript; charset=utf-8"],
-  ["/manifest.webmanifest", "application/manifest+json; charset=utf-8"],
-  ["/mail.webmanifest", "application/manifest+json; charset=utf-8"],
-  ["/icon-192.png", "image/png"],
-  ["/icon-512.png", "image/png"],
-  ["/apple-touch-icon.png", "image/png"],
-]);
-
-// Installability fetches (iOS icon, manifest) can arrive without the session cookie.
-async function pwaFileResponse(request, env, path) {
-  const asset = await appAssetResponse(request, env, path);
+async function serviceWorkerResponse(request, env) {
+  const asset = await appAssetResponse(request, env, "/sw.js");
   if (!asset.ok) return asset;
   const headers = new Headers(asset.headers);
-  headers.set("content-type", PUBLIC_PWA_FILES.get(path));
+  headers.set("content-type", "text/javascript; charset=utf-8");
   headers.set("cache-control", "no-cache");
   headers.delete("expires");
   return new Response(asset.body, { status: asset.status, headers });
@@ -4376,7 +4381,7 @@ async function listPushSubscriptions(env, identity) {
 
 async function sendTestPush(env, identity) {
   if (!pushConfigured(env)) return fail("push_not_configured", 503);
-  const result = await deliverPush(env, { title: "Message Center", body: "测试通知：手机通知已开启", tag: "test" }, identity.id);
+  const result = await deliverPush(env, { title: "ME", body: "聊天、邮件和短信通知已开启", tag: "test" }, identity.id);
   await audit(env, identity.id, "push_test_sent", null, result);
   return json({ ok: true, ...result });
 }
@@ -4393,9 +4398,9 @@ function authenticationPage(message, status = 200, extraHeaders) {
   headers.set("x-content-type-options", "nosniff");
   headers.set("x-frame-options", "DENY");
   headers.set("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
-  return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Message Center</title>
+  return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ME</title>
 <style>:root{font-family:"Segoe UI",system-ui,sans-serif;color:rgb(36,36,36);background:rgb(250,250,250)}body{margin:0;display:grid;min-height:100vh;place-items:center}main{max-width:28rem;margin:1.5rem;padding:2rem;border:1px solid rgb(224,224,224);border-radius:8px;background:white}h1{font-size:1.5rem}p{line-height:1.6}a{display:inline-block;padding:.55rem 1rem;border-radius:4px;background:rgb(15,108,189);color:white;text-decoration:none}a:focus-visible{outline:3px solid rgb(36,36,36);outline-offset:3px}</style>
-<main><h1>Message Center</h1><p>${message}</p><a href="${BASE_PATH}/login">通过统一身份登录</a></main></html>`, { status, headers });
+<main><h1>ME</h1><p>${message}</p><a href="${BASE_PATH}/login">通过统一身份登录</a></main></html>`, { status, headers });
 }
 
 function authenticationResult(response) {
@@ -4425,7 +4430,7 @@ async function appAssetResponse(request, env, assetPath) {
   const asset = await env.ASSETS.fetch(assetRequest);
   if (!asset.ok) return asset;
   const headers = new Headers(asset.headers);
-  const html = assetPath === "/index.html" || assetPath === "/mail";
+  const html = assetPath === "/index.html";
   const cacheable = !asset.redirected && !headers.has("set-cookie");
   const type = headers.get("content-type") || "";
   const hashedAsset = cacheable && /^\/assets\/[\w.-]+-[\w-]{8}\.(js|css)$/.test(assetPath)
@@ -4440,7 +4445,7 @@ async function appAssetResponse(request, env, assetPath) {
   headers.set("referrer-policy", "no-referrer");
   headers.set("permissions-policy", "camera=(self), microphone=(self), geolocation=(), payment=()");
   headers.set("x-content-type-options", "nosniff");
-  headers.set("x-frame-options", assetPath === "/index.html" ? "SAMEORIGIN" : "DENY");
+  headers.set("x-frame-options", "DENY");
   headers.set("x-robots-tag", "noindex, nofollow");
   headers.set("cross-origin-resource-policy", "same-origin");
   if (html) {
@@ -4448,7 +4453,7 @@ async function appAssetResponse(request, env, assetPath) {
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
       "media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; " +
       "frame-src 'self'; manifest-src 'self'; " +
-      "base-uri 'none'; form-action 'self'; frame-ancestors 'self'");
+      "base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   }
   return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
 }
@@ -4631,7 +4636,10 @@ async function receiveEmail(message, env, ctx, source) {
     preview: (subject || plain || body).slice(0, 500), occurredAt, attachments: [], stamp,
     isSelf: false, filtered: Boolean(filterVerdict), enqueueForAgents: false,
   });
-  if (!filterVerdict) runInBackground(ctx, notifyInbound(env, [messageId]));
+  if (!filterVerdict) {
+    runInBackground(ctx, signalOwner(env));
+    if (source?.item?.notifyPush !== false) runInBackground(ctx, notifyInbound(env, [messageId]));
+  }
   if (parsed?.html) runInBackground(ctx, storeMailImages(env, ctx, messageId, String(parsed.html)));
 }
 
@@ -4918,6 +4926,7 @@ async function updateMailState(request, env, identity) {
     ).bind(isRead === undefined ? null : Number(isRead), isStarred === undefined ? null : Number(isStarred),
       folder === undefined ? 0 : 1, folder === "archive" || folder === "trash" ? folder : null, JSON.stringify(targets)).run();
   }
+  await signalOwner(env);
   return json({ ok: true, count: rows.length });
 }
 
@@ -5025,7 +5034,7 @@ async function providerMessages(env, params) {
   const classes = params.get("background") === "1" ? "('immediate', 'background')" : "('immediate')";
   const result = await env.DB.prepare(`
     SELECT m.rowid AS seq, m.*, c.title AS conversation_title, c.external_id AS conversation_external_id,
-      k.kind AS connector_kind, k.channel_label AS connector_channel_label
+      k.kind AS connector_kind, k.channel_label AS connector_channel_label, k.display_name, k.account_label
     FROM messages m
     JOIN conversations c ON c.id = m.conversation_id
     JOIN connector_instances k ON k.id = m.connector_id
@@ -5056,7 +5065,10 @@ async function providerMessages(env, params) {
     const recalled = row.delivery_state === "recalled";
     return {
       seq: row.seq, id: row.id,
-      source: { id: row.connector_id, kind: row.connector_kind, channelLabel: row.connector_channel_label || row.connector_kind },
+      source: { id: row.connector_id, kind: row.connector_kind,
+        channelLabel: row.connector_kind === "sms"
+          ? [row.connector_channel_label || "短信", row.display_name, row.account_label].filter(Boolean).join(" · ")
+          : row.connector_channel_label || row.connector_kind },
       conversation: { id: row.conversation_id, externalId: row.conversation_external_id,
         title: row.conversation_title, type: conversationType },
       direction: inbound ? "in" : "out",
@@ -5163,6 +5175,10 @@ export default {
         // Browser pages moved under the base; unprefixed machine routes stay until clients are switched.
         return Response.redirect(new URL(env.OIDC_REDIRECT_URI).origin + BASE_PATH + "/" + url.search, 308);
       }
+      if (request.method === "GET" && ["/", "/app", "/index.html", "/mail"].includes(url.pathname) && env.OIDC_REDIRECT_URI) {
+        const origin = new URL(env.OIDC_REDIRECT_URI).origin;
+        if (publicUrl.origin !== origin) return Response.redirect(origin + BASE_PATH + url.pathname + url.search, 308);
+      }
       if (url.pathname === "/healthz" && request.method === "GET") {
         return json({ ok: true, service: "message-center", architecture: "cloudflare-worker", storage: ["D1", "R2"] });
       }
@@ -5173,7 +5189,7 @@ export default {
         }
         return authenticationResult(await beginOidcLogin(request, env));
       }
-      if (url.pathname === "/signed-out" && request.method === "GET") return authenticationPage("已退出 Message Center。再次访问需要登录。");
+      if (url.pathname === "/signed-out" && request.method === "GET") return authenticationPage("已退出 Message Center 消息服务。再次访问 ME 消息需要登录。");
       if (url.pathname === "/api/auth/callback" && request.method === "GET") return authenticationResult(await completeOidcLogin(request, env));
       if (url.pathname === "/api/auth/logout" && request.method === "POST") return await logoutOidc(request, env);
       if (url.pathname.startsWith("/api/provider/")) return await providerRoute(request, env, url);
@@ -5220,7 +5236,7 @@ export default {
       const fileDownload = url.pathname.match(/^\/api\/files\/([a-zA-Z0-9._:-]+)$/);
       if (fileDownload && ["GET", "HEAD"].includes(request.method)) return await downloadFile(request, env, ctx, fileDownload[1]);
 
-      if (request.method === "GET" && PUBLIC_PWA_FILES.has(url.pathname)) return await pwaFileResponse(request, env, url.pathname);
+      if (request.method === "GET" && url.pathname === "/sw.js") return await serviceWorkerResponse(request, env);
 
       if (url.pathname === "/api/mail/loader") return await serveMailImage(request, env, ctx);
       if (url.pathname === OUTLOOK_PUSH_PATH && request.method === "POST") return await receiveOutlookPush(request, env, ctx, url);
@@ -5278,10 +5294,7 @@ export default {
         return await openOwnerSignal(request, env);
       }
 
-      if (request.method === "GET" && url.pathname === "/mail") {
-        return await appAssetResponse(request, env, "/mail");
-      }
-      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/index.html")) {
+      if (request.method === "GET" && ["/", "/app", "/index.html", "/mail"].includes(url.pathname)) {
         return await appAssetResponse(request, env, "/index.html");
       }
       if (request.method === "GET" && (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/vendor/fluent/") || url.pathname.startsWith("/qq-faces/"))) {

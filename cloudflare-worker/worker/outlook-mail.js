@@ -166,7 +166,8 @@ export const outlookMail = {
   },
 
   async syncInbox(accessToken, cursor) {
-    let url = safeDeltaUrl(cursor);
+    const initial = !cursor || (typeof cursor === "string" && cursor.startsWith("initial:"));
+    let url = safeDeltaUrl(initial && cursor ? cursor.slice(8) : cursor);
     const items = [];
     for (let page = 0; page < MAX_DELTA_PAGES; page += 1) {
       let response;
@@ -181,19 +182,19 @@ export const outlookMail = {
       if (!Array.isArray(body?.value)) throw new OutlookMailError("mail_sync_invalid", 502);
       for (const message of body.value) {
         if (message?.["@removed"] || typeof message?.id !== "string" || !message.id) continue;
-        items.push({ id: message.id, ...(typeof message.conversationId === "string" ? { threadId: message.conversationId } : {}), recipients: recipients(message) });
+        items.push({ id: message.id, ...(typeof message.conversationId === "string" ? { threadId: message.conversationId } : {}), recipients: recipients(message), notifyPush: !initial });
       }
       const next = body["@odata.nextLink"];
       const delta = body["@odata.deltaLink"];
       if (typeof next === "string" && next) {
         url = safeDeltaUrl(next);
         if (items.length < 20 && page + 1 < MAX_DELTA_PAGES) continue;
-        return { items, cursor: url.href, more: true };
+        return { items, cursor: initial ? "initial:" + url.href : url.href, more: true };
       }
       if (typeof delta === "string" && delta) return { items, cursor: safeDeltaUrl(delta).href };
-      else throw new OutlookMailError("mail_sync_invalid", 502);
+      throw new OutlookMailError("mail_sync_invalid", 502);
     }
-    return { items, cursor: url.href, more: true };
+    return { items, cursor: initial ? "initial:" + url.href : url.href, more: true };
   },
 
   /** Graph change notifications for new inbox mail, renewing subscription `id` when it still exists. */

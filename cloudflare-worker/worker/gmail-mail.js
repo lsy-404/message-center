@@ -215,7 +215,7 @@ export const gmailMail = {
       const page = await gmailRequest(`/messages?${query}`, accessToken);
       const hasMore = typeof page.nextPageToken === "string" && page.nextPageToken;
       return {
-        items: listedItems(page.messages),
+        items: listedItems(page.messages).map((item) => ({ ...item, notifyPush: false })),
         cursor: hasMore ? encodeCursor({ mode: "list", snapshot, since, pageToken: page.nextPageToken }) : encodeCursor({ mode: "history", snapshot }),
         more: Boolean(hasMore),
       };
@@ -241,7 +241,7 @@ export const gmailMail = {
       : hasMorePages
         ? encodeCursor({ mode: "history", snapshot: parsed.snapshot, pageToken: page.nextPageToken })
         : encodeCursor({ mode: "history", snapshot: page.historyId });
-    return { items: pageItems, cursor: nextCursor, more: Boolean(moreItems || hasMorePages) };
+    return { items: pageItems.map((item) => ({ ...item, notifyPush: true })), cursor: nextCursor, more: Boolean(moreItems || hasMorePages) };
   },
 
   /** New inbox mail announced on the Pub/Sub topic `topicName`; Gmail keeps a watch about seven days. */

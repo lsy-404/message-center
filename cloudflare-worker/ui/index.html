@@ -2,20 +2,24 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#0067c0" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-title" content="Message Center" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="icon" type="image/png" href="/icon-192.png" />
-    <title>Message Center</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ME · 消息组件预览</title>
+    <style>body { margin: 0 } .preview { height: 100dvh }</style>
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module">
+      import { createApp, h } from 'vue'
+      import '@platform-kit/fluent/style.css'
+      import { FluentTheme } from '@platform-kit/fluent/vue'
+      import Messages from './src/main.ts'
+
+      const query = new URLSearchParams(location.search)
+      const target = { view: 'chat', ...Object.fromEntries(query) }
+      createApp({
+        render: () => h(FluentTheme, { class: 'preview' }, () =>
+          h(Messages, { target, active: true, connected: false, revision: 0, mailUnread: 0 })),
+      }).mount('#app')
+    </script>
   </body>
 </html>

@@ -222,5 +222,5 @@ article { justify-content: space-between; padding: 12px 0; border-top: 1px solid
 .folder:disabled { cursor: default; }
 small, p { font-size: 12px; color: var(--text-secondary); }
 footer { border-top: 1px solid var(--stroke-divider); justify-content: space-between; }
-@media (max-width: 480px) { .search { flex-wrap: wrap; } .search input { flex-basis: 100%; } article { align-items: flex-start; } .buttons { flex-wrap: wrap; } }
+@container messages (max-width: 480px) { .search { flex-wrap: wrap; } .search input { flex-basis: 100%; } article { align-items: flex-start; } .buttons { flex-wrap: wrap; } }
 </style>

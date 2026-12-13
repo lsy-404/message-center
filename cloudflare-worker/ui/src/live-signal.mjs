@@ -3,7 +3,7 @@ const PING_MS = 60_000
 const DEAD_MS = 150_000
 
 function liveUrl() {
-  const url = new URL('api/live', location.href)
+  const url = new URL('/messages/api/live', location.origin)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   return url.href
 }

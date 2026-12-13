@@ -1,1 +1,1 @@
-export const appPath = (path: string) => import.meta.env.BASE_URL + path.slice(1)
+export const appPath = (path: string) => '/messages' + path

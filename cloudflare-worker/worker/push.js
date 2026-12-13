@@ -68,15 +68,13 @@ function previewText(body) {
   return chars.length > PREVIEW_CHARS ? `${chars.slice(0, PREVIEW_CHARS).join("")}…` : flat;
 }
 
-// Notifies for messages that were just stored; filtered, muted, background and
-// own messages never notify, and each conversation pushes at most once per minute.
 export async function notifyInbound(env, messageIds) {
   if (!pushConfigured(env)) return;
   const any = await env.DB.prepare("SELECT 1 AS found FROM push_subscriptions LIMIT 1").first();
   if (!any) return;
   for (const messageId of messageIds) {
     const row = await env.DB.prepare(`
-      SELECT m.sender_name, m.body, m.queue_class, m.direction, m.metadata_json, k.kind, c.id AS conversation_id,
+      SELECT m.sender_name, m.body, m.queue_class, m.direction, m.metadata_json, m.merge_key, k.kind, k.id AS connector_id, k.display_name AS connector_display_name, k.account_label, c.id AS conversation_id,
         COALESCE(ct.display_name, p.display_name, c.title) AS title, COALESCE(p.is_muted, 0) OR COALESCE(p.placement, '') IN ('folded', 'message_box')
           OR COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) = 1 AS muted
       FROM messages m JOIN conversations c ON c.id = m.conversation_id
@@ -89,20 +87,31 @@ export async function notifyInbound(env, messageIds) {
     if (!row || row.direction !== "inbound" || row.queue_class !== "immediate" || row.muted) continue;
     const metadata = parseJson(row.metadata_json);
     if (metadata.presentation === "system") continue;
-    const direct = metadata.conversationType !== "group";
-    if (!(direct ? (metadata.trigger || "direct") === "direct" : metadata.trigger === "mention")) continue;
+    const view = row.kind === "email" ? "mail" : ["sms", "imessage"].includes(row.kind) ? "sms" : "chat";
+    let stamp;
+    if (view === "chat") {
+      const direct = metadata.conversationType !== "group";
+      if (!(direct ? (metadata.trigger || "direct") === "direct" : metadata.trigger === "mention")) continue;
 
-    const stamp = new Date().toISOString();
-    const cutoff = new Date(Date.now() - COALESCE_SECONDS * 1000).toISOString();
-    const claimed = await env.DB.prepare(`
-      INSERT INTO push_conversation_state (conversation_id, last_notified_at) VALUES (?, ?)
-      ON CONFLICT(conversation_id) DO UPDATE SET last_notified_at = excluded.last_notified_at
-      WHERE push_conversation_state.last_notified_at <= ?
-    `).bind(row.conversation_id, stamp, cutoff).run();
-    if (!claimed.meta?.changes) continue;
+      stamp = new Date().toISOString();
+      const cutoff = new Date(Date.now() - COALESCE_SECONDS * 1000).toISOString();
+      const claimed = await env.DB.prepare(`
+        INSERT INTO push_conversation_state (conversation_id, last_notified_at) VALUES (?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET last_notified_at = excluded.last_notified_at
+        WHERE push_conversation_state.last_notified_at <= ?
+      `).bind(row.conversation_id, stamp, cutoff).run();
+      if (!claimed.meta?.changes) continue;
+    }
 
-    if (row.kind === "email") {
+    if (view === "mail") {
+      if (row.merge_key) {
+        const first = await env.DB.prepare(
+          "SELECT id FROM messages WHERE merge_key = ? AND direction = 'inbound' AND queue_class = 'immediate' ORDER BY rowid LIMIT 1",
+        ).bind(row.merge_key).first();
+        if (first?.id !== messageId) continue;
+      }
       await deliverPush(env, {
+        view, messageId,
         title: String(row.sender_name || "邮件").slice(0, 100),
         body: previewText(row.body),
         tag: `mail:${messageId}`,
@@ -113,11 +122,18 @@ export async function notifyInbound(env, messageIds) {
 
     const sender = String(row.sender_name || "");
     const preview = previewText(row.body);
-    await deliverPush(env, {
-      title: String(row.title || "Message Center").slice(0, 100),
-      body: sender && sender !== row.title ? `${sender}: ${preview}` : preview,
-      tag: row.conversation_id,
+    const line = view === "sms" ? [row.connector_display_name, /^\+[1-9]\d{6,14}$/.test(row.account_label) ? row.account_label : ""]
+      .filter(Boolean).filter((value, index, values) => values.indexOf(value) === index).join(" · ") : "";
+    const result = await deliverPush(env, {
+      view, messageId, ...(view === "sms" ? { connectorId: row.connector_id } : {}),
+      title: String(row.title || "ME").slice(0, 100),
+      body: [line, sender && sender !== row.title ? `${sender}: ${preview}` : preview].filter(Boolean).join(" · "),
+      tag: view === "sms" ? `sms:${messageId}` : row.conversation_id,
       conversationId: row.conversation_id,
     });
+    if (view === "chat" && !result.sent) {
+      await env.DB.prepare("DELETE FROM push_conversation_state WHERE conversation_id = ? AND last_notified_at = ?")
+        .bind(row.conversation_id, stamp).run();
+    }
   }
 }
