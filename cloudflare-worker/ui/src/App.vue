@@ -3511,7 +3511,7 @@ onUnmounted(() => {
 
 <template>
   <div ref="container" class="message-workspace">
-  <main class="mc-shell" :class="{ 'is-thread-open': mobileThread, 'is-instances-open': overlayPane }">
+  <main class="mc-shell" :class="{ 'is-sms': activeView === 'sms', 'is-thread-open': mobileThread, 'is-instances-open': overlayPane }">
     <header class="top-bar" aria-label="导航">
       <strong v-if="showMail" class="mail-title">邮件</strong>
       <nav v-else class="nav-scroll" :class="{ 'is-touch-dragging': navTouching }" aria-label="收件箱分类" @wheel="onNavWheel">
@@ -3632,9 +3632,6 @@ onUnmounted(() => {
               <AppIcon v-if="index < conversationListBreadcrumbs.length - 1" name="arrowRight" :size="12" aria-hidden="true" />
             </template>
           </nav>
-          <p aria-live="polite">
-            {{ displayedConversationCount }} 个会话<template v-if="displayedUnread"> · <strong>{{ displayedUnread }}</strong> 条未读</template>
-          </p>
         </div>
         <FluentButton
           v-if="displayedUnread"
@@ -3688,7 +3685,6 @@ onUnmounted(() => {
 
         <aside v-if="activeView === 'sms' && !loading" class="sms-connection" aria-label="短信接入">
           <div class="sms-connection-heading">
-            <strong>收信线路</strong>
             <button v-if="smsSendConnectors.length" type="button" class="header-text-button" @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen">新建短信</button>
             <button type="button" class="header-text-button" @click="showConnectorManagement">接入管理</button>
           </div>
@@ -3713,23 +3709,14 @@ onUnmounted(() => {
               <div v-for="connector in smsConnectors" :key="connector.id" class="sms-source-row">
                 <button type="button" class="sms-source" :aria-pressed="smsSourceId === connector.id"
                   @click="smsSourceId === connector.id ? selectFilter('all') : selectFilter('sms', connector.id)">
-                  <span class="sms-source-name">
-                    {{ connector.phoneNumber ? connector.displayName : sourceName(connector) }}
-                    <strong v-if="connector.phoneNumber" dir="ltr">{{ connector.phoneNumber }}</strong>
-                  </span>
-                  <span class="sms-route-status">
-                    <span class="presence" :class="connector.state"><span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}</span>
-                    <small>{{ gatewayStatus(connector) }}</small>
-                  </span>
+                  <span class="presence-dot" :class="connector.state" :title="`${statusLabel(connector.state)} · ${gatewayStatus(connector)}`" />
+                  <span class="sms-source-name">{{ connector.phoneNumber ? connector.displayName : sourceName(connector) }}</span>
+                  <span class="sr-only">，{{ statusLabel(connector.state) }}，{{ gatewayStatus(connector) }}</span>
                   <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
                 </button>
                 <button v-if="connector.phoneNumber" type="button" class="header-text-button sms-copy"
-                  :aria-label="`复制 ${sourceName(connector)} 号码`" @click="copyNumber(connector.phoneNumber)">复制</button>
+                  dir="ltr" :aria-label="`复制 ${sourceName(connector)} 号码 ${connector.phoneNumber}`" title="复制号码" @click="copyNumber(connector.phoneNumber)">{{ connector.phoneNumber }}</button>
               </div>
-            </div>
-            <div v-if="smsSource" class="sms-source-summary">
-              <span role="status">仅显示 {{ sourceName(smsSource) }}</span>
-              <button type="button" class="header-text-button" @click="selectFilter('all')">清除筛选</button>
             </div>
             <p v-if="!smsReachable">可以查看已同步的消息。请检查手机或 Mac 的网络和短信同步状态。</p>
           </template>

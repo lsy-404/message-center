@@ -462,7 +462,7 @@ function undoable(event: MailUndoEvent) {
 }
 .mail-nav {
   display: flex;
-  flex: 0 0 200px;
+  flex: 0 0 176px;
   flex-direction: column;
   gap: 12px;
   padding: 12px 8px;
