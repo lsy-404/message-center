@@ -144,6 +144,10 @@ pnpm dlx wrangler deploy --config wrangler.local.jsonc
 
 `wrangler.jsonc` 的 `services` 使用占位 Worker 名；`MAIL_IMAGE_KEY` 只在主 Worker 上设置，首次启用时用 `printf '%s' "$(openssl rand -base64 32)" | pnpm dlx wrangler secret put MAIL_IMAGE_KEY --config wrangler.local.jsonc` 写入，已有密钥不要更换（链接里的签名依赖它，旧的区域代理上的同名密钥不再使用）。
 
+## Cloudflare 账户通知
+
+`POST /api/hooks/cloudflare`（经站点域名同样可用 `/messages/api/hooks/cloudflare`）接收 Cloudflare Notifications 的通用 webhook（负载字段见 [Webhook payload schema](https://developers.cloudflare.com/notifications/reference/webhook-payload-schema/)）。该路径不走登录，改为用常量时间比较请求头 `cf-webhook-auth` 与 Worker secret `CLOUDFLARE_WEBHOOK_SECRET`（至少 32 个字符，缺失或不符一律 401）。每条通知存为 Cloudflare 渠道“Cloudflare 通知”会话里的一条即时（immediate）消息并推送；正文含 `name`、`text`、类型、状态、策略、账户、时间和 `data`。有 `alert_correlation_id`（或 `policy_id`）和 `ts` 时按其去重。密钥用 `printf '%s' "$(openssl rand -hex 32)" | pnpm dlx wrangler secret put CLOUDFLARE_WEBHOOK_SECRET --config wrangler.local.jsonc` 写入，并在 Cloudflare 的 Notifications → Destinations → Webhooks 里把同一个值填为 Secret。
+
 ## 构建与部署
 
 公开的 `wrangler.jsonc` 只包含示例域名和零值 D1 ID。生产部署前将其复制为被 Git 忽略的 `wrangler.local.jsonc`，填写自己的 Worker、路由、D1 与 R2 资源，并在 Wrangler 命令中使用 `--config wrangler.local.jsonc`；不要把部署标识或 secret 提交到仓库。

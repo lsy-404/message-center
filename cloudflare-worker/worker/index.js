@@ -167,6 +167,9 @@ function trustedMediaMime(bytes) {
 
 const OUTLOOK_PUSH_PATH = "/api/mail/push/outlook";
 const GMAIL_PUSH_PATH = "/api/mail/push/gmail";
+const CLOUDFLARE_HOOK_PATH = "/api/hooks/cloudflare";
+const CLOUDFLARE_CONNECTOR_ID = "cloudflare-notifications";
+const MAX_CLOUDFLARE_HOOK_BYTES = 64 * 1024;
 
 function syncMailboxNow(env, ctx, id) {
   ctx.waitUntil(markMailDue(env, id).then(() =>
@@ -4726,6 +4729,92 @@ async function receiveEmail(message, env, ctx, source) {
   if (parsed?.html) runInBackground(ctx, storeMailImages(env, ctx, messageId, String(parsed.html)));
 }
 
+function cloudflareNotificationBody(payload) {
+  const lines = [];
+  const title = String(payload.name || payload.policy_name || "").trim();
+  if (title) lines.push(title);
+  const text = String(payload.text || "").trim();
+  if (text) lines.push(text);
+  const details = [];
+  if (payload.alert_type) details.push(`类型: ${payload.alert_type}`);
+  if (payload.alert_event) details.push(`状态: ${payload.alert_event}`);
+  if (payload.policy_name && payload.policy_name !== title) details.push(`策略: ${payload.policy_name}`);
+  if (payload.account_id) details.push(`账户: ${payload.account_id}`);
+  if (Number.isFinite(Number(payload.ts)) && Number(payload.ts) > 0) {
+    details.push(`时间: ${new Date(Number(payload.ts) * 1000).toISOString()}`);
+  }
+  if (details.length) lines.push(details.join("\n"));
+  if (payload.data && typeof payload.data === "object" && Object.keys(payload.data).length) {
+    lines.push(JSON.stringify(payload.data, null, 2).slice(0, 4000));
+  }
+  return lines.join("\n\n").slice(0, MAX_EMAIL_BODY_CHARS) || "(空通知)";
+}
+
+async function receiveCloudflareNotification(request, env, ctx) {
+  const secret = String(env.CLOUDFLARE_WEBHOOK_SECRET || "");
+  if (secret.length < 32 || !await secureEqual(request.headers.get("cf-webhook-auth") || "", secret)) {
+    return fail("unauthorized", 401);
+  }
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_CLOUDFLARE_HOOK_BYTES) return fail("payload_too_large", 413);
+  const raw = await request.text();
+  if (raw.length > MAX_CLOUDFLARE_HOOK_BYTES) return fail("payload_too_large", 413);
+  let payload;
+  try { payload = JSON.parse(raw); } catch { return fail("invalid_json", 400); }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return fail("invalid_payload", 400);
+
+  const stamp = now();
+  const ts = Number(payload.ts);
+  const occurredAt = Number.isFinite(ts) && ts > 0 && ts * 1000 <= Date.now() ? new Date(ts * 1000).toISOString() : stamp;
+  const dedupeKey = payload.alert_correlation_id || payload.policy_id;
+  const externalId = dedupeKey && ts ? `cf:${dedupeKey}:${payload.alert_event || ""}:${ts}`.slice(0, 190)
+    : `cf:${crypto.randomUUID()}`;
+  const body = cloudflareNotificationBody(payload);
+  const senderName = String(payload.name || payload.policy_name || "Cloudflare").slice(0, 200);
+  const conversationExternalId = "notifications";
+  const conversationTitle = "Cloudflare 通知";
+  const messageId = crypto.randomUUID();
+  const metadata = JSON.stringify({
+    conversationType: "direct", trigger: "direct", mentioned: false, placement: "normal",
+    context: [], attachments: [], observedAt: null, isSelf: false,
+    cloudflare: { alertType: payload.alert_type || null, alertEvent: payload.alert_event || null,
+      policyId: payload.policy_id || null, accountId: payload.account_id || null },
+  });
+  const [, , inserted] = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT OR IGNORE INTO connector_instances (
+        id, kind, channel_label, account_label, display_name, note, mode, state, capabilities_json,
+        configuration_json, last_seen_at, created_at, updated_at, native_desktop
+      ) VALUES (?, 'webhook', 'Cloudflare', 'Cloudflare Notifications', 'Cloudflare', 'Cloudflare 账户通知', 'webhook',
+        'online', '["receive_text"]', '{}', ?, ?, ?, NULL)
+    `).bind(CLOUDFLARE_CONNECTOR_ID, stamp, stamp, stamp),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO conversations (id, connector_id, external_id, title, avatar_label, created_at, updated_at) "
+      + "VALUES (?, ?, ?, ?, 'C', ?, ?)",
+    ).bind(crypto.randomUUID(), CLOUDFLARE_CONNECTOR_ID, conversationExternalId, conversationTitle, stamp, stamp),
+    env.DB.prepare(`
+      INSERT OR IGNORE INTO messages (
+        id, conversation_id, connector_id, external_id, direction, sender_id, sender_name, body,
+        content_type, delivery_state, queue_class, metadata_json, occurred_at, created_by, created_at, merge_key
+      ) SELECT ?, c.id, ?, ?, 'inbound', 'cloudflare', ?, ?, 'text', 'received', 'immediate', ?, ?, NULL, ?, NULL
+        FROM conversations c WHERE c.connector_id = ? AND c.external_id = ?
+    `).bind(messageId, CLOUDFLARE_CONNECTOR_ID, externalId, senderName, body, metadata, occurredAt, stamp,
+      CLOUDFLARE_CONNECTOR_ID, conversationExternalId),
+  ]);
+  if (!count(inserted.meta?.changes)) return json({ ok: true, duplicate: true });
+  const conversation = await env.DB.prepare(
+    "SELECT id FROM conversations WHERE connector_id = ? AND external_id = ?",
+  ).bind(CLOUDFLARE_CONNECTOR_ID, conversationExternalId).first();
+  await ensureImmediateMessageState(env, {
+    messageId, connectorId: CLOUDFLARE_CONNECTOR_ID, conversationId: conversation.id, conversationExternalId,
+    conversationTitle, avatarLabel: "C", preview: String(payload.text || body).slice(0, 500), occurredAt,
+    attachments: [], stamp, isSelf: false, filtered: false, enqueueForAgents: false,
+  });
+  runInBackground(ctx, signalOwner(env));
+  runInBackground(ctx, notifyInbound(env, [messageId]));
+  return json({ ok: true });
+}
+
 async function storeMailImages(env, ctx, messageId, html) {
   const settings = await readMailSettings(env);
   if (settings.imageMode !== "prefetch" || !env.MAIL_IMAGE_KEY || html.length > 1_500_000) return;
@@ -5322,6 +5411,7 @@ export default {
       if (url.pathname === "/api/mail/loader") return await serveMailImage(request, env, ctx);
       if (url.pathname === OUTLOOK_PUSH_PATH && request.method === "POST") return await receiveOutlookPush(request, env, ctx, url);
       if (url.pathname === GMAIL_PUSH_PATH && request.method === "POST") return await receiveGmailPush(request, env, ctx);
+      if (url.pathname === CLOUDFLARE_HOOK_PATH && request.method === "POST") return await receiveCloudflareNotification(request, env, ctx);
 
       const identity = await oidcIdentity(request, env, ctx);
       if (!identity && ["/", "/app", "/index.html", "/mail"].includes(url.pathname) && request.method === "GET") return silentSigninPage(loginTarget(publicUrl));
