@@ -224,11 +224,17 @@ export async function signalAbort(env, connectorId, operationId) {
   });
 }
 
-export async function liveSignals(env) {
+const LIVE_CACHE_MS = 20_000;
+let liveCache = null;
+// Status views share one answer per isolate for a few seconds; the abort path asks for a fresh one.
+export async function liveSignals(env, { fresh = false } = {}) {
   if (!env.COMMAND_SIGNAL) return new Set();
+  if (!fresh && liveCache && Date.now() - liveCache.at < LIVE_CACHE_MS) return liveCache.value;
   try {
     const response = await signalStub(env).fetch("https://command-signal/live");
-    return new Set((await response.json()).connectors || []);
+    const value = new Set((await response.json()).connectors || []);
+    liveCache = { at: Date.now(), value };
+    return value;
   } catch (error) {
     console.error(JSON.stringify({ event: "command_signal_live_failed",
       message: error instanceof Error ? error.message : String(error) }));

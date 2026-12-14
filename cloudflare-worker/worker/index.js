@@ -566,7 +566,7 @@ async function abortConnectorOperation(request, env, identity, connectorId) {
   const body = await readJson(request, 4 * 1024);
   const row = await connectorRow(env, connectorId);
   if (!row) throw new Error("connector_not_found");
-  const live = await liveSignals(env);
+  const live = await liveSignals(env, { fresh: true });
   const activity = connectorActivity(row, liveState(row, live));
   if (!activity || activity.id !== body.operationId) throw new Error("operation_not_running");
   if (!live.has(connectorId)) throw new Error("device_unreachable");
