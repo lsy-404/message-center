@@ -1904,43 +1904,46 @@ async function ingestGroupTextBackups(request, env) {
       occurredAt, bodyText.slice(0, 500), occurredAt, occurredAt, stamp, conversation.id).run();
   }
   const retentionCutoff = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
-  await env.DB.prepare(`
-    DELETE FROM messages
-    WHERE queue_class IN ('background', 'filtered')
-      AND connector_id = ?
-      AND EXISTS (
-        SELECT 1 FROM group_text_backups b
-        WHERE b.connector_id = messages.connector_id
-          AND b.external_id = messages.external_id
-          AND b.received_at < ?
+  const expired = await env.DB.prepare(
+    "SELECT 1 FROM group_text_backups WHERE connector_id = ? AND received_at < ? LIMIT 1")
+    .bind(connectorId, retentionCutoff).first();
+  if (expired) {
+    await env.DB.prepare(`
+      DELETE FROM messages
+      WHERE id IN (
+        SELECT m.id FROM group_text_backups b
+        JOIN messages m ON m.connector_id = b.connector_id AND m.external_id = b.external_id
+        WHERE b.connector_id = ? AND b.received_at < ?
+          AND m.queue_class IN ('background', 'filtered')
+          AND NOT EXISTS (SELECT 1 FROM agent_queue q WHERE q.message_id = m.id)
+          AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)
       )
-      AND NOT EXISTS (SELECT 1 FROM agent_queue q WHERE q.message_id = messages.id)
-      AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id)
-  `).bind(connectorId, retentionCutoff).run();
-  await env.DB.prepare(`
-    DELETE FROM conversations
-    WHERE connector_id = ?
-      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id)
-      AND NOT EXISTS (
-        SELECT 1 FROM conversation_profiles p
-        WHERE p.connector_id = conversations.connector_id
-          AND p.conversation_external_id = conversations.external_id
-      )
-      AND EXISTS (
-        SELECT 1 FROM group_text_backups expired
-        WHERE expired.connector_id = conversations.connector_id
-          AND expired.conversation_external_id = conversations.external_id
-          AND expired.received_at < ?
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM group_text_backups retained
-        WHERE retained.connector_id = conversations.connector_id
-          AND retained.conversation_external_id = conversations.external_id
-          AND retained.received_at >= ?
-      )
-  `).bind(connectorId, retentionCutoff, retentionCutoff).run();
-  await env.DB.prepare("DELETE FROM group_text_backups WHERE connector_id = ? AND received_at < ?")
-    .bind(connectorId, retentionCutoff).run();
+    `).bind(connectorId, retentionCutoff).run();
+    await env.DB.prepare(`
+      DELETE FROM conversations
+      WHERE connector_id = ?
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM conversation_profiles p
+          WHERE p.connector_id = conversations.connector_id
+            AND p.conversation_external_id = conversations.external_id
+        )
+        AND EXISTS (
+          SELECT 1 FROM group_text_backups expired
+          WHERE expired.connector_id = conversations.connector_id
+            AND expired.conversation_external_id = conversations.external_id
+            AND expired.received_at < ?
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM group_text_backups retained
+          WHERE retained.connector_id = conversations.connector_id
+            AND retained.conversation_external_id = conversations.external_id
+            AND retained.received_at >= ?
+        )
+    `).bind(connectorId, retentionCutoff, retentionCutoff).run();
+    await env.DB.prepare("DELETE FROM group_text_backups WHERE connector_id = ? AND received_at < ?")
+      .bind(connectorId, retentionCutoff).run();
+  }
   await reconcileConnectorSummaries(env, connectorId, stamp);
   await audit(env, `connector:${connectorId}`, "group_text_backup_ingested", connectorId,
     { received: body.messages.length, inserted, retentionDays: 30 });
@@ -2473,9 +2476,18 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
   if (selectedConversation?.conversationType === "group" &&
       (selectedConversation.connectorKind === "qq" || selectedConversation.connectorKind === "wechat")) {
     const memberRows = await env.DB.prepare(`
-      SELECT sender_name FROM messages
-      WHERE conversation_id = ? AND direction = 'inbound' AND TRIM(COALESCE(sender_name, '')) != ''
-      GROUP BY sender_name ORDER BY MAX(occurred_at) DESC LIMIT 200
+      WITH RECURSIVE names(name) AS (
+        SELECT MIN(sender_name) FROM messages WHERE conversation_id = ?1 AND direction = 'inbound'
+        UNION ALL
+        SELECT (SELECT MIN(sender_name) FROM messages
+          WHERE conversation_id = ?1 AND direction = 'inbound' AND sender_name > names.name)
+        FROM names WHERE names.name IS NOT NULL
+      )
+      SELECT name AS sender_name FROM names
+      WHERE name IS NOT NULL AND TRIM(name) != ''
+      ORDER BY (SELECT MAX(occurred_at) FROM messages
+        WHERE conversation_id = ?1 AND direction = 'inbound' AND sender_name = names.name) DESC
+      LIMIT 200
     `).bind(selected).all();
     members = (memberRows.results || []).map((row) => row.sender_name);
   }

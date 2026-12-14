@@ -68,6 +68,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_time ON messages(conversati
 CREATE INDEX IF NOT EXISTS idx_messages_queue_class ON messages(queue_class, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_messages_merge_key ON messages(merge_key) WHERE merge_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_mail_box ON messages(mail_box) WHERE mail_box IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_inbound_immediate
+  ON messages(conversation_id, mail_read)
+  WHERE direction = 'inbound' AND queue_class = 'immediate';
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_sender
+  ON messages(conversation_id, direction, sender_name, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_messages_owner_outbound ON messages(occurred_at) WHERE direction = 'outbound';
 CREATE INDEX IF NOT EXISTS idx_messages_owner_outbound_conversation ON messages(conversation_id, occurred_at) WHERE direction = 'outbound';
 
@@ -120,6 +125,7 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_idempotency ON commands(idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_commands_connector_queue ON commands(connector_id, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_commands_message ON commands(message_id);
 
 CREATE TABLE IF NOT EXISTS agent_queue (
   message_id TEXT PRIMARY KEY,
@@ -152,8 +158,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_group_text_backups_external
   ON group_text_backups(connector_id, external_id);
 CREATE INDEX IF NOT EXISTS idx_group_text_backups_conversation_time
   ON group_text_backups(connector_id, conversation_external_id, occurred_at);
-CREATE INDEX IF NOT EXISTS idx_group_text_backups_received
-  ON group_text_backups(received_at);
+CREATE INDEX IF NOT EXISTS idx_group_text_backups_connector_received
+  ON group_text_backups(connector_id, received_at);
 
 CREATE TABLE IF NOT EXISTS conversation_profiles (
   connector_id TEXT NOT NULL,
