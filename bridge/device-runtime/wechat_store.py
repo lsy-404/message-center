@@ -7,12 +7,13 @@ reads one JSON object from stdout. It needs only the standard library (zstd incl
   returns ``{"keys": {path: hex}}``, each path relative to ``db_storage`` and each value the 32-byte key followed by
   the database's 16-byte salt;
 - ``{"op": "recent", "keys": {...}, "after": [time, [ids]] | null, "limit": n, "names": [...]}`` returns the
-  messages of every chat after the cursor, oldest first, each as shown in the client and with its chat (``name``,
-  ``kind``, ``peer``), whether more follow, and the chat for each of ``names``: ``{"messages": [...], "more",
-  "chats": {name: {...}}}``. Without a cursor it returns ``"start"``, a cursor at the newest message, and no
-  messages. ``"unread"`` is every chat's unread count, ``"muted"`` whether each group chat is kept quiet, ``"folded"``
-  whether it sits in 折叠的群聊, and ``"everyone"`` every chat by name. A sticker message lists its picture as
-  ``{"md5", "url", "sticker"}``;
+  messages of every chat after the cursor, oldest first, each as shown in the client and with its chat (``id``,
+  ``name``, ``kind``, ``peer``), whether more follow, and the chat for each of ``names`` that one chat bears:
+  ``{"messages": [...], "more", "chats": {name: {...}}}``. A chat's ``id`` is its WeChat user name with ``_`` as
+  ``.`` and ``@`` as ``:``, so it stays the same when the chat is renamed. Without a cursor it returns ``"start"``, a
+  cursor at the newest message, and no messages. By chat id, ``"unread"`` is every chat's unread count, ``"muted"``
+  whether each group chat is kept quiet, ``"folded"`` whether it sits in 折叠的群聊, and ``"everyone"`` every chat. A
+  sticker message lists its picture as ``{"md5", "url", "sticker"}``;
 - ``{"op": "avatars", "keys": {...}, "users": [...]}`` returns each user's (or group's) profile picture as
   ``{"avatars": {user: {"data": base64} | {"url": ...}}}``: the client's own copy from ``head_image.db`` when it has
   one, else the picture's address on WeChat's CDN from ``contact.db``;
@@ -350,24 +351,28 @@ def recent(keys, after, names, limit):
         return (contact.get("remark") or contact.get("nick_name") or session_titles.get(user) or "").strip()
 
     def chat(user, name):
-        return {"name": name, "kind": "group" if user.endswith("@chatroom") else "direct", "peer": user}
+        # "_" and "@" are outside the Worker's id alphabet; WeChat user names never hold "." or ":".
+        return {"id": user.replace("_", ".").replace("@", ":"), "name": name,
+                "kind": "group" if user.endswith("@chatroom") else "direct", "peer": user}
 
-    everyone, unread, muted, folded = {}, {}, {}, {}
+    everyone, unread, muted, folded, by_name = {}, {}, {}, {}, {}
     for session in sessions:
         user = session.get("username") or ""
         name = title(user)
         if not name or user.startswith("@") or session.get("is_hidden"):
             continue
-        everyone[name] = chat(user, name)
-        unread[name] = int(session.get("unread_count") or 0)
+        entry = chat(user, name)
+        everyone[entry["id"]] = entry
+        by_name.setdefault(name, []).append(entry)
+        unread[entry["id"]] = int(session.get("unread_count") or 0)
         contact = by_user.get(user) or {}
         if user.endswith("@chatroom"):
-            muted[name] = not contact.get("chat_room_notify")
-            folded[name] = bool(int(contact.get("flag") or 0) & FOLDED)
+            muted[entry["id"]] = not contact.get("chat_room_notify")
+            folded[entry["id"]] = bool(int(contact.get("flag") or 0) & FOLDED)
     named = {}
     for name in names:
-        if name in everyone:
-            named[name] = everyone[name]
+        if len(by_name.get(name) or []) == 1:
+            named[name] = by_name[name][0]
 
     ids = {row["rowid"]: row["user_name"] for row in query(
         folder, keys, "message/message_0.db", "SELECT rowid, user_name FROM Name2Id;")}

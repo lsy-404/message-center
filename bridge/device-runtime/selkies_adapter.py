@@ -945,41 +945,46 @@ def row_locator(driver, list_name, name, placement="normal"):
     return locate
 
 
-def remember_settings(state, feed):
+def by_conversation(prefix, chats):
+    """A store's per-chat-id mapping keyed by conversation id."""
+    return {"{}-{}".format(prefix, key): value for key, value in (chats or {}).items()}
+
+
+def remember_settings(state, feed, prefix):
     """Keeps the latest full picture of the client's per-group settings in the state until every change has gone out."""
     if isinstance((feed or {}).get("muted"), dict):
-        state["quiet"] = feed["muted"]
+        state["quiet"] = by_conversation(prefix, feed["muted"])
     if isinstance((feed or {}).get("folded"), dict):
-        state["folders"] = feed["folded"]
+        state["folders"] = by_conversation(prefix, feed["folded"])
 
 
-def placement_of(state, row):
-    folded = (state.get("folders") or {}).get(row["name"])
+def placement_of(state, row, conversation):
+    folded = (state.get("folders") or {}).get(conversation)
     if folded is None or row["placement"] == "message_box":
         return row["placement"]
     return "folded" if folded else "normal"
 
 
-def settings_profiles(state, prefix, profiles):
+def settings_profiles(state, profiles):
     """Profiles for chats whose mute state or folder placement differs from the one last reported, within the per-scan
     profile limit; a chat `profiles` already covers gets them on that profile instead, so busy chats are not starved."""
     muted, folders = state.get("quiet") or {}, state.get("folders") or {}
     reported, placed = state.setdefault("muted", {}), state.setdefault("placed", {})
     covered = {profile["conversationExternalId"]: profile for profile in profiles}
     changed = []
-    for name in sorted(set(muted) | set(folders)):
-        conversation = "{}-{}".format(prefix, digest(name))
+    for conversation in sorted(set(muted) | set(folders)):
         update = {}
-        if name in muted and reported.get(conversation) != muted[name]:
-            update["muted"] = muted[name]
-        placement = None if name not in folders else "folded" if folders[name] else "normal"
+        if conversation in muted and reported.get(conversation) != muted[conversation]:
+            update["muted"] = muted[conversation]
+        placement = None if conversation not in folders else "folded" if folders[conversation] else "normal"
         if placement and placed.get(conversation) != placement:
             update["placement"] = placement
+        name = (state["conversations"].get(conversation) or {}).get("name")
         if not update:
             continue
         if conversation in covered:
             covered[conversation].update(update)
-        elif len(profiles) + len(changed) < MAX_PROFILES:
+        elif name and len(profiles) + len(changed) < MAX_PROFILES:
             changed.append(dict(update, conversationExternalId=conversation, displayName=name[:200]))
         else:
             continue
@@ -993,15 +998,15 @@ def settings_profiles(state, prefix, profiles):
 def missing_avatars(driver, desktop, state, feed, profiles, now, started):
     """Avatar profiles for known chats whose picture is missing or stale, a few per scan: QQ's from its avatar service,
     WeChat's from its own databases."""
-    everyone = (feed or {}).get("everyone") or {}
+    everyone = by_conversation(APPS[driver]["prefix"], (feed or {}).get("everyone"))
     covered = {p["conversationExternalId"] for p in profiles if p.get("avatarBase64")}
     budget = 120_000 - sum(len(p.get("avatarBase64", "")) for p in profiles)
     due = []
     for conversation, known in sorted(state["conversations"].items(), key=lambda item: -item[1].get("at", 0)):
         if len(due) >= AVATARS_PER_SCAN or len(profiles) + len(due) >= MAX_PROFILES:
             break
-        chat = everyone.get(clean_name(known.get("name")))
-        if chat and conversation not in covered and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
+        chat = everyone.get(conversation)
+        if chat and chat["name"] and conversation not in covered and now - state["avatars"].get(conversation, 0) > AVATAR_REFRESH_MS:
             due.append((conversation, chat))
     pictures = wechat_avatars(desktop, state, [chat["peer"] for _, chat in due]) if driver == "wechat" and due else {}
     out = []
@@ -1047,17 +1052,17 @@ def row_traits(row):
     return "{}{}{}".format(int(bool(row["muted"])), int(bool(row["pinned"])), row["placement"][0])
 
 
-def rows_known(driver, rows, seen):
+def rows_known(driver, rows, seen, conversation_of):
     """Whether the chat list as read, before any pin sampling, shows nothing the last full scan did not: every row's
     preview and mute state as last seen and no unread count grown. QQ pins need a screenshot, so they are compared on
     full scans only."""
     if not rows:
         return False
-    prefix = APPS[driver]["prefix"]
     for row in rows:
-        if row["name"] in AGGREGATES[driver] or not row["preview"]:
+        conversation = conversation_of(row["name"])
+        if row["name"] in AGGREGATES[driver] or not row["preview"] or conversation is None:
             continue
-        previous = seen.get("{}-{}".format(prefix, digest(row["name"])))
+        previous = seen.get(conversation)
         unread = row["unread"] if isinstance(row["unread"], int) else 0
         if previous is None or previous.get("p") != digest(row["preview"]) or unread > previous.get("u", 0):
             return False
@@ -1092,25 +1097,34 @@ def scan(request, config):
     rows = (main_rows(driver, tree) or []) if tree and not in_folder(driver, tree) else []
     account = str(request.get("account") or "")
     # The client's own database gives every chat's messages in full, with sender and time, folded chats included.
+    names = [r["name"] for r in rows if r["name"] not in AGGREGATES[driver]]
     if driver == "qq":
-        feed = qq_store_feed(desktop, state, account, cursor.get(driver), limit, [
-            r["name"] for r in rows if r["name"] not in AGGREGATES[driver]
-            and now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0) > AVATAR_REFRESH_MS
-        ])
+        feed = qq_store_feed(desktop, state, account, cursor.get(driver), limit, names)
     else:
-        feed = wechat_store_feed(desktop, state, cursor.get(driver), limit,
-                                 [r["name"] for r in rows if r["name"] not in AGGREGATES[driver]])
+        feed = wechat_store_feed(desktop, state, cursor.get(driver), limit, names)
+    prefix = APPS[driver]["prefix"]
+    contacts = (feed or {}).get("chats") or {}
+    remembered = {}
+    for key, known in state["conversations"].items():
+        remembered.setdefault(known.get("name"), []).append(key)
+
+    def conversation_of(name):
+        """The chat id behind a list row's name: the store's match, or while the store cannot be read the one chat
+        last seen under that name; None when neither is unique."""
+        if contacts.get(name):
+            return "{}-{}".format(prefix, contacts[name]["id"])
+        keys = (remembered.get(name) or []) if feed is None else []
+        return keys[0] if len(keys) == 1 else None
+    unread_by = by_conversation(prefix, (feed or {}).get("unread"))
     store_cursor = (feed.get("start") or cursor.get(driver)) if feed else cursor.get(driver)
-    pictures_due = driver == "qq" and any(r.get("bounds") and not r["unread"] and r["name"] not in AGGREGATES[driver] and
-                       now - state["avatars"].get("{}-{}".format(APPS[driver]["prefix"], digest(r["name"])), 0)
-                       > AVATAR_REFRESH_MS for r in rows)
-    unread_moved = any(
-        state.get("unread", {}).get(key, count) != count
-        for key, count in (("{}-{}".format(APPS[driver]["prefix"], digest(name)), n)
-                           for name, n in ((feed or {}).get("unread") or {}).items()) if key in state["conversations"])
+    pictures_due = driver == "qq" and any(
+        r.get("bounds") and not r["unread"] and conversation_of(r["name"]) and
+        now - state["avatars"].get(conversation_of(r["name"]), 0) > AVATAR_REFRESH_MS for r in rows)
+    unread_moved = any(state.get("unread", {}).get(key, count) != count
+                       for key, count in unread_by.items() if key in state["conversations"])
     if feed is None and not rows:
         raise AdapterError("chat_list_hidden")
-    if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen) \
+    if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, conversation_of) \
             and not unread_moved:
         # The list is as last read, so only the database's new messages go out, without re-reading the list.
         messages = []
@@ -1121,8 +1135,8 @@ def scan(request, config):
             if driver == "qq":
                 prefetch_pictures(desktop, state, feed["messages"], now, started)
         sender_avatars = sender_pictures(driver, desktop, state, messages, now, started) if messages else []
-        remember_settings(state, feed)
-        quiet = settings_profiles(state, APPS[driver]["prefix"], [])
+        remember_settings(state, feed, prefix)
+        quiet = settings_profiles(state, [])
         quiet += missing_avatars(driver, desktop, state, feed, quiet, now, started)
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online",
@@ -1132,7 +1146,6 @@ def scan(request, config):
     if driver == "qq" and rows:
         rows = qq_mark_pinned(desktop, window_id, rows, qq_open_chat(tree))
 
-    prefix = APPS[driver]["prefix"]
     messages, profiles, more = [], [], False
     latest_at, avatar_fetches = {}, 0
     if feed:
@@ -1145,11 +1158,11 @@ def scan(request, config):
         more = bool(feed["more"])
         if driver == "qq":
             prefetch_pictures(desktop, state, feed["messages"], now, started)
-    contacts = (feed or {}).get("chats") or {}
+    muted_by = by_conversation(prefix, (feed or {}).get("muted"))
     for row in rows:
-        if row["name"] in AGGREGATES[driver]:
+        conversation = conversation_of(row["name"])
+        if row["name"] in AGGREGATES[driver] or conversation is None:
             continue
-        conversation = "{}-{}".format(prefix, digest(row["name"]))
         if not row["preview"]:
             # A chat opened without messages yet has no preview but must still be sendable.
             state["conversations"][conversation] = {"name": row["name"], "folder": row["placement"] == "folded", "at": now}
@@ -1197,16 +1210,16 @@ def scan(request, config):
                 # WeChat names the sender of every group preview except the account's own messages.
                 message.update({"isSelf": True, "senderName": "我"})
             messages.append(message)
-        quiet = ((feed or {}).get("muted") or {}).get(row["name"])
+        quiet = muted_by.get(conversation)
         profile = {"conversationExternalId": conversation, "displayName": row["name"][:200],
-                   "conversationType": "group" if group else "direct", "placement": placement_of(state, row),
+                   "conversationType": "group" if group else "direct", "placement": placement_of(state, row, conversation),
                    "pinned": bool(row["pinned"]), "muted": bool(row["muted"]) if quiet is None else quiet}
         state.setdefault("muted", {})[conversation] = profile["muted"]
         if changed:
             profile["lastMessagePreview"] = row["preview"][:500]
             profile["lastMessageAt"] = iso(latest_at.get(conversation, now))
         # QQ's database counts what was read on any device; the list badge stops at 99+.
-        count = ((feed or {}).get("unread") or {}).get(row["name"], row["unread"])
+        count = unread_by.get(conversation, row["unread"])
         if isinstance(count, int):
             profile["unreadCount"] = count
             profile["unreadObservedAt"] = iso(now)
@@ -1221,18 +1234,18 @@ def scan(request, config):
     for profile in profiles:
         if "unreadCount" in profile:
             reported[profile["conversationExternalId"]] = profile["unreadCount"]
-    for name, count in ((feed or {}).get("unread") or {}).items():
-        conversation = "{}-{}".format(prefix, digest(name))
+    for conversation, count in unread_by.items():
         if conversation not in state["conversations"] or len(profiles) >= MAX_PROFILES:
             continue
         if reported.get(conversation) == count:
             continue
-        profiles.append({"conversationExternalId": conversation, "displayName": name[:200], "unreadCount": count,
+        profiles.append({"conversationExternalId": conversation,
+                         "displayName": state["conversations"][conversation]["name"][:200], "unreadCount": count,
                          "unreadObservedAt": iso(now)})
         reported[conversation] = count
     # The latest full picture of which chats are muted stays in the state until every change has gone out.
-    remember_settings(state, feed)
-    profiles += settings_profiles(state, prefix, profiles)
+    remember_settings(state, feed, prefix)
+    profiles += settings_profiles(state, profiles)
     profiles += missing_avatars(driver, desktop, state, feed, profiles, now, started)
     sender_avatars = sender_pictures(driver, desktop, state, messages, now, started)
     save_state(state)
@@ -2457,13 +2470,13 @@ def feed_events(driver, feed, owner, state, rows_by_name, now):
         chat = item["chat"]
         if not chat or not chat["name"] or not (item["text"] or item["pictures"]):
             continue
-        conversation = "{}-{}".format(prefix, digest(chat["name"]))
+        conversation = "{}-{}".format(prefix, chat["id"])
         own = item["own"]
         if own and own_echo(state, conversation, [item["text"]], now):
             continue
         row = rows_by_name.get(chat["name"])
         known = state["conversations"].get(conversation) or {}
-        folded = (state.get("folders") or {}).get(chat["name"])
+        folded = (state.get("folders") or {}).get(conversation)
         if folded is None:
             folded = row["placement"] == "folded" if row else bool(known.get("folder"))
         state["conversations"][conversation] = {"name": chat["name"], "folder": folded, "at": now}

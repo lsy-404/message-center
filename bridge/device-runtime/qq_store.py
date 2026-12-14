@@ -8,11 +8,12 @@ reads one JSON object from stdout. It needs only the standard library and the im
 - ``{"op": "locate", "md5": ...}`` returns ``{"path", "size", "original"}`` once the client has the picture in its cache;
 - ``{"op": "recent", "key": ..., "self": <own QQ number>, "after": [time, [ids]] | null, "limit": n, "names": [...]}``
   returns the messages of every chat after the cursor, oldest first, each as shown in the client and with its chat
-  (``name``, ``kind``, ``peer``, ``uin``), whether more follow, and the chat for each of ``names``:
-  ``{"messages": [...], "more", "chats": {name: {...}}}``. Without a cursor it returns ``"start"``, a cursor at the
-  newest message, and no messages. Each picture is ``{"md5", "url", "sticker"}``; ``"unread"`` is every chat's unread count;
-  with ``"masks": true``, ``"muted"`` is whether each group chat is kept quiet and ``"folded"`` whether it sits in
-  群助手 (otherwise null); ``"everyone"`` is every recent chat by name;
+  (``id``, ``name``, ``kind``, ``peer``, ``uin``), whether more follow, and the chat for each of ``names``:
+  ``{"messages": [...], "more", "chats": {name: {...}}}``. A chat's ``id`` stays the same when it is renamed:
+  ``g<group number>`` for a group, the peer's uid with ``_`` as ``.`` for a direct chat. Without a cursor it returns
+  ``"start"``, a cursor at the newest message, and no messages. Each picture is ``{"md5", "url", "sticker"}``;
+  ``"unread"`` is every chat's unread count by id; with ``"masks": true``, ``"muted"`` is whether each group chat is
+  kept quiet and ``"folded"`` whether it sits in 群助手, by id (otherwise null); ``"everyone"`` is every recent chat by id;
 - ``{"op": "rkeys"}`` returns the picture download keys the client holds (``{"rkeys": [...]}``);
 - ``{"op": "message_picture", "key": ..., "id": <message id>}`` returns that message's last picture.
 """
@@ -319,17 +320,24 @@ def decode_message(body, own_uin):
     return out
 
 
+def chat_id(contact):
+    """A chat's id that survives renames; the uid's "_" is outside the Worker's id alphabet and "." never occurs in it."""
+    if contact["kind"] == GROUP:
+        return "g" + str(contact["peer"])
+    return str(contact["peer"]).replace("_", ".")
+
+
 def group_settings(folder, key, contacts):
-    """Per group chat name, whether QQ keeps it quiet and whether it sits in 群助手: the group's message setting
+    """Per group chat id, whether QQ keeps it quiet and whether it sits in 群助手: the group's message setting
     (group_list column 60252) is 1 接收并提醒, 2 收进群助手, 3 屏蔽 or 4 接收不提醒."""
     masks = {str(row["code"]): row["mask"] for row in query(
         folder, key, 'SELECT "60001" AS code, "60252" AS mask FROM group_list;', "group_info.db")}
     muted, folded = {}, {}
     for contact in contacts:
         mask = masks.get(str(contact.get("peer"))) or masks.get(str(contact.get("uin")))
-        if contact["kind"] == GROUP and contact.get("name") and isinstance(mask, int) and mask:
-            muted[clean_name(contact["name"])] = mask != 1
-            folded[clean_name(contact["name"])] = mask == 2
+        if contact["kind"] == GROUP and isinstance(mask, int) and mask:
+            muted[chat_id(contact)] = mask != 1
+            folded[chat_id(contact)] = mask == 2
     return muted, folded
 
 
@@ -337,9 +345,10 @@ def recent(key, own_uin, after, names, limit, masks=False):
     """Messages of every chat after the cursor, oldest first and at most `limit`, each with its chat; and, per name in
     `names`, the chat with that name. Without a cursor it returns none and a cursor at the newest message."""
     folder = data_dir()
-    contacts = query(folder, key, 'SELECT "40010" AS kind, "40021" AS peer, "40030" AS uin, "40094" AS name, '
-                                  '"40003" AS seq FROM recent_contact_v3_table WHERE "40010" IN ({}, {});'.format(DIRECT, GROUP))
-    by_peer = {(c["kind"], c["peer"]): c for c in contacts if isinstance(c.get("peer"), str)}
+    contacts = [c for c in query(folder, key, 'SELECT "40010" AS kind, "40021" AS peer, "40030" AS uin, "40094" AS name, '
+                                 '"40003" AS seq FROM recent_contact_v3_table WHERE "40010" IN ({}, {});'.format(DIRECT, GROUP))
+                if isinstance(c.get("peer"), str) and c["peer"]]
+    by_peer = {(c["kind"], c["peer"]): c for c in contacts}
     # A chat's unread count is its newest message's sequence number minus the last one read there.
     read_upto = {}
     for row in query(folder, key, 'SELECT "48901" AS k, hex("48902") AS b FROM msg_unread_info_table;'):
@@ -352,21 +361,22 @@ def recent(key, own_uin, after, names, limit, masks=False):
     unread = {}
     for contact in contacts:
         upto = read_upto.get("{}_{}".format(contact["kind"], contact.get("peer")))
-        if upto is not None and contact.get("name") and isinstance(contact.get("seq"), int):
-            unread[clean_name(contact["name"])] = max(0, contact["seq"] - upto)
+        if upto is not None and isinstance(contact.get("seq"), int):
+            unread[chat_id(contact)] = max(0, contact["seq"] - upto)
     muted, folded = group_settings(folder, key, contacts) if masks else (None, None)
     by_name = {}
     for contact in contacts:
         by_name.setdefault(squeeze(contact.get("name")), []).append(contact)
 
     def chat(contact):
-        return {"name": clean_name(contact.get("name")), "kind": "group" if contact["kind"] == GROUP else "direct",
-                "peer": contact["peer"], "uin": str(contact.get("uin") or "")}
+        return {"id": chat_id(contact), "name": clean_name(contact.get("name")),
+                "kind": "group" if contact["kind"] == GROUP else "direct", "peer": contact["peer"],
+                "uin": str(contact.get("uin") or "")}
     named = {}
-    everyone = {clean_name(c["name"]): chat(c) for c in contacts if c.get("name") and isinstance(c.get("peer"), str)}
+    everyone = {chat_id(c): chat(c) for c in contacts if clean_name(c.get("name"))}
     for name in names:
         matches = by_name.get(squeeze(name)) or []
-        if len(matches) == 1 and isinstance(matches[0].get("peer"), str):
+        if len(matches) == 1:
             named[name] = chat(matches[0])
     tables = ((GROUP, "group_msg_table"), (DIRECT, "c2c_msg_table"))
     if not after:
