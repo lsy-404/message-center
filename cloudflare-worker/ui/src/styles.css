@@ -619,34 +619,7 @@ button { color: inherit; }
 .contact-channel-links { display: flex; gap: 4px; max-width: 100%; overflow-x: auto; }
 .contact-channel-link { min-height: 24px; padding: 0 6px; border: 1px solid var(--ctrl-border); border-radius: 5px; box-shadow: none; color: var(--text-primary); background: var(--ctrl-fill-secondary); font-size: 11px; white-space: nowrap; }
 .contact-channel-link:hover { background: var(--row-hover); }
-.sms-connection { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 0 8px; margin-block-end: 6px; border-bottom: 1px solid var(--stroke-divider); color: var(--text-secondary); font-size: 12px; }
-.sms-connection > p, .sms-connection > .new-sms-form { flex-basis: 100%; }
-.sms-connection-heading, .sms-source-summary, .sms-source { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .nav-copy.sms-line-nav { max-width: none; font-variant-numeric: tabular-nums; }
-.sms-source-list { display: flex; flex-wrap: wrap; gap: 4px; }
-.sms-source-row { display: inline-flex; gap: 2px; align-items: center; min-width: 0; }
-.sms-source-row .sms-copy { font-variant-numeric: tabular-nums; }
-.sms-source-summary { flex-wrap: wrap; }
-.sms-source {
-  justify-content: flex-start;
-  min-width: 0;
-  min-height: 28px;
-  padding: 2px 10px;
-  border: 1px solid var(--stroke-divider);
-  border-radius: 999px;
-  color: var(--text-secondary);
-  background: transparent;
-  box-shadow: none;
-  font-size: 12px;
-  text-align: start;
-}
-.sms-source:hover { background: var(--row-hover); }
-.sms-source[aria-pressed="true"] { border-color: var(--accent-base); background: var(--accent-soft); }
-.sms-source[aria-pressed="true"] .sms-source-name { color: var(--accent-soft-text); font-weight: 600; }
-.sms-route-status { display: grid; justify-items: end; gap: 2px; flex: none; }
-.sms-route-status small { font-size: 11px; color: var(--text-secondary); }
-.sms-source-name { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
-.sms-source-name strong { font-size: 13px; color: var(--text-primary); font-weight: 600; user-select: text; }
 .sms-source-label {
   padding: 1px 5px;
   border-radius: 4px;
@@ -658,7 +631,7 @@ button { color: inherit; }
 }
 .conversation-copy .sms-source-label { align-self: flex-start; max-width: 100%; overflow-wrap: anywhere; }
 .sms-thread .thread-subtitle { flex-wrap: wrap; white-space: normal; overflow-wrap: anywhere; }
-.sms-source-name strong, .sms-peer-number, .sms-source-label { font-variant-numeric: tabular-nums; }
+.sms-peer-number, .sms-source-label { font-variant-numeric: tabular-nums; }
 .sms-peer-number, .sms-line-copy {
   width: fit-content;
   max-width: 100%;
@@ -671,10 +644,6 @@ button { color: inherit; }
 .sms-peer-number { padding: 0; background: none; color: var(--accent-soft-text); font-size: 12px; text-align: start; }
 .sms-peer-number:hover, .sms-line-copy:hover { text-decoration: underline; }
 .sms-meta { flex-wrap: wrap; overflow-wrap: anywhere; }
-.sms-connection-error { flex-basis: 100%; color: var(--danger-text); }
-.sms-connection .sms-connection-heading { order: 2; margin-inline-start: auto; }
-.sms-connection-heading strong { color: var(--text-primary); }
-.sms-connection p { margin: 0; }
 .contact-panel {
   position: absolute;
   z-index: 5;
@@ -1280,6 +1249,7 @@ button { color: inherit; }
 .status-pill.fault { color: var(--danger-text); background: var(--danger-bg); }
 .instance-seen { display: flex; align-items: center; gap: 6px; margin: 0; padding: 0 16px 12px; color: var(--text-tertiary); font-size: 12px; }
 .instance-seen time { color: var(--text-secondary); }
+.instance-error { margin: 0; padding: 0 16px 12px; color: var(--danger-text); font-size: 12px; }
 .instance-card dl {
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr);
@@ -1395,12 +1365,11 @@ button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px sol
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 
-.new-sms-form { display: grid; gap: 8px; margin: 10px 0; }
+.new-sms-form { display: grid; gap: 8px; margin: 0 0 10px; }
 .new-sms-form label { display: grid; gap: 4px; }
 .new-sms-form select, .new-sms-form input { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; font: inherit; }
 .new-sms-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
-.sms-connection-heading { flex-wrap: wrap; }
 
 .sms-sender { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 6px; font-size: 12px; line-height: 1.5; }
 .sms-sender span { opacity: .8; }

@@ -301,7 +301,6 @@ function inConversationScope(item: Conversation) {
 const scopedConversations = computed(() => snapshot.value.conversations.filter(inConversationScope))
 const smsConnectors = computed(() => snapshot.value.connectors.filter((item) => conversationViewFor(item.kind) === 'sms'))
 const smsSource = computed(() => smsConnectors.value.find((item) => item.id === smsSourceId.value))
-const smsReachable = computed(() => smsConnectors.value.some((item) => item.state === 'online' || item.state === 'busy'))
 const smsSendConnectors = computed(() => smsConnectors.value.filter((item) =>
   (!smsSourceId.value || item.id === smsSourceId.value) && item.kind === 'sms'
   && item.capabilities.includes('send_text') && item.capabilities.includes('start_sms'),
@@ -2028,10 +2027,6 @@ async function linkMailContact(conversationId: string, contactId: string, name: 
   }
 }
 
-function gatewayStatus(connector: Connector) {
-  if (connector.agentAccess === 'none') return '网关未接入'
-  return { deny: '网关只读', approval: '网关发送需批准', allow: '网关可发送' }[connector.providerSend]
-}
 
 function sourceName(connector: Connector) {
   if (connector.phoneNumber) return `${connector.displayName} · ${connector.phoneNumber}`
@@ -3641,6 +3636,12 @@ onUnmounted(() => {
           @click="markAllRead"
         >全部已读</FluentButton>
         <FluentButton
+          v-if="activeView === 'sms' && smsSendConnectors.length"
+          class="quiet-button"
+          type="button"
+          @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen"
+        >新建短信</FluentButton>
+        <FluentButton
           class="quiet-button refresh-button"
           :class="{ spinning: manualRefreshing }"
           type="button"
@@ -3682,44 +3683,21 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <aside v-if="activeView === 'sms' && !loading" class="sms-connection" aria-label="短信接入">
-          <div class="sms-connection-heading">
-            <button v-if="smsSendConnectors.length" type="button" class="header-text-button" @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen">新建短信</button>
-            <button type="button" class="header-text-button" @click="showConnectorManagement">接入管理</button>
+        <form v-if="activeView === 'sms' && newSmsOpen" class="new-sms-form" @submit.prevent="openNewSms">
+          <label>发送线路
+            <select v-model="newSmsConnector" required>
+              <option value="" disabled>选择线路</option>
+              <option v-for="connector in smsSendConnectors" :key="connector.id" :value="connector.id">{{ sourceName(connector) }}</option>
+            </select>
+          </label>
+          <label>电话号码
+            <input v-model="newSmsNumber" type="tel" autocomplete="off" placeholder="输入电话号码" required>
+          </label>
+          <div class="new-sms-actions">
+            <button type="button" class="panel-button" @click="newSmsOpen = false">取消</button>
+            <button type="submit" class="panel-button primary" :disabled="newSmsBusy">打开会话</button>
           </div>
-          <form v-if="newSmsOpen" class="new-sms-form" @submit.prevent="openNewSms">
-            <label>发送线路
-              <select v-model="newSmsConnector" required>
-                <option value="" disabled>选择线路</option>
-                <option v-for="connector in smsSendConnectors" :key="connector.id" :value="connector.id">{{ sourceName(connector) }}</option>
-              </select>
-            </label>
-            <label>电话号码
-              <input v-model="newSmsNumber" type="tel" autocomplete="off" placeholder="输入电话号码" required>
-            </label>
-            <div class="new-sms-actions">
-              <button type="button" class="panel-button" @click="newSmsOpen = false">取消</button>
-              <button type="submit" class="panel-button primary" :disabled="newSmsBusy">打开会话</button>
-            </div>
-          </form>
-          <p v-if="!smsConnectors.length">还没有接入短信线路。请在手机或 Mac 上启动短信同步。</p>
-          <template v-else>
-            <div class="sms-source-list" role="group" aria-label="按收信线路筛选">
-              <div v-for="connector in smsConnectors" :key="connector.id" class="sms-source-row">
-                <button type="button" class="sms-source" :aria-pressed="smsSourceId === connector.id"
-                  @click="smsSourceId === connector.id ? selectFilter('all') : selectFilter('sms', connector.id)">
-                  <span class="presence-dot" :class="connector.state" :title="`${statusLabel(connector.state)} · ${gatewayStatus(connector)}`" />
-                  <span class="sms-source-name">{{ connector.phoneNumber ? connector.displayName : sourceName(connector) }}</span>
-                  <span class="sr-only">，{{ statusLabel(connector.state) }}，{{ gatewayStatus(connector) }}</span>
-                  <small v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="sms-connection-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</small>
-                </button>
-                <button v-if="connector.phoneNumber" type="button" class="header-text-button sms-copy"
-                  dir="ltr" :aria-label="`复制 ${sourceName(connector)} 号码 ${connector.phoneNumber}`" title="复制号码" @click="copyNumber(connector.phoneNumber)">{{ connector.phoneNumber }}</button>
-              </div>
-            </div>
-            <p v-if="!smsReachable">可以查看已同步的消息。请检查手机或 Mac 的网络和短信同步状态。</p>
-          </template>
-        </aside>
+        </form>
         <details v-if="visibleSuggestions.length && !conversationListPath.length" class="contact-suggestions">
           <summary>可能是同一人 <span class="suggestion-count">{{ visibleSuggestions.length }}</span></summary>
           <ul>
@@ -4574,6 +4552,7 @@ onUnmounted(() => {
               <span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}
             </span>
           </header>
+          <p v-if="connector.statusError && SMS_CONNECTION_ERRORS[connector.statusError]" class="instance-error">{{ SMS_CONNECTION_ERRORS[connector.statusError] }}</p>
           <p v-if="connector.lastSeenAt" class="instance-seen">
             <AppIcon :name="statusIcon(connector.state)" :size="14" />
             最近活动
