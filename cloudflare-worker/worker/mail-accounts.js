@@ -6,7 +6,7 @@ const LABELS = { gmail: "Gmail", outlook: "Outlook" };
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 // The minute cron polls once a minute; a little under a minute keeps every tick due.
-const SYNC_INTERVAL = 50_000;
+const SYNC_INTERVAL = 300_000;
 const LEASE_DURATION = 6 * 60_000;
 const SYNC_BUDGET = 3 * 60_000;
 const PUSH_RETRY = 60 * 60_000;
