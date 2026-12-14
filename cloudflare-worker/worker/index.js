@@ -1969,8 +1969,6 @@ async function ingestGroupTextBackups(request, env) {
       .bind(connectorId, retentionCutoff).run();
   }
   await reconcileConnectorSummaries(env, connectorId, stamp);
-  await audit(env, `connector:${connectorId}`, "group_text_backup_ingested", connectorId,
-    { received: body.messages.length, inserted, retentionDays: 30 });
   if (inserted) await signalOwner(env);
   return json({ ok: true, received: body.messages.length, inserted, normalizedInserted, retentionDays: 30 });
 }
