@@ -1,6 +1,6 @@
 import PostalMime from "postal-mime";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { liveSignals, openCommandSignal, openOwnerSignal, signalAbort, signalCommand, signalOwner } from "./command-signal.js";
+import { liveSignals, openCommandSignal, openOwnerSignal, signalAbort, signalCommand, signalGroups, signalOwner, viewGroup } from "./command-signal.js";
 import { evaluateMessageFilter, normalizeFilterSettings, parseFilterSettings } from "./message-filter.js";
 import { normalizeContactName, suggestContactMatches } from "./contacts.js";
 import { conversationFiles, groupSpace } from "./conversation-files.js";
@@ -494,7 +494,11 @@ async function registerConnector(request, env) {
   ));
   await env.DB.batch(registrationStatements);
   await audit(env, `connector:${id}`, "connector_registered", id, { kind, accountLabel: kind === "sms" ? undefined : accountLabel, capabilities });
-  return json({ ok: true, connectorId: id, capabilities }, 201);
+  const settings = kind === "qq" || kind === "wechat"
+    ? await env.DB.prepare("SELECT filter_settings_json FROM connector_instances WHERE id = ?").bind(id).first()
+    : null;
+  return json({ ok: true, connectorId: id, capabilities,
+    ...(settings ? { alwaysQuiet: parseFilterSettings(settings.filter_settings_json).alwaysQuiet } : {}) }, 201);
 }
 
 async function heartbeatConnector(request, env) {
@@ -510,7 +514,7 @@ async function heartbeatConnector(request, env) {
   }
   const stamp = now();
   const previous = await env.DB.prepare(
-    "SELECT json_extract(configuration_json, '$.error') AS error, display_name, kind FROM connector_instances WHERE id = ?",
+    "SELECT json_extract(configuration_json, '$.error') AS error, display_name, kind, filter_settings_json FROM connector_instances WHERE id = ?",
   ).bind(connectorId).first();
   const result = await env.DB.prepare(`
     UPDATE connector_instances SET state = ?, last_seen_at = ?, configuration_json = ?, updated_at = ?
@@ -522,7 +526,9 @@ async function heartbeatConnector(request, env) {
     await deliverPush(env, { view: "chat", title: `${name} 需要重新登录`.slice(0, 100),
       body: "客户端停在登录页，需要扫码或在手机上确认。", tag: `sign-in:${connectorId}` });
   }
-  return json({ ok: true, observedAt: stamp });
+  return json({ ok: true, observedAt: stamp,
+    ...(previous?.kind === "qq" || previous?.kind === "wechat"
+      ? { alwaysQuiet: parseFilterSettings(previous.filter_settings_json).alwaysQuiet } : {}) });
 }
 
 const ACTIVITY_KINDS = new Set(["send", "recall", "pat", "fetch"]);
@@ -817,6 +823,8 @@ async function upsertConversationProfile(request, env, ctx, conversationExternal
         WHERE p.connector_id = ? AND p.conversation_external_id = ?) AS is_pinned,
       (SELECT p.is_muted FROM conversation_profiles p
         WHERE p.connector_id = ? AND p.conversation_external_id = ?) AS is_muted,
+      (SELECT p.native_unread_count FROM conversation_profiles p
+        WHERE p.connector_id = ?1 AND p.conversation_external_id = ?2) AS native_unread_count,
       COALESCE(
         (SELECT CASE WHEN json_valid(m.metadata_json)
           THEN json_extract(m.metadata_json, '$.conversationType') END
@@ -1014,6 +1022,11 @@ async function upsertConversationProfile(request, env, ctx, conversationExternal
     console.error(JSON.stringify({ event: "audit_write_failed", action: "conversation_profile_updated",
       message: error instanceof Error ? error.message : String(error) }));
   }
+  const quiet = isMuted || parseFilterSettings(connector.filter_settings_json).alwaysQuiet;
+  const summaryChanged = Boolean(previous?.is_muted) !== isMuted || Boolean(previous?.is_pinned) !== isPinned
+    || previous?.placement !== placement || (!quiet && suppliedUnreadCount !== null
+      && (previous?.native_unread_count ?? 0) > suppliedUnreadCount);
+  if (summaryChanged) await signalOwner(env);
   return json({ ok: true, connectorId, conversationExternalId, avatar: Boolean(avatar),
     channelLabel, conversationType, placement, pinned: isPinned, muted: isMuted }, 201);
 }
@@ -1170,7 +1183,14 @@ export function semanticCardBody(value) {
   return /^\[(?:转账|拍一拍|卡片)\](?:\s|$)/u.test(String(value || ""));
 }
 
-async function reconcileConnectorSummaries(env, connectorId, stamp) {
+async function reconcileConnectorSummaries(env, connectorId, stamp, conversations) {
+  const ids = conversations && [...new Set(conversations)];
+  if (ids?.length === 0) return;
+  if (ids?.length > 98) {
+    await reconcileConnectorSummaries(env, connectorId, stamp, ids.slice(0, 98));
+    return reconcileConnectorSummaries(env, connectorId, stamp, ids.slice(98));
+  }
+  const scope = ids ? ` AND c.external_id IN (${ids.map(() => "?").join(",")})` : "";
   await env.DB.prepare(`
     UPDATE conversations SET last_message_preview = n.preview, last_message_at = n.at, updated_at = ?
     FROM (
@@ -1185,12 +1205,12 @@ async function reconcileConnectorSummaries(env, connectorId, stamp) {
       LEFT JOIN messages l ON l.id = (
         SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered'
         ORDER BY m.occurred_at DESC, m.created_at DESC LIMIT 1)
-      WHERE c.connector_id = ?
+      WHERE c.connector_id = ?${scope}
         AND (EXISTS (SELECT 1 FROM messages x WHERE x.conversation_id = c.id) OR p.connector_id IS NOT NULL)
     ) AS n
     WHERE conversations.id = n.id
       AND (conversations.last_message_preview IS NOT n.preview OR conversations.last_message_at IS NOT n.at)
-  `).bind(stamp, connectorId).run();
+  `).bind(stamp, connectorId, ...(ids || [])).run();
 }
 
 async function reconcileConversationUnread(env, conversationId) {
@@ -1591,7 +1611,8 @@ async function ingestEvents(request, env, ctx) {
     if (freshlyStored && !event.isSelf && !messageFiltered) notifyIds.push(canonicalMessageId);
   }
   if (notifyIds.length) runInBackground(ctx, notifyInbound(env, notifyIds));
-  await reconcileConnectorSummaries(env, connectorId, stamp);
+  await reconcileConnectorSummaries(env, connectorId, stamp,
+    body.messages.map((item) => String(item.conversationExternalId).slice(0, 500)));
   await audit(env, `connector:${connectorId}`, "messages_ingested", connectorId,
     { received: body.messages.length, inserted, upgraded, promoted, suppressed });
   if (inserted || upgraded || promoted) await signalOwner(env);
@@ -1686,6 +1707,8 @@ async function ingestGroupTextBackups(request, env) {
   const results = statements.length ? await env.DB.batch(statements) : [];
   const inserted = results.reduce((total, result) => total + count(result.meta?.changes), 0);
   const canonical = [];
+  const changedGroups = new Set();
+  let mainChanged = false;
   for (const entry of normalized) {
     const externalId = String(entry.item.externalId).slice(0, 300);
     const expectedConversationExternalId = String(entry.item.conversationExternalId).slice(0, 500);
@@ -1772,7 +1795,9 @@ async function ingestGroupTextBackups(request, env) {
     const senderName = typeof item.senderName === "string" ? item.senderName.trim().slice(0, 200) : "";
     const conversationExternalId = String(item.conversationExternalId).slice(0, 500);
     let conversation = await env.DB.prepare(`
-      SELECT id FROM conversations WHERE connector_id = ? AND external_id = ?
+      SELECT c.id, p.is_muted FROM conversations c
+      LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+      WHERE c.connector_id = ? AND c.external_id = ?
     `).bind(connectorId, conversationExternalId).first();
     let requestCreatedConversationId = null;
     if (!conversation) {
@@ -1807,8 +1832,13 @@ async function ingestGroupTextBackups(request, env) {
         context: [], attachments: attachmentMetadata, ...(replyPreview ? { reply: replyPreview } : {}),
         ...(filterVerdict ? { filter: filterVerdict } : {}) }),
       occurredAt, stamp).run();
-    if (count(result.meta?.changes)) normalizedInserted += 1;
-    else {
+    if (count(result.meta?.changes)) {
+      normalizedInserted += 1;
+      if (!rowFiltered) {
+        if (filterSettings.alwaysQuiet || conversation.is_muted) changedGroups.add(conversationExternalId);
+        else mainChanged = true;
+      }
+    } else {
       const existing = await env.DB.prepare(`
         SELECT id, conversation_id, direction, sender_id, sender_name, occurred_at, body, metadata_json, queue_class
         FROM messages WHERE connector_id = ? AND external_id = ?
@@ -1968,8 +1998,12 @@ async function ingestGroupTextBackups(request, env) {
     await env.DB.prepare("DELETE FROM group_text_backups WHERE connector_id = ? AND received_at < ?")
       .bind(connectorId, retentionCutoff).run();
   }
-  await reconcileConnectorSummaries(env, connectorId, stamp);
-  if (inserted) await signalOwner(env);
+  await reconcileConnectorSummaries(env, connectorId, stamp,
+    expired ? undefined : normalized.map(({ item }) => String(item.conversationExternalId).slice(0, 500)));
+  if (body.history !== true) {
+    if (mainChanged) await signalOwner(env);
+    else if (changedGroups.size) await signalGroups(env, connectorId, [...changedGroups]);
+  }
   return json({ ok: true, received: body.messages.length, inserted, normalizedInserted, retentionDays: 30 });
 }
 
@@ -2391,7 +2425,7 @@ function lineError(row) {
   return LINE_ERRORS.has(error) ? error : undefined;
 }
 
-async function readInbox(env, selectedConversationId, selectedContactId, channel, connectorId = "") {
+async function readInbox(env, selectedConversationId, selectedContactId, channel, connectorId = "", viewHeader = "") {
   const source = smsConnectorScope(channel, connectorId);
   const connectorsResult = await env.DB.prepare(`
     SELECT * FROM connector_instances ORDER BY kind, display_name
@@ -2496,6 +2530,7 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
   }
   const selectedConversation = conversations.find((item) => item.id === selected);
   let members = [];
+  let groupView;
   if (selectedConversation?.conversationType === "group" &&
       (selectedConversation.connectorKind === "qq" || selectedConversation.connectorKind === "wechat")) {
     const memberRows = await env.DB.prepare(`
@@ -2513,10 +2548,14 @@ async function readInbox(env, selectedConversationId, selectedContactId, channel
       LIMIT 200
     `).bind(selected).all();
     members = (memberRows.results || []).map((row) => row.sender_name);
+    if (viewHeader && !selectedContactId && selectedConversationId === selected) {
+      const row = visible.find((item) => item.id === selected);
+      groupView = await viewGroup(env, viewHeader, row.connector_id, row.id, row.external_id);
+    }
   }
   const filteredTotal = await env.DB.prepare("SELECT COUNT(*) AS total FROM messages WHERE queue_class = 'filtered'").first();
   return { connectors, conversations, contacts, messages, hasMoreMessages, timelineRevision, members, selectedConversationId: selected,
-    filteredCount: count(filteredTotal?.total) };
+    filteredCount: count(filteredTotal?.total), ...(groupView ? { groupView } : {}) };
 }
 
 async function readFilteredMessages(env) {
@@ -2574,9 +2613,10 @@ async function releaseFilteredMessage(env, identity, messageId, allowlist) {
     }
   }
   await env.DB.batch(statements);
-  await reconcileConnectorSummaries(env, row.connector_id, stamp);
+  await reconcileConnectorSummaries(env, row.connector_id, stamp, [row.conversation_external_id]);
   await reconcileConversationUnread(env, row.conversation_id);
   await audit(env, identity.id, "filtered_message_restored", messageId, { allowlisted });
+  await signalOwner(env);
   return { ok: true, messageId, allowlisted };
 }
 
@@ -2597,6 +2637,7 @@ async function updateConnectorSettings(request, env, identity, connectorId) {
     UPDATE connector_instances SET agent_access = ?, provider_send = ?, filter_settings_json = ?, updated_at = ? WHERE id = ?
   `).bind(agentAccess, providerSend, JSON.stringify(filter), now(), connectorId).run();
   await audit(env, identity.id, "connector_settings_updated", connectorId, { agentAccess, providerSend, filter });
+  await signalOwner(env);
   return json({ ok: true, connectorId, agentAccess, providerSend, filter });
 }
 
@@ -5504,7 +5545,10 @@ export default {
         return await downloadSenderAvatar(request, env, senderAvatarDownload[1], senderAvatarDownload[2]);
       }
       if (url.pathname === "/api/inbox" && request.method === "GET") {
-        const inbox = await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"), url.searchParams.get("channel"), url.searchParams.get("connectorId"));
+        const view = request.headers.get("x-group-view") || "";
+        if (view && request.headers.has("origin") && !sameOrigin(request)) return fail("cross_origin_denied", 403);
+        const inbox = await readInbox(env, url.searchParams.get("conversationId"), url.searchParams.get("contactId"),
+          url.searchParams.get("channel"), url.searchParams.get("connectorId"), view);
         return json({ ok: true, deploymentId: env.CF_VERSION_METADATA?.id, ...inbox });
       }
       if (url.pathname === "/api/terminal" && request.method === "GET") return json(await readTerminal(env, url.searchParams));

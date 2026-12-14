@@ -13,6 +13,7 @@ import MessageSearch from './MessageSearch.vue'
 import ConversationFiles from './ConversationFiles.vue'
 import type { IconName } from './icons'
 import { createInboxReadGate, createInboxRefreshLoop } from './inbox-refresh.mjs'
+import { groupViewHeader, leaveGroupView, subscribeGroupView, type GroupHistoryPhase, type GroupViewEvent } from './live-signal.mjs'
 import type { MessageTarget as TerminalRoute, MessageView as TerminalView } from './navigation'
 import {
   clearPendingSendRequestKey,
@@ -53,6 +54,9 @@ import { splitQqFaces, type QqFaceTable } from './qq-faces.mjs'
 import { parseMessageBody, previewText, type CardKind, type MediaKind, type MoneyKind } from './rich-body.mjs'
 
 type ConversationView = 'chat' | 'sms'
+const INBOX_RECHECK_MS = 300_000
+// Piggyback renewals before a later reconciliation could outlast the seven-minute lease.
+const GROUP_VIEW_RENEW_MS = 100_000
 const props = defineProps<{
   target: TerminalRoute
   active: boolean
@@ -225,6 +229,7 @@ type Snapshot = {
   messages: Message[]
   hasMoreMessages: boolean
   timelineRevision?: string
+  groupView?: 'offline' | 'loading' | 'active'
   members: string[]
   selectedConversationId: string | null
   filteredCount: number
@@ -387,6 +392,65 @@ const AVATAR_RETRY_MAX_MS = 60_000
 const selectedConversation = computed(() =>
   scopedConversations.value.find((item) => item.id === selectedId.value) ?? null,
 )
+const selectedGroupId = computed(() => {
+  if (!props.active || !mobileThread.value || overlayPane.value || nativeViewActive.value || searchOpen.value
+    || conversationFilesOpen.value || activeView.value !== 'chat' || selectedContactId.value) return ''
+  const conversation = selectedConversation.value
+  if (!conversation) return selectedId.value
+  return conversation.conversationType === 'group' && (conversation.connectorKind === 'qq' || conversation.connectorKind === 'wechat') ? conversation.id : ''
+})
+const groupViewer = ref<string | null>(null)
+const groupHistoryPhase = ref<GroupHistoryPhase | null>(null)
+const groupHistoryNotice = computed(() => groupViewer.value ? groupHistoryPhase.value : 'offline')
+const showGroupHistoryNotice = computed(() => Boolean(selectedGroupId.value && groupHistoryNotice.value && groupHistoryNotice.value !== 'ready'))
+let groupRequest: { id: string, at: number, pending: boolean } | undefined
+let groupHistoryVersion = 0
+let inboxRefreshPending = false
+let groupOlderRequested = false
+let groupOlderReady = false
+let stopGroupEvents: (() => void) | undefined
+
+function closeGroupHistory() {
+  leaveGroupView()
+  groupRequest = undefined
+  groupOlderRequested = groupOlderReady = false
+  groupHistoryPhase.value = null
+  groupHistoryVersion++
+}
+
+function wakeInbox() {
+  if (!refreshAllowed()) return
+  if (inboxReads.isBusy()) inboxRefreshPending = true
+  else refreshLoop?.wake()
+}
+
+function onGroupViewEvent(event: GroupViewEvent) {
+  if (event.t === 'viewer') {
+    if (groupViewer.value === event.id) return
+    groupViewer.value = event.id
+    groupRequest = undefined
+    groupOlderRequested = groupOlderReady = false
+    groupHistoryPhase.value = null
+    groupHistoryVersion++
+    if (event.id && selectedGroupId.value) wakeInbox()
+  } else if (event.id === groupRequest?.id && event.id === selectedGroupId.value && refreshAllowed()) {
+    groupHistoryVersion++
+    groupHistoryPhase.value = event.phase
+    if (event.phase === 'ready' || event.phase === 'more') {
+      if (groupOlderRequested) groupOlderReady = true
+      groupOlderRequested = false
+    }
+  }
+}
+
+async function loadGroupHistory(action: 'open' | 'older') {
+  const id = selectedGroupId.value
+  if (!id || !groupViewer.value || !refreshAllowed()) return
+  try {
+    await load(id, true, false, action)
+  } catch { /* The inbox request sets the status for the active group. */ }
+}
+
 const qqGroupFilesAvailable = computed(() => selectedConversation.value?.connectorKind === 'qq'
   && selectedConversation.value.conversationType === 'group')
 const selectedConversationConnector = computed(() =>
@@ -1238,6 +1302,10 @@ function sameInbox(left: Snapshot, right: Snapshot) {
 }
 
 function cancelInboxRead() {
+  if (groupRequest?.pending) {
+    groupRequest = undefined
+    groupHistoryPhase.value = null
+  }
   if (inboxTimeout !== undefined) window.clearTimeout(inboxTimeout)
   inboxTimeout = undefined
   inboxReads.cancel()
@@ -1258,7 +1326,7 @@ function markSelectedRead(body: Snapshot) {
     })
 }
 
-async function load(conversationId = selectedId.value, silent = false, forceScrollToBottom = false) {
+async function load(conversationId = selectedId.value, silent = false, forceScrollToBottom = false, groupAction?: 'open' | 'older') {
   if (!refreshAllowed()) {
     if (!silent) detailLoading.value = false
     loading.value = false
@@ -1278,9 +1346,34 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
   if (!unscopedConversationId || unscopedConversationId !== conversationId) query.set('channel', conversationView.value)
   if (selectedContactId.value) query.set('contactId', selectedContactId.value)
   if (smsSourceId.value) query.set('connectorId', smsSourceId.value)
+  const viewingGroup = Boolean(conversationId && conversationId === selectedGroupId.value)
+  const previousGroup = groupRequest
+  const renewingGroup = previousGroup?.id === conversationId
+  const now = Date.now()
+  const renewalDue = previousGroup && now - previousGroup.at >= GROUP_VIEW_RENEW_MS
+  const action = groupAction ?? (!renewingGroup ? 'open' : renewalDue ? 'renew' : undefined)
+  const viewHeader = viewingGroup && action ? groupViewHeader(action) : undefined
+  const historyVersion = groupHistoryVersion
+  const olderGroupReady = viewingGroup && !groupAction && (groupOlderReady || groupOlderRequested)
+  const viewRequest = viewHeader ? { id: conversationId, at: now, pending: true } : undefined
+  if (viewRequest) {
+    if (action === 'older') groupOlderRequested = true
+    else if (action === 'open') groupOlderRequested = false
+    if (action !== 'renew') groupHistoryPhase.value = 'loading'
+    groupRequest = viewRequest
+  }
   try {
-    const body = await api<Snapshot & { deploymentId?: string }>(`/api/inbox?${query}`, { signal: request.controller.signal })
+    const body = await api<Snapshot & { deploymentId?: string }>(`/api/inbox?${query}`, {
+      signal: request.controller.signal,
+      ...(viewHeader ? { headers: { 'X-Group-View': viewHeader } } : {}),
+    })
+    if (viewRequest) viewRequest.pending = false
     if (!inboxReads.isCurrent(request, selectedId.value)) return
+    if (viewHeader && historyVersion === groupHistoryVersion && conversationId === selectedGroupId.value) {
+      if (!body.groupView || body.groupView === 'offline') groupHistoryPhase.value = 'offline'
+      else if (body.groupView === 'active' && groupHistoryPhase.value === 'loading') groupHistoryPhase.value = 'ready'
+      else if (body.groupView === 'loading') groupHistoryPhase.value = 'loading'
+    }
     deploymentId ??= body.deploymentId
     if (body.deploymentId && body.deploymentId !== deploymentId) refreshReason.value = '刷新到新版'
     let reloadConversationId = ''
@@ -1365,10 +1458,10 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     if (historicalThread.value && (selectionChanged || threadScopeKey !== scopeKey)) clearThreadLocation()
     if (historicalThread.value) {
       body.messages = priorMessages
-      body.hasMoreMessages = snapshot.value.hasMoreMessages
+      body.hasMoreMessages = snapshot.value.hasMoreMessages || (olderGroupReady && body.hasMoreMessages)
     } else if (overlap > 0) {
       body.messages = [...priorMessages.slice(0, overlap), ...body.messages]
-      body.hasMoreMessages = snapshot.value.hasMoreMessages
+      body.hasMoreMessages = snapshot.value.hasMoreMessages || (olderGroupReady && body.hasMoreMessages)
     } else if (threadScopeKey !== scopeKey || priorMessages[0]?.id !== body.messages[0]?.id) {
       resetHistory()
     }
@@ -1383,6 +1476,10 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       const pending = new Map(acceptedMessages.value)
       for (const message of body.messages) pending.delete(message.id)
       acceptedMessages.value = pending
+    }
+    if (olderGroupReady) {
+      groupOlderReady = false
+      if (body.hasMoreMessages) resumeHistoryPrefetch()
     }
     advanceAvatarRetries(body.conversations, body.messages)
     if (!overlayPane.value && !nativeViewActive.value && !reloadConversationId && !historicalThread.value) markSelectedRead(body)
@@ -1408,9 +1505,13 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
     }
     if (!historyPrefetchReady) resumeHistoryPrefetch()
   } catch (error) {
+    if (action === 'renew' && viewRequest && groupRequest === viewRequest) groupRequest = previousGroup
+    if (viewHeader && historyVersion === groupHistoryVersion && inboxReads.isCurrent(request, selectedId.value)
+      && !(error instanceof DOMException && error.name === 'AbortError' && !timedOut)) groupHistoryPhase.value = 'error'
     if (timedOut) throw new Error('加载超时，请稍后重试')
     throw error
   } finally {
+    if (viewRequest) viewRequest.pending = false
     const ownsRequest = inboxReads.isCurrent(request, request.conversationId)
     if (ownsRequest) {
       if (inboxTimeout !== undefined) window.clearTimeout(inboxTimeout)
@@ -1419,6 +1520,10 @@ async function load(conversationId = selectedId.value, silent = false, forceScro
       returningToLatest = false
       loading.value = false
       detailLoading.value = false
+      if (inboxRefreshPending) {
+        inboxRefreshPending = false
+        wakeInbox()
+      }
     }
   }
 }
@@ -3389,8 +3494,13 @@ watch(() => props.active, () => {
   }
   onVisibilityChange()
 }, { flush: 'post' })
-watch(() => props.revision, () => {
-  if (refreshAllowed()) refreshLoop?.wake()
+watch(selectedGroupId, (id) => {
+  closeGroupHistory()
+  if (id && groupViewer.value) wakeInbox()
+}, { flush: 'sync' })
+watch(() => props.revision, wakeInbox)
+watch(() => props.connected, (connected) => {
+  if (!connected) wakeInbox()
 })
 
 function refreshAllowed() {
@@ -3405,13 +3515,12 @@ function onPageShow() {
 function onVisibilityChange() {
   nowTick.value = Date.now()
   if (refreshAllowed()) refreshLoop?.start(true)
-  else {
-    refreshLoop?.stop()
-    cancelInboxRead()
-  }
+  else onOffline()
 }
 
 function onOffline() {
+  inboxRefreshPending = false
+  closeGroupHistory()
   refreshLoop?.stop()
   cancelInboxRead()
 }
@@ -3451,7 +3560,6 @@ onMounted(() => {
     if (table && typeof table === 'object') qqFaceTable.value = table
   }, () => {})
   let firstLoad = true
-  // With the live socket open, changes arrive as wake-ups; the slow poll only refreshes connector presence.
   refreshLoop = createInboxRefreshLoop(async () => {
     if (!displayed() || inboxReads.isBusy()) return
     try {
@@ -3464,8 +3572,9 @@ onMounted(() => {
       }
       throw error
     }
-  }, refreshAllowed, window, () => props.connected ? 60_000 : 5_000)
+  }, refreshAllowed, window, () => props.connected ? INBOX_RECHECK_MS : 5_000)
   refreshLoop.start(true)
+  stopGroupEvents = subscribeGroupView(onGroupViewEvent)
   clockTimer = window.setInterval(() => { nowTick.value = Date.now() }, 60_000)
   window.addEventListener('pageshow', onPageShow)
   document.addEventListener('pointerdown', onStickerPointer)
@@ -3491,8 +3600,8 @@ onUnmounted(() => {
   document.removeEventListener('pointerdown', onMenuPointer)
   document.removeEventListener('keydown', onMenuKeydown)
   cancelAvatarPress()
-  refreshLoop?.stop()
-  cancelInboxRead()
+  stopGroupEvents?.()
+  onOffline()
   if (clockTimer) window.clearInterval(clockTimer)
   window.removeEventListener('pageshow', onPageShow)
   window.removeEventListener('pagehide', onOffline)
@@ -3961,7 +4070,17 @@ onUnmounted(() => {
           </template>
         </section>
 
-        <div class="thread-viewport" :class="{ 'has-timeline': snapshot.messages.length }">
+        <div class="thread-viewport" :class="{ 'has-timeline': snapshot.messages.length, 'has-group-history': showGroupHistoryNotice }">
+          <div v-if="showGroupHistoryNotice" class="group-history-status" role="status">
+            <span v-if="groupHistoryNotice === 'loading'">正在同步本机群聊记录…</span>
+            <button v-else-if="groupHistoryNotice === 'more'" type="button" class="panel-button" @click="loadGroupHistory('older')">加载更早的本机消息</button>
+            <template v-else>
+              <span v-if="groupHistoryNotice === 'error'">同步失败，当前显示已保存的记录。</span>
+              <span v-else-if="groupViewer">设备无法补拉，当前显示已保存的记录。</span>
+              <span v-else>补拉需要实时连接，当前显示已保存的记录。</span>
+              <button v-if="groupViewer" type="button" class="panel-button" @click="loadGroupHistory('open')">重试</button>
+            </template>
+          </div>
           <div ref="messageScrollEl" class="message-scroll" role="log" aria-label="消息记录" :aria-busy="detailLoading"
             @wheel.passive="takeOverReading" @touchstart.passive="takeOverReading"
             @pointerdown="takeOverReading" @keydown="takeOverReading">

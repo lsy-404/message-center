@@ -560,6 +560,18 @@ button { color: inherit; }
   grid-template-columns: minmax(0, 1fr) var(--rail-width);
   grid-template-rows: minmax(0, 1fr);
 }
+.thread-viewport.has-group-history { grid-template-rows: auto minmax(0, 1fr); }
+.group-history-status {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
 .thread-viewport.has-timeline { --rail-width: 178px; }
 @container messages (max-width: 960px) {
   .thread-viewport.has-timeline { --rail-width: 32px; }
