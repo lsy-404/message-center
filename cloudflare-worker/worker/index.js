@@ -2265,10 +2265,11 @@ async function readTerminal(env, params) {
       LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
       WHERE k.kind != 'email' AND COALESCE(p.is_muted, 0) = 0
         AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).all(),
-    env.DB.prepare(`SELECT COUNT(*) AS total FROM messages m
-      JOIN conversations c ON c.id = m.conversation_id JOIN connector_instances k ON k.id = m.connector_id
+    // The unary plus keeps the planner from scanning every immediate message instead of the email connectors' own.
+    env.DB.prepare(`SELECT COUNT(*) AS total FROM connector_instances k CROSS JOIN messages m ON m.connector_id = k.id
+      JOIN conversations c ON c.id = m.conversation_id
       LEFT JOIN conversation_profiles p ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
-      WHERE k.kind = 'email' AND m.direction = 'inbound' AND m.queue_class = 'immediate'
+      WHERE k.kind = 'email' AND m.direction = 'inbound' AND +m.queue_class = 'immediate'
         AND m.mail_read = 0 AND m.mail_box IS NULL AND ${firstMailCopy("m", "inbox")} AND COALESCE(p.is_muted, 0) = 0
         AND COALESCE(json_extract(k.filter_settings_json, '$.alwaysQuiet'), 0) != 1`).first(),
     countsOnly ? null : liveSignals(env),
