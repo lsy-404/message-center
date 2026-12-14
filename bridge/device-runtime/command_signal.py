@@ -33,7 +33,7 @@ class CommandSignal(threading.Thread):
     operation. `connected` is true while the socket is open. `request` carries a JSON API call over the socket and
     returns the Worker's response."""
 
-    def __init__(self, base, connector_id, token, on_signal, on_abort=None, on_space=None):
+    def __init__(self, base, connector_id, token, on_signal, on_abort=None, on_space=None, on_views=None):
         super().__init__(name="command-signal-" + connector_id, daemon=True)
         self.url = urllib.parse.urlsplit(base)
         self.connector_id = connector_id
@@ -41,6 +41,7 @@ class CommandSignal(threading.Thread):
         self.on_signal = on_signal
         self.on_abort = on_abort
         self.on_space = on_space
+        self.on_views = on_views
         self.connected = False
         self.sock = None
         self.send_lock = threading.Lock()
@@ -102,12 +103,14 @@ class CommandSignal(threading.Thread):
             raise SignalClosed("disconnected")
         return result
 
-    def reply_space(self, request_id, result):
+    def send_frame(self, frame):
         with self.cond:
             sock = self.sock
         if sock is not None:
-            frame = {"t": "space-result", "id": request_id, "result": result}
             self.send(sock, 0x1, json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    def reply_space(self, request_id, result):
+        self.send_frame({"t": "space-result", "id": request_id, "result": result})
 
     def deliver(self, payload):
         try:
@@ -115,6 +118,9 @@ class CommandSignal(threading.Thread):
         except (UnicodeDecodeError, ValueError):
             return
         if not isinstance(frame, dict):
+            return
+        if frame.get("t") == "views" and self.on_views:
+            self.on_views(self.connector_id, frame.get("groups"), frame.get("pull"), frame.get("older") is True)
             return
         if frame.get("t") == "space" and self.on_space and isinstance(frame.get("id"), str):
             if not self.on_space(self.connector_id, frame):
@@ -138,6 +144,8 @@ class CommandSignal(threading.Thread):
                 sock = self.connect()
                 sock.settimeout(CONNECT_TIMEOUT)
                 self.set_connected(sock)
+                if self.on_views:
+                    self.send_frame({"t": "views-ready"})
                 backoff = 1
                 self.on_signal(self.connector_id)
                 self.listen(sock)
@@ -145,6 +153,8 @@ class CommandSignal(threading.Thread):
                 pass
             finally:
                 self.set_connected(None)
+                if self.on_views:
+                    self.on_views(self.connector_id, {}, None)
                 if sock is not None:
                     try:
                         sock.close()

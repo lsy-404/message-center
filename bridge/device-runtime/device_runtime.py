@@ -140,6 +140,15 @@ def open_database(path):
         seq INTEGER PRIMARY KEY AUTOINCREMENT, connector_id TEXT NOT NULL, profile TEXT NOT NULL,
         external_id TEXT NOT NULL, body TEXT NOT NULL, size INTEGER NOT NULL,
         UNIQUE(connector_id, external_id));
+      CREATE TABLE IF NOT EXISTS quiet_views(
+        connector_id TEXT NOT NULL, profile TEXT NOT NULL, conversation_id TEXT NOT NULL, latest INTEGER NOT NULL,
+        PRIMARY KEY(connector_id,profile,conversation_id));
+      CREATE TABLE IF NOT EXISTS quiet_messages(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, connector_id TEXT NOT NULL, profile TEXT NOT NULL, conversation_id TEXT NOT NULL,
+        external_id TEXT NOT NULL, body TEXT NOT NULL, saved_at INTEGER NOT NULL,
+        UNIQUE(connector_id, external_id));
+      CREATE INDEX IF NOT EXISTS quiet_group ON quiet_messages(connector_id, profile, conversation_id, seq);
+      CREATE INDEX IF NOT EXISTS quiet_expiry ON quiet_messages(saved_at);
       CREATE TABLE IF NOT EXISTS command_ledger(
         connector_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
         state TEXT NOT NULL,
@@ -360,6 +369,10 @@ class Relay:
         self.heartbeat_last_sent = {item["id"]: float("-inf") for item in self.connectors}
         self.last_command_poll = {item["id"]: float("-inf") for item in self.connectors}
         self.signals = {}
+        self.views = {}
+        self.history_requests = {}
+        self.quiet_accounts = set()
+        self.next_quiet_cleanup = 0
         self.active = None
         self.signalled = set()
         self.space_request = None
@@ -371,9 +384,105 @@ class Relay:
 
     def start_signals(self):
         for connector in self.connectors:
-            signal_thread = CommandSignal(self.base, connector["id"], connector["token"], self.on_signal, self.on_abort, self.on_space)
+            signal_thread = CommandSignal(
+                self.base, connector["id"], connector["token"], self.on_signal, self.on_abort, self.on_space,
+                self.on_views if connector.get("kind") in {"qq", "wechat"} else None)
             self.signals[connector["id"]] = signal_thread
             signal_thread.start()
+
+    def on_views(self, connector_id, groups, pull, older=False):
+        if self.connector_by_id[connector_id]["kind"] not in {"qq", "wechat"} or not isinstance(groups, dict):
+            return
+        now = time.time()
+        active = {key: min(until / 1000, now + 420) for key, until in groups.items()
+                  if isinstance(key, str) and 0 < len(key) <= 500 and type(until) is int and until > now * 1000}
+        with self.signal_lock:
+            self.views[connector_id] = active
+            pending = self.history_requests.setdefault(connector_id, {})
+            for key in list(pending):
+                if key not in active:
+                    del pending[key]
+            if isinstance(pull, str) and pull in active:
+                pending.setdefault(pull, {"older": older, "left": 100, "latest": 0})
+                self.signal_wake.set()
+
+    def viewed_groups(self, connector_id):
+        now = time.time()
+        with self.signal_lock:
+            return {key for key, until in self.views.get(connector_id, {}).items() if until > now}
+
+    def history_batch(self, connector_id, group, page):
+        connector = self.connector_by_id[connector_id]
+        scope = connector_id, connector["profile"], group
+        self.select_connector(connector)
+        path = "/api/connectors/group-text-backups"
+        if "after" not in page:
+            cursor = self.db.execute(
+                "SELECT latest FROM quiet_views WHERE connector_id=? AND profile=? AND conversation_id=?", scope
+            ).fetchone()
+            page["after"] = 0 if page["older"] or cursor is None else cursor[0]
+        limit = min(page["left"], MAX_OUTBOX_BATCH_MESSAGES)
+        rows = self.db.execute(
+            "SELECT seq,body FROM quiet_messages WHERE connector_id=? AND profile=? AND conversation_id=? "
+            "AND seq>? ORDER BY seq DESC LIMIT ?", (*scope, page["after"], limit + 1)).fetchall()
+        messages, delivered = [], []
+        payload = {"connectorId": connector_id, "messages": messages, "history": True}
+        for seq, body in rows[:limit]:
+            messages.append(json.loads(body))
+            if len(compact(payload).encode("utf-8")) > MAX_SOCKET_BODY:
+                messages.pop()
+                break
+            delivered.append((seq,))
+        if rows and not messages:
+            raise RuntimeError("event_too_large")
+        if messages:
+            if group not in self.viewed_groups(connector_id):
+                return "offline"
+            messages.reverse()
+            response = self.http_call("POST", path, payload)
+            self._validate_event_ack(path, response, len(messages))
+            page["latest"] = max(page["latest"], rows[0][0])
+            page["left"] -= len(messages)
+        complete = len(rows) == len(messages) or not page["left"]
+        with self.db:
+            self.db.executemany("DELETE FROM quiet_messages WHERE seq=?", delivered)
+            if complete and page["latest"]:
+                self.db.execute(
+                    "INSERT INTO quiet_views(connector_id,profile,conversation_id,latest) VALUES(?,?,?,?) "
+                    "ON CONFLICT(connector_id,profile,conversation_id) DO UPDATE SET latest=max(latest,excluded.latest)",
+                    (*scope, page["latest"]))
+        if not complete:
+            return "loading"
+        more = self.db.execute(
+            "SELECT 1 FROM quiet_messages WHERE connector_id=? AND profile=? AND conversation_id=? LIMIT 1",
+            scope).fetchone()
+        return "more" if more else "ready"
+
+    def pull_history(self):
+        with self.signal_lock:
+            now = time.time()
+            target = next(((key, group, page) for key, requests in self.history_requests.items()
+                           for group, page in requests.items() if self.views[key].get(group, 0) > now), None)
+        if target is None:
+            return
+        connector_id, group, page = target
+        try:
+            phase = self.history_batch(connector_id, group, page)
+        except Exception:
+            phase = "error"
+        with self.signal_lock:
+            pending = self.history_requests[connector_id]
+            if pending.get(group) is not page:
+                return
+            del pending[group]
+            if phase == "loading":
+                pending[group] = page
+            if any(self.history_requests.values()):
+                self.signal_wake.set()
+        if phase not in ("loading", "offline") and group in self.viewed_groups(connector_id):
+            with contextlib.suppress(SignalClosed):
+                self.signals[connector_id].send_frame({"t": "history", "id": group, "phase": phase,
+                                                       "changed": bool(page["latest"])})
 
     def yield_background_reads(self, connector_id):
         if (self.health.get(connector_id)
@@ -526,7 +635,8 @@ class Relay:
             payload = {"connectorId": connector_id, "state": state}
             if error:
                 payload["status"] = {"error": error}
-            self.http_call("POST", "/api/connectors/heartbeat", payload)
+            result = self.http_call("POST", "/api/connectors/heartbeat", payload)
+            self.set_quiet_account(connector_id, result)
         except Exception:
             self.heartbeat_failed(connector_id)
             return False
@@ -735,6 +845,9 @@ class Relay:
                                         "limit": limit, "maxBytes": MAX_SCAN_RESPONSE,
                                         "maxEventBytes": MAX_EVENT, "mediaDirectory": self.media_directory_for(self.connector),
                                         "maxMediaBytes": remaining, "history": bool(history)}
+        viewed = self.viewed_groups(self.connector)
+        if driver in {"qq", "wechat"}:
+            scan_request.update(alwaysQuiet=self.connector in self.quiet_accounts, viewedGroups=sorted(viewed))
         if driver in MESSAGES_SERVICES:
             scan_request["messagesAddress"] = connector["messagesAddress"]
             scan_request["messagesAddressAliases"] = connector.get("messagesAddressAliases", [])
@@ -768,6 +881,9 @@ class Relay:
         messages = result["messages"]
         if len(messages) > limit:
             raise RuntimeError("scan_page_too_large")
+        quiet = set(result.get("quietGroups", [])) if driver in {"qq", "wechat"} else set()
+        deferred = []
+        saved = int(time.time())
         encoded = []
         staged_bytes = 0
         page_ids = {}
@@ -844,12 +960,35 @@ class Relay:
                 if staged_bytes > remaining:
                     raise RuntimeError("media_budget_exceeded")
                 page_ids[message["externalId"]] = body
-                encoded.append((self.connector, profile, str(message["externalId"]), body,
-                                len(raw) + media_size))
+                group = message["conversationExternalId"]
+                if group in quiet and group not in viewed and _event_route(message) == "/api/connectors/group-text-backups":
+                    # Media stays in the client's cache and is fetched by message id when opened.
+                    message.pop("attachments", None)
+                    deferred.append((self.connector, profile, group, message["externalId"], compact(message), saved))
+                else:
+                    encoded.append((self.connector, profile, message["externalId"], body, len(raw) + media_size))
         candidate = compact(result.get("cursor"))
         if len(candidate.encode("utf-8")) > MAX_CURSOR_BYTES:
             raise RuntimeError("cursor_too_large")
-        sync_profiles(self, result.get("conversationProfiles", []))
+        profiles = result.get("conversationProfiles", [])
+        if quiet and isinstance(profiles, list):
+            for item in profiles:
+                if not isinstance(item, dict):
+                    continue
+                group = item.get("conversationExternalId")
+                if group in quiet and group not in viewed:
+                    for key in ("lastMessagePreview", "lastMessageAt", "unreadCount", "unreadObservedAt"):
+                        item.pop(key, None)
+        sync_profiles(self, profiles)
+        for group, title in {m["conversationExternalId"]: m["conversationTitle"] for m in messages
+                             if m["conversationExternalId"] in quiet}.items():
+            if not self.db.execute(
+                    "SELECT 1 FROM sync_digests WHERE connector_id=? AND kind='profile' AND key=?",
+                    (self.connector, group)).fetchone():
+                profile_item = {"conversationExternalId": group, "displayName": title[:200], "conversationType": "group"}
+                if self.connector not in self.quiet_accounts:
+                    profile_item["muted"] = True
+                sync_profiles(self, [profile_item])
         sync_sender_avatars(self, result.get("senderAvatars", []))
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -879,6 +1018,13 @@ class Relay:
             if current + capacity_delta > ceiling:
                 self.db.rollback()
                 return None
+            if deferred:
+                self.db.executemany(
+                    "INSERT INTO quiet_messages(connector_id,profile,conversation_id,external_id,body,saved_at) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(connector_id,external_id) DO NOTHING", deferred)
+            cleanup_due = driver in {"qq", "wechat"} and saved >= self.next_quiet_cleanup
+            if cleanup_due:
+                self.db.execute("DELETE FROM quiet_messages WHERE saved_at < ?", (saved - 30 * 86400,))
             for item in inserts:
                 self.db.execute("INSERT OR IGNORE INTO outbox(connector_id,profile,external_id,body,size) VALUES(?,?,?,?,?)", item)
             for seq, connector_id, profile, external_id, old_body, old_size, new_body, new_size in enrichments:
@@ -893,6 +1039,8 @@ class Relay:
                             "ON CONFLICT(connector_id,profile) DO UPDATE SET value=excluded.value",
                             (self.connector, profile, candidate))
             self.db.commit()
+            if cleanup_due:
+                self.next_quiet_cleanup = saved + 3600
         except Exception:
             self.db.rollback()
             raise
@@ -1256,6 +1404,12 @@ class Relay:
         return {"fileName": str(attachment.get("fileName") or ""), "mimeType": str(attachment.get("mimeType") or ""),
                 "sizeBytes": size, "sha256": sha256, "localPath": path}
 
+    def set_quiet_account(self, connector_id, result):
+        if isinstance(result, dict) and result.get("alwaysQuiet") is True:
+            self.quiet_accounts.add(connector_id)
+        else:
+            self.quiet_accounts.discard(connector_id)
+
     def register_connectors(self):
         for connector in self.connectors:
             if connector["id"] in self.registered or not self.eligible(connector["id"]):
@@ -1277,7 +1431,8 @@ class Relay:
                 }
                 if connector.get("nativeDesktop"):
                     payload["nativeDesktop"] = connector["nativeDesktop"]
-                self.http_call("POST", "/api/connectors/register", payload)
+                result = self.http_call("POST", "/api/connectors/register", payload)
+                self.set_quiet_account(connector["id"], result)
                 self.registered.add(connector["id"])
                 self.succeeded(connector["id"])
             except Exception:
@@ -1405,6 +1560,8 @@ class Relay:
                     self.cleanup_unreferenced_media()
             self.send_heartbeat(connector_id, self.connector_heartbeat_state(connector_id))
         self.poll_commands()
+        if not self.burst_until:
+            self.pull_history()
 
     def poll_commands(self, signalled_only=False):
         for connector in self.connectors:

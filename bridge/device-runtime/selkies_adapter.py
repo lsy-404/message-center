@@ -1072,6 +1072,13 @@ def rows_known(driver, rows, seen, conversation_of):
     return True
 
 
+def quiet_background(message, quiet, viewed):
+    return (message.get("conversationType") == "group" and
+            message.get("trigger", "background") == "background" and
+            message.get("isSelf") is not True and message.get("presentation") != "system" and
+            message.get("conversationExternalId") in quiet and message.get("conversationExternalId") not in viewed)
+
+
 def scan(request, config):
     started = time.monotonic()
     driver = request.get("driver")
@@ -1103,6 +1110,7 @@ def scan(request, config):
     else:
         feed = wechat_store_feed(desktop, state, cursor.get(driver), limit, names)
     prefix = APPS[driver]["prefix"]
+    viewed = set(request.get("viewedGroups", []))
     contacts = (feed or {}).get("chats") or {}
     remembered = {}
     for key, known in state["conversations"].items():
@@ -1115,6 +1123,29 @@ def scan(request, config):
             return "{}-{}".format(prefix, contacts[name]["id"])
         keys = (remembered.get(name) or []) if feed is None else []
         return keys[0] if len(keys) == 1 else None
+    remember_settings(state, feed, prefix)
+    muted_by = dict(state.get("quiet") or {})
+    for row in rows:
+        key = conversation_of(row["name"])
+        if key and key not in muted_by:
+            muted_by[key] = row["muted"]
+    group_ids = {key for key, chat in by_conversation(prefix, (feed or {}).get("everyone")).items()
+                 if chat.get("kind") == "group"}
+
+    def quiet_page(messages, profiles):
+        current = {m["conversationExternalId"] for m in messages if m.get("conversationType") == "group"}
+        for profile in profiles:
+            key = profile["conversationExternalId"]
+            if key in group_ids or key in current or profile.get("conversationType") == "group":
+                current.add(key)
+                profile["conversationType"] = "group"
+                if key in muted_by:
+                    profile["muted"] = muted_by[key]
+        return {key for key in current if request.get("alwaysQuiet") is True or muted_by.get(key) is True}
+
+    def outgoing(messages, quiet):
+        return [m for m in messages if not quiet_background(m, quiet, viewed)]
+
     unread_by = by_conversation(prefix, (feed or {}).get("unread"))
     store_cursor = (feed.get("start") or cursor.get(driver)) if feed else cursor.get(driver)
     pictures_due = driver == "qq" and any(
@@ -1127,21 +1158,22 @@ def scan(request, config):
     if now - full_at < FULL_SCAN_MS and not pictures_due and rows_known(driver, rows, seen, conversation_of) \
             and not unread_moved:
         # The list is as last read, so only the database's new messages go out, without re-reading the list.
-        messages = []
+        messages, upload_messages = [], []
         if feed and feed["messages"]:
             messages = feed_events(driver, feed, owner, state, {r["name"]: r for r in rows}, now)
-            attach_stickers(driver, desktop, state, request, feed["messages"], messages, started)
+            upload_messages = outgoing(messages, quiet_page(messages, []))
+            attach_stickers(driver, desktop, state, request, feed["messages"], upload_messages, started)
             store_cursor = feed_cursor(store_cursor, feed["messages"])
             if driver == "qq":
                 prefetch_pictures(desktop, state, feed["messages"], now, started)
-        sender_avatars = sender_pictures(driver, desktop, state, messages, now, started) if messages else []
-        remember_settings(state, feed, prefix)
+        sender_avatars = sender_pictures(driver, desktop, state, upload_messages, now, started) if upload_messages else []
         quiet = settings_profiles(state, [])
         quiet += missing_avatars(driver, desktop, state, feed, quiet, now, started)
+        quiet_groups = quiet_page(messages, quiet)
         save_state(state)
         return {"ok": True, "sourceReadStatus": "complete", "health": "online",
                 "cursor": dict(cursor, sa=sent_senders(sender_avatars, now), **{driver: store_cursor}),
-                "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "active": True,
+                "messages": messages, "conversationProfiles": quiet, "senderAvatars": sender_avatars, "quietGroups": sorted(quiet_groups), "active": True,
                 "more": bool(feed and feed["more"])}
     if driver == "qq" and rows:
         rows = qq_mark_pinned(desktop, window_id, rows, qq_open_chat(tree))
@@ -1153,12 +1185,12 @@ def scan(request, config):
             messages.append(message)
             stamp = int(datetime.datetime.fromisoformat(message["occurredAt"].replace("Z", "+00:00")).timestamp() * 1000)
             latest_at[message["conversationExternalId"]] = max(stamp, latest_at.get(message["conversationExternalId"], 0))
-        attach_stickers(driver, desktop, state, request, feed["messages"], messages, started)
+        upload_messages = outgoing(messages, quiet_page(messages, []))
+        attach_stickers(driver, desktop, state, request, feed["messages"], upload_messages, started)
         store_cursor = feed_cursor(store_cursor, feed["messages"])
         more = bool(feed["more"])
         if driver == "qq":
             prefetch_pictures(desktop, state, feed["messages"], now, started)
-    muted_by = by_conversation(prefix, (feed or {}).get("muted"))
     for row in rows:
         conversation = conversation_of(row["name"])
         if row["name"] in AGGREGATES[driver] or conversation is None:
@@ -1243,16 +1275,16 @@ def scan(request, config):
                          "displayName": state["conversations"][conversation]["name"][:200], "unreadCount": count,
                          "unreadObservedAt": iso(now)})
         reported[conversation] = count
-    # The latest full picture of which chats are muted stays in the state until every change has gone out.
-    remember_settings(state, feed, prefix)
     profiles += settings_profiles(state, profiles)
     profiles += missing_avatars(driver, desktop, state, feed, profiles, now, started)
-    sender_avatars = sender_pictures(driver, desktop, state, messages, now, started)
+    quiet_groups = quiet_page(messages, profiles)
+    upload_messages = outgoing(messages, quiet_groups)
+    sender_avatars = sender_pictures(driver, desktop, state, upload_messages, now, started)
     save_state(state)
     kept = sorted(seen.items(), key=lambda item: -item[1].get("at", 0))[:MAX_REMEMBERED]
     return {"ok": True, "sourceReadStatus": "complete", "health": "online",
             "cursor": {"chats": dict(kept), "full": now, "sa": sent_senders(sender_avatars, now), driver: store_cursor},
-            "messages": messages, "conversationProfiles": profiles, "senderAvatars": sender_avatars, "active": True,
+            "messages": messages, "conversationProfiles": profiles, "senderAvatars": sender_avatars, "quietGroups": sorted(quiet_groups), "active": True,
             "more": more}
 
 

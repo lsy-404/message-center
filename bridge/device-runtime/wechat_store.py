@@ -367,7 +367,8 @@ def recent(keys, after, names, limit):
         unread[entry["id"]] = int(session.get("unread_count") or 0)
         contact = by_user.get(user) or {}
         if user.endswith("@chatroom"):
-            muted[entry["id"]] = not contact.get("chat_room_notify")
+            if contact.get("chat_room_notify") in (0, 1):
+                muted[entry["id"]] = not contact["chat_room_notify"]
             folded[entry["id"]] = bool(int(contact.get("flag") or 0) & FOLDED)
     named = {}
     for name in names:
