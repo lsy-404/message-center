@@ -3639,8 +3639,10 @@ onUnmounted(() => {
           v-if="activeView === 'sms' && smsSendConnectors.length"
           class="quiet-button"
           type="button"
+          aria-label="新建短信"
+          title="新建短信"
           @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen"
-        >新建短信</FluentButton>
+        ><AppIcon name="compose" :size="18" /></FluentButton>
         <FluentButton
           class="quiet-button refresh-button"
           :class="{ spinning: manualRefreshing }"
