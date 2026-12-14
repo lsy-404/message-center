@@ -1200,13 +1200,13 @@ async function reconcileConversationUnread(env, conversationId) {
       SELECT CASE
         WHEN p.native_unread_count IS NOT NULL AND p.native_unread_observed_at IS NOT NULL
         THEN p.native_unread_count
-          + (SELECT count(*) FROM messages m
+          + (SELECT count(*) FROM messages m INDEXED BY idx_messages_inbound_immediate_observed
             WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.queue_class = 'immediate'
               AND (CASE WHEN json_valid(m.metadata_json)
                   AND json_type(m.metadata_json, '$.observedAt') = 'text'
                   AND datetime(json_extract(m.metadata_json, '$.observedAt')) IS NOT NULL
                 THEN json_extract(m.metadata_json, '$.observedAt')
-                ELSE m.occurred_at END) > p.native_unread_observed_at)
+                ELSE m.occurred_at END) > (p.native_unread_observed_at || ''))
         WHEN p.native_unread_count IS NOT NULL
         THEN max(c.unread_count, p.native_unread_count)
         ELSE (SELECT count(*) FROM messages m
