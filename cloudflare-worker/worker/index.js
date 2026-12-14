@@ -924,6 +924,20 @@ async function upsertConversationProfile(request, env, ctx, conversationExternal
         avatar_size_bytes = COALESCE(excluded.avatar_size_bytes, conversation_profiles.avatar_size_bytes),
         avatar_sha256 = COALESCE(excluded.avatar_sha256, conversation_profiles.avatar_sha256),
         updated_at = excluded.updated_at
+      WHERE conversation_profiles.display_name IS NOT excluded.display_name
+        OR conversation_profiles.channel_label IS NOT excluded.channel_label
+        OR conversation_profiles.conversation_type IS NOT excluded.conversation_type
+        OR conversation_profiles.placement IS NOT excluded.placement
+        OR conversation_profiles.is_pinned IS NOT excluded.is_pinned
+        OR conversation_profiles.is_muted IS NOT excluded.is_muted
+        OR (excluded.native_last_message_at IS NOT NULL
+          AND (conversation_profiles.native_last_message_at IS NOT excluded.native_last_message_at
+            OR conversation_profiles.native_last_message_preview IS NOT excluded.native_last_message_preview))
+        OR (excluded.native_unread_count IS NOT NULL
+          AND (conversation_profiles.native_unread_count IS NOT excluded.native_unread_count
+            OR conversation_profiles.native_unread_observed_at IS NOT excluded.native_unread_observed_at))
+        OR (excluded.avatar_object_key IS NOT NULL
+          AND conversation_profiles.avatar_object_key IS NOT excluded.avatar_object_key)
     `).bind(connectorId, conversationExternalId, displayName, channelLabel, conversationType, placement, isPinned ? 1 : 0, isMuted ? 1 : 0,
       hasNativeSummary ? suppliedLastPreview : null, hasNativeSummary ? suppliedLastAt : null,
       suppliedUnreadCount, unreadObservedAt,
@@ -944,10 +958,15 @@ async function upsertConversationProfile(request, env, ctx, conversationExternal
           ELSE last_message_at END,
         updated_at = ?
       WHERE connector_id = ? AND external_id = ?
+        AND (title IS NOT ? OR avatar_label IS NOT ?
+          OR (? <> '' AND ? IS NOT NULL AND (last_message_at IS NULL OR last_message_at <= ?)
+            AND (last_message_preview IS NOT ? OR last_message_at IS NOT ?)))
     `).bind(displayName, displayName.slice(0, 2),
       suppliedLastPreview, suppliedLastAt, suppliedLastAt, suppliedLastPreview,
       suppliedLastPreview, suppliedLastAt, suppliedLastAt, suppliedLastAt,
-      stamp, connectorId, conversationExternalId),
+      stamp, connectorId, conversationExternalId,
+      displayName, displayName.slice(0, 2),
+      suppliedLastPreview, suppliedLastAt, suppliedLastAt, suppliedLastPreview, suppliedLastAt),
     ]);
   } catch (error) {
     let committed;
@@ -984,7 +1003,10 @@ async function upsertConversationProfile(request, env, ctx, conversationExternal
         message: error instanceof Error ? error.message : String(error) }));
     }));
   }
-  try {
+  const profileChanged = Boolean(avatar) || previous?.channel_label !== channelLabel
+    || previous?.conversation_type !== conversationType || previous?.placement !== placement
+    || Boolean(previous?.is_pinned) !== isPinned || Boolean(previous?.is_muted) !== isMuted;
+  if (profileChanged) try {
     await audit(env, `connector:${connectorId}`, "conversation_profile_updated", conversationExternalId,
       { avatar: Boolean(avatar), avatarSha256: avatar?.sha256 || null, channelLabel,
         conversationType, placement, isPinned, isMuted, nativeSummary: Boolean(suppliedLastPreview && suppliedLastAt) });
@@ -1150,67 +1172,53 @@ export function semanticCardBody(value) {
 
 async function reconcileConnectorSummaries(env, connectorId, stamp) {
   await env.DB.prepare(`
-    UPDATE conversations AS c SET
-      last_message_preview = CASE
-        WHEN (SELECT p.native_last_message_at FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id) IS NOT NULL
-          AND COALESCE((SELECT p.native_last_message_at FROM conversation_profiles p
-            WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id), '')
-            >= COALESCE((SELECT m.occurred_at FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered'
-              ORDER BY m.occurred_at DESC, m.created_at DESC LIMIT 1), '')
-        THEN COALESCE((SELECT p.native_last_message_preview FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id), '')
-        ELSE COALESCE(substr((
-          SELECT m.body FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered'
-          ORDER BY m.occurred_at DESC, m.created_at DESC LIMIT 1
-        ), 1, 500), '')
-      END,
-      last_message_at = CASE
-        WHEN (SELECT p.native_last_message_at FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id) IS NOT NULL
-          AND COALESCE((SELECT p.native_last_message_at FROM conversation_profiles p
-            WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id), '')
-            >= COALESCE((SELECT m.occurred_at FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered'
-              ORDER BY m.occurred_at DESC, m.created_at DESC LIMIT 1), '')
-        THEN (SELECT p.native_last_message_at FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id)
-        ELSE (SELECT m.occurred_at FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered'
-          ORDER BY m.occurred_at DESC, m.created_at DESC LIMIT 1)
-      END,
-      updated_at = ?
-    WHERE c.connector_id = ?
-      AND (EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
-        OR EXISTS (SELECT 1 FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id))
+    UPDATE conversations SET last_message_preview = n.preview, last_message_at = n.at, updated_at = ?
+    FROM (
+      SELECT c.id,
+        CASE WHEN p.native_last_message_at IS NOT NULL AND p.native_last_message_at >= COALESCE(l.occurred_at, '')
+          THEN COALESCE(p.native_last_message_preview, '') ELSE COALESCE(substr(l.body, 1, 500), '') END AS preview,
+        CASE WHEN p.native_last_message_at IS NOT NULL AND p.native_last_message_at >= COALESCE(l.occurred_at, '')
+          THEN p.native_last_message_at ELSE l.occurred_at END AS at
+      FROM conversations c
+      LEFT JOIN conversation_profiles p
+        ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+      LEFT JOIN messages l ON l.id = (
+        SELECT m.id FROM messages m WHERE m.conversation_id = c.id AND m.queue_class != 'filtered'
+        ORDER BY m.occurred_at DESC, m.created_at DESC LIMIT 1)
+      WHERE c.connector_id = ?
+        AND (EXISTS (SELECT 1 FROM messages x WHERE x.conversation_id = c.id) OR p.connector_id IS NOT NULL)
+    ) AS n
+    WHERE conversations.id = n.id
+      AND (conversations.last_message_preview IS NOT n.preview OR conversations.last_message_at IS NOT n.at)
   `).bind(stamp, connectorId).run();
 }
 
 async function reconcileConversationUnread(env, conversationId) {
   await env.DB.prepare(`
-    UPDATE conversations AS c SET unread_count = CASE
-      WHEN (SELECT p.native_unread_count FROM conversation_profiles p
-        WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id) IS NOT NULL
-        AND (SELECT p.native_unread_observed_at FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id) IS NOT NULL
-      THEN (SELECT p.native_unread_count FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id)
-        + (SELECT count(*) FROM messages m
-          WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.queue_class = 'immediate'
-            AND (CASE WHEN json_valid(m.metadata_json)
-                AND json_type(m.metadata_json, '$.observedAt') = 'text'
-                AND datetime(json_extract(m.metadata_json, '$.observedAt')) IS NOT NULL
-              THEN json_extract(m.metadata_json, '$.observedAt')
-              ELSE m.occurred_at END) > (SELECT p.native_unread_observed_at FROM conversation_profiles p
-              WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id))
-      WHEN (SELECT p.native_unread_count FROM conversation_profiles p
-        WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id) IS NOT NULL
-      THEN max(c.unread_count, (SELECT p.native_unread_count FROM conversation_profiles p
-        WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id))
-      ELSE (SELECT count(*) FROM messages m
-        WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.queue_class = 'immediate')
-    END
-    WHERE c.id = ?
-  `).bind(conversationId).run();
+    UPDATE conversations SET unread_count = n.value
+    FROM (
+      SELECT CASE
+        WHEN p.native_unread_count IS NOT NULL AND p.native_unread_observed_at IS NOT NULL
+        THEN p.native_unread_count
+          + (SELECT count(*) FROM messages m
+            WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.queue_class = 'immediate'
+              AND (CASE WHEN json_valid(m.metadata_json)
+                  AND json_type(m.metadata_json, '$.observedAt') = 'text'
+                  AND datetime(json_extract(m.metadata_json, '$.observedAt')) IS NOT NULL
+                THEN json_extract(m.metadata_json, '$.observedAt')
+                ELSE m.occurred_at END) > p.native_unread_observed_at)
+        WHEN p.native_unread_count IS NOT NULL
+        THEN max(c.unread_count, p.native_unread_count)
+        ELSE (SELECT count(*) FROM messages m
+          WHERE m.conversation_id = c.id AND m.direction = 'inbound' AND m.queue_class = 'immediate')
+      END AS value
+      FROM conversations c
+      LEFT JOIN conversation_profiles p
+        ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+      WHERE c.id = ?
+    ) AS n
+    WHERE conversations.id = ? AND conversations.unread_count IS NOT n.value
+  `).bind(conversationId, conversationId).run();
 }
 
 async function ensureImmediateMessageState(env, input) {
@@ -1238,15 +1246,21 @@ async function ensureImmediateMessageState(env, input) {
       input.conversationExternalId, input.messageId));
   }
   statements.push(input.filtered
-    ? env.DB.prepare("UPDATE conversations SET title = ?, avatar_label = ?, updated_at = ? WHERE id = ?")
-      .bind(input.conversationTitle, input.avatarLabel, input.stamp, input.conversationId)
+    ? env.DB.prepare(`UPDATE conversations SET title = ?, avatar_label = ?, updated_at = ?
+      WHERE id = ? AND (title IS NOT ? OR avatar_label IS NOT ?)`)
+      .bind(input.conversationTitle, input.avatarLabel, input.stamp, input.conversationId,
+        input.conversationTitle, input.avatarLabel)
     : env.DB.prepare(`
     UPDATE conversations SET title = ?, avatar_label = ?,
       last_message_preview = CASE WHEN last_message_at IS NULL OR last_message_at <= ? THEN ? ELSE last_message_preview END,
       last_message_at = CASE WHEN last_message_at IS NULL OR last_message_at <= ? THEN ? ELSE last_message_at END,
-      updated_at = ? WHERE id = ?
+      updated_at = ?
+    WHERE id = ? AND (title IS NOT ? OR avatar_label IS NOT ?
+      OR ((last_message_at IS NULL OR last_message_at <= ?)
+        AND (last_message_preview IS NOT ? OR last_message_at IS NOT ?)))
   `).bind(input.conversationTitle, input.avatarLabel,
-    input.occurredAt, input.preview, input.occurredAt, input.occurredAt, input.stamp, input.conversationId));
+    input.occurredAt, input.preview, input.occurredAt, input.occurredAt, input.stamp, input.conversationId,
+    input.conversationTitle, input.avatarLabel, input.occurredAt, input.preview, input.occurredAt));
   await env.DB.batch(statements);
   for (const attachment of input.attachments) {
     const externalId = String(attachment?.externalId || "");
@@ -1879,32 +1893,39 @@ async function ingestGroupTextBackups(request, env) {
       await env.DB.prepare(`
         UPDATE group_text_backups SET sender_id = ?, sender_name = ?
         WHERE connector_id = ? AND external_id = ? AND conversation_external_id = ?
+          AND (sender_id IS NOT ? OR sender_name IS NOT ?)
       `).bind(senderId, senderName, connectorId,
-        String(item.externalId).slice(0, 300), conversationExternalId).run();
+        String(item.externalId).slice(0, 300), conversationExternalId, senderId, senderName).run();
       await env.DB.prepare(`
         UPDATE messages SET sender_id = ?, sender_name = ?
         WHERE connector_id = ? AND external_id = ? AND conversation_id = ?
+          AND (sender_id IS NOT ? OR sender_name IS NOT ?)
       `).bind(senderId, senderName, connectorId,
-        String(item.externalId).slice(0, 300), conversation.id).run();
+        String(item.externalId).slice(0, 300), conversation.id, senderId, senderName).run();
     }
     // This is deliberately replayable: if a previous request committed the message but
     // failed while updating its conversation, the retry repairs the derived row.
     if (!rowFiltered) await env.DB.prepare(`
-      UPDATE conversations AS c SET
-        title = COALESCE((SELECT p.display_name FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id),
-          CASE WHEN last_message_at IS NULL OR last_message_at <= ? THEN ? ELSE title END),
-        avatar_label = COALESCE((SELECT substr(p.display_name, 1, 2) FROM conversation_profiles p
-          WHERE p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id),
-          CASE WHEN last_message_at IS NULL OR last_message_at <= ? THEN ? ELSE avatar_label END),
-        last_message_preview = CASE
-          WHEN last_message_at IS NULL OR last_message_at <= ? THEN ? ELSE last_message_preview END,
-        last_message_at = CASE
-          WHEN last_message_at IS NULL OR last_message_at <= ? THEN ? ELSE last_message_at END,
-        updated_at = ? WHERE id = ?
-    `).bind(occurredAt, String(item.conversationTitle).slice(0, 200),
+      UPDATE conversations SET title = n.title, avatar_label = n.avatar_label,
+        last_message_preview = n.preview, last_message_at = n.at, updated_at = ?
+      FROM (
+        SELECT c.id,
+          COALESCE(p.display_name, CASE WHEN c.last_message_at IS NULL OR c.last_message_at <= ? THEN ? ELSE c.title END) AS title,
+          COALESCE(substr(p.display_name, 1, 2),
+            CASE WHEN c.last_message_at IS NULL OR c.last_message_at <= ? THEN ? ELSE c.avatar_label END) AS avatar_label,
+          CASE WHEN c.last_message_at IS NULL OR c.last_message_at <= ? THEN ? ELSE c.last_message_preview END AS preview,
+          CASE WHEN c.last_message_at IS NULL OR c.last_message_at <= ? THEN ? ELSE c.last_message_at END AS at
+        FROM conversations c
+        LEFT JOIN conversation_profiles p
+          ON p.connector_id = c.connector_id AND p.conversation_external_id = c.external_id
+        WHERE c.id = ?
+      ) AS n
+      WHERE conversations.id = n.id
+        AND (conversations.title IS NOT n.title OR conversations.avatar_label IS NOT n.avatar_label
+          OR conversations.last_message_preview IS NOT n.preview OR conversations.last_message_at IS NOT n.at)
+    `).bind(stamp, occurredAt, String(item.conversationTitle).slice(0, 200),
       occurredAt, String(item.conversationTitle).slice(0, 2),
-      occurredAt, bodyText.slice(0, 500), occurredAt, occurredAt, stamp, conversation.id).run();
+      occurredAt, bodyText.slice(0, 500), occurredAt, occurredAt, conversation.id).run();
   }
   const retentionCutoff = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const expired = await env.DB.prepare(
@@ -5203,14 +5224,15 @@ async function providerMessages(env, params) {
   const limit = limitValue === null || limitValue === "" ? 100 : Number(limitValue);
   if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200 ||
       !new Set([null, "", "0", "1"]).has(params.get("background"))) return null;
-  const classes = params.get("background") === "1" ? "('immediate', 'background')" : "('immediate')";
+  const background = params.get("background") === "1";
+  const classes = background ? "IN ('immediate', 'background')" : "= 'immediate'";
   const result = await env.DB.prepare(`
     SELECT m.rowid AS seq, m.*, c.title AS conversation_title, c.external_id AS conversation_external_id,
       k.kind AS connector_kind, k.channel_label AS connector_channel_label, k.display_name, k.account_label
-    FROM messages m
+    FROM messages m${background ? "" : " INDEXED BY idx_messages_agent_feed"}
     JOIN conversations c ON c.id = m.conversation_id
     JOIN connector_instances k ON k.id = m.connector_id
-    WHERE m.rowid > ? AND k.agent_access != 'none' AND m.queue_class IN ${classes}
+    WHERE m.rowid > ? AND k.agent_access != 'none' AND m.queue_class ${classes}
       AND COALESCE(json_extract(m.metadata_json, '$.presentation'), '') != 'system'
     ORDER BY m.rowid LIMIT ?
   `).bind(after, limit + 1).all();
