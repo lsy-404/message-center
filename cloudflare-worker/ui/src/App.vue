@@ -2158,8 +2158,7 @@ async function copyNumber(number: string) {
 
 function messageChannel(message: Message) {
   if (conversationView.value === 'sms') {
-    const line = connectorAccount(message.connectorId || '') || message.accountLabel || message.channelLabel
-    return (message.direction === 'inbound' ? '收至 ' : '发自 ') + (line || '未知线路')
+    return messageLineNumber(message) || message.accountLabel || message.channelLabel || '未知线路'
   }
   const label = normalizeChannelLabel(message.channelLabel || '')
   return message.accountLabel ? `${label} · ${message.accountLabel}` : label
