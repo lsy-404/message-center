@@ -19,6 +19,7 @@ export const MAX_ALLOWLIST_ENTRIES = 200;
 const MAX_ENTRY_LENGTH = 200;
 const MAX_EVALUATED_BODY = 4000;
 const CUSTOM_RULE_TYPES = new Set(["sender", "body", "regex"]);
+const CUSTOM_RULE_ACTIONS = new Set(["filter", "delete"]);
 
 export const DEFAULT_FILTER_SETTINGS = {
   enabled: false, linkDrop: false, spamKeywords: false, alwaysQuiet: false, hiddenFromList: false, customRules: [], allowlist: [],
@@ -46,8 +47,10 @@ export function normalizeFilterSettings(value) {
     if (!CUSTOM_RULE_TYPES.has(type) || !pattern || pattern.length > MAX_RULE_PATTERN_LENGTH) {
       throw new Error("invalid_filter_rule");
     }
+    const action = rule?.action === undefined ? "filter" : String(rule.action);
+    if (!CUSTOM_RULE_ACTIONS.has(action)) throw new Error("invalid_filter_rule");
     if (type === "regex") compileRegex(pattern);
-    return { type, pattern };
+    return { type, pattern, action };
   });
   const allowlist = [...new Set(rawAllowlist.map((entry) => {
     const item = typeof entry === "string" ? entry.trim() : "";
@@ -89,13 +92,13 @@ export async function evaluateMessageFilter(settings, message, hasOutboundHistor
   const lowerBody = body.toLowerCase();
   for (const rule of settings.customRules) {
     if (rule.type === "sender" && `${senderId}\n${senderName}`.toLowerCase().includes(rule.pattern.toLowerCase())) {
-      return { rule: "custom_sender", detail: rule.pattern };
+      return { rule: "custom_sender", detail: rule.pattern, action: rule.action };
     }
     if (rule.type === "body" && lowerBody.includes(rule.pattern.toLowerCase())) {
-      return { rule: "custom_body", detail: rule.pattern };
+      return { rule: "custom_body", detail: rule.pattern, action: rule.action };
     }
     if (rule.type === "regex" && compileRegex(rule.pattern).test(body)) {
-      return { rule: "custom_regex", detail: rule.pattern };
+      return { rule: "custom_regex", detail: rule.pattern, action: rule.action };
     }
   }
   if (settings.linkDrop && message.conversationType !== "group" && !message.hasAttachments &&

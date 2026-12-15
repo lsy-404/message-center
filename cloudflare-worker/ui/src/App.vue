@@ -84,7 +84,7 @@ type ConnectorState = 'online' | 'busy' | 'fault' | 'offline'
 type AgentAccess = 'none' | 'read' | 'send'
 type ProviderSend = 'deny' | 'approval' | 'allow'
 
-type FilterRule = { type: 'sender' | 'body' | 'regex', pattern: string }
+type FilterRule = { type: 'sender' | 'body' | 'regex', pattern: string, action: 'filter' | 'delete' }
 
 type FilterSettings = {
   enabled: boolean
@@ -1919,7 +1919,7 @@ async function markAllRead() {
 }
 
 function addFilterRule(draft: FilterDraft) {
-  draft.customRules.push({ type: 'body', pattern: '' })
+  draft.customRules.push({ type: 'body', pattern: '', action: 'filter' })
   draft.dirty = true
 }
 
@@ -1938,7 +1938,7 @@ async function saveFilter(connector: Connector) {
     alwaysQuiet: connector.filter.alwaysQuiet,
     hiddenFromList: connector.filter.hiddenFromList,
     customRules: draft.customRules
-      .map((rule) => ({ type: rule.type, pattern: rule.pattern.trim() }))
+      .map((rule) => ({ type: rule.type, pattern: rule.pattern.trim(), action: rule.action }))
       .filter((rule) => rule.pattern),
     allowlist: draft.allowlistText.split('\n').map((line) => line.trim()).filter(Boolean),
   }
@@ -4739,6 +4739,10 @@ onUnmounted(() => {
                   <option value="regex">正则</option>
                 </select>
                 <input v-model="rule.pattern" type="text" maxlength="200" aria-label="规则内容" @input="filterDrafts[connector.id].dirty = true">
+                <select v-model="rule.action" aria-label="命中后" @change="filterDrafts[connector.id].dirty = true">
+                  <option value="filter">过滤</option>
+                  <option value="delete">删除</option>
+                </select>
                 <button type="button" class="quiet-button" aria-label="删除规则" title="删除规则" @click="removeFilterRule(filterDrafts[connector.id], index)"><AppIcon name="dismiss" :size="12" /></button>
               </div>
               <button type="button" class="link-button" @click="addFilterRule(filterDrafts[connector.id])">添加规则</button>

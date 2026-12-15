@@ -1422,6 +1422,10 @@ async function ingestEvents(request, env, ctx) {
         body: incomingBody, senderId: item.senderId, senderName: item.senderName, conversationExternalId,
         conversationType: event.conversationType, hasAttachments: attachments.length > 0,
       }, () => conversationHasOutbound(env, connectorId, conversationExternalId));
+    if (filterVerdict?.action === "delete") {
+      suppressed += 1;
+      continue;
+    }
     let messageFiltered = Boolean(filterVerdict);
     let freshlyStored = false;
     let metadata = JSON.stringify({ ...suppliedMetadata,
@@ -1656,6 +1660,12 @@ async function ingestGroupTextBackups(request, env) {
     if (item.senderId != null && item.senderId !== "" && !validShort(item.senderId)) {
       throw new Error("invalid_group_sender");
     }
+    const dropVerdict = await evaluateMessageFilter(filterSettings, {
+      body: bodyText, senderId: item.senderId, senderName: item.senderName,
+      conversationExternalId: String(item.conversationExternalId).slice(0, 500),
+      conversationType: "group", hasAttachments: attachments.length > 0,
+    }, async () => false);
+    if (dropVerdict?.action === "delete") continue;
     const attachmentMetadata = [];
     for (const attachment of attachments) {
       const normalized = normalizedInboundAttachment(attachment);
@@ -4729,13 +4739,13 @@ async function receiveEmail(message, env, ctx, source) {
     });
     return;
   }
-  const conversation = await emailConversation(env, connectorId, recipient, stamp);
-  const conversationExternalId = conversation.externalId;
-
+  const conversationExternalId = "to:" + recipient;
   const filterVerdict = await evaluateMessageFilter(parseFilterSettings(emailConnector?.filter_settings_json), {
     body, senderId: fromAddress, senderName: fromName, conversationExternalId,
     conversationType: "direct", hasAttachments: false,
   }, () => conversationHasOutbound(env, connectorId, conversationExternalId));
+  if (filterVerdict?.action === "delete") return;
+  const conversation = await emailConversation(env, connectorId, recipient, stamp);
   const messageId = crypto.randomUUID();
   const attachmentNames = (parsed?.attachments || []).slice(0, 50)
     .map((item) => cleanName(item.filename || "attachment"));
