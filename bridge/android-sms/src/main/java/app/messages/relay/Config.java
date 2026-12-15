@@ -21,6 +21,18 @@ final class Config {
         return c.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
                 && c.checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED;
     }
+    static boolean canRead(Context c) {
+        return c.checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED;
+    }
+    static long inboxSince(Context c) {
+        return prefs(c).getLong("inboxSince", 0);
+    }
+    static void setInbox(Context c, boolean useInbox) {
+        var edit = prefs(c).edit().putLong("inboxSince", useInbox ? System.currentTimeMillis() : 0)
+                .remove("inboxWarning");
+        for (Line line : lines(c)) edit.remove("cursor." + line.id());
+        edit.apply();
+    }
     static boolean canSend(Context c) {
         return c.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
     }

@@ -49,6 +49,13 @@ final class Channel {
         worker.scheduleWithFixedDelay(() -> tick(false), 10, 10, TimeUnit.SECONDS);
     }
 
+    void flush() {
+        if (closed) return;
+        try {
+            worker.execute(() -> tick(false));
+        } catch (RejectedExecutionException ignored) { }
+    }
+
     void signal() {
         if (closed || !pending.compareAndSet(false, true)) return;
         try {

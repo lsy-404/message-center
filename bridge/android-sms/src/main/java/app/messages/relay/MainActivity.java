@@ -26,6 +26,7 @@ import java.util.Date;
 import java.util.List;
 
 public final class MainActivity extends Activity {
+    private static final int REQUEST_INBOX = 2;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private LocalServerSocket server;
     private int generation;
@@ -79,6 +80,29 @@ public final class MainActivity extends Activity {
                 .format(new Date(ts)) : "暂无记录";
     }
 
+    private void enableInbox() {
+        if (!Config.enabled(this) || Config.lines(this).isEmpty() || !Config.canRead(this)) return;
+        Config.setInbox(this, true);
+        RelayService.wake(this);
+        render();
+    }
+
+    private void chooseSource(boolean inbox) {
+        if (inbox) {
+            Config.setInbox(this, false);
+            RelayService.wake(this);
+            render();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("开启收件箱同步")
+                .setMessage("系统的读取权限覆盖整个短信库。ME 仅自动转发开启后已配对 SIM 的新收件。之前的短信需要按时间单独选择并确认补传。关闭后仅接收系统广播。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认开启", (d, w) -> {
+                    if (Config.canRead(this)) enableInbox();
+                    else requestPermissions(new String[]{Manifest.permission.READ_SMS}, REQUEST_INBOX);
+                }).show();
+    }
+
     private void render() {
         if (content == null || isFinishing()) return;
         content.removeAllViews();
@@ -94,7 +118,17 @@ public final class MainActivity extends Activity {
                 : running ? "●  服务已开启" : "○  正在恢复服务";
         card.addView(text(serviceState, 18, dark, true));
         gap(card, 10);
-        card.addView(text("仅转发启用后收到的新短信，不读取历史短信。可随时停止服务。", 14, muted, false));
+        boolean inbox = Config.inboxSince(this) > 0 && Config.canRead(this);
+        List<Config.Line> lines = Config.lines(this);
+        card.addView(text(inbox ? "收件箱同步 · 仅自动转发开启后入箱的新短信"
+                : "系统广播 · 手机未交给应用的短信不会转发", 14, muted, false));
+        if (allowed && Config.enabled(this) && !lines.isEmpty()) {
+            gap(card, 10);
+            card.addView(button(inbox ? "关闭收件箱同步" : "开启收件箱同步", !inbox, v -> chooseSource(inbox)),
+                    new LinearLayout.LayoutParams(-1, dp(48)));
+        }
+        String inboxWarning = Config.prefs(this).getString("inboxWarning", "");
+        if (!inboxWarning.isBlank()) card.addView(text(inboxWarning, 14, Color.rgb(155, 95, 35), false));
         gap(card, 12);
         String permissions = allowed ? Config.canSend(this) ? "收发权限已开启" : "仅收件 · 发送权限已关闭"
                 : "收件需要电话状态和接收短信权限";
@@ -114,7 +148,6 @@ public final class MainActivity extends Activity {
         }
         gap(content, 22);
         content.addView(text("连接与线路", 19, dark, true)); gap(content, 10);
-        List<Config.Line> lines = Config.lines(this);
         if (lines.isEmpty()) content.addView(text("尚未配对。通过 USB 发起配对，并在手机上确认。", 14, muted, false));
         else {
             try { content.addView(text("目标：" + new java.net.URI(lines.get(0).base()).getHost(), 14, muted, false)); } catch (Exception ignored) { }
@@ -143,6 +176,12 @@ public final class MainActivity extends Activity {
                 row.addView(text("最近收件  " + time("received." + found.id())
                         + "\n网关确认  " + time("uploaded." + found.id())
                         + "\n最近连接  " + time("last." + found.id()), 13, muted, false));
+                if (running && active && inbox) {
+                    Config.Line line = found;
+                    gap(row, 10);
+                    row.addView(button("补传 SIM " + (slot + 1) + " 的漏收短信", false,
+                            v -> new Recovery(this, line).open()), new LinearLayout.LayoutParams(-1, dp(48)));
+                }
             }
         }
         gap(content, 24);
@@ -151,7 +190,12 @@ public final class MainActivity extends Activity {
         content.addView(button(Config.enabled(this) ? "停止服务" : "恢复服务", false, v -> {
             if (Config.enabled(this)) { Config.prefs(this).edit().putBoolean("enabled", false).apply(); stopService(new Intent(this, RelayService.class)); render(); }
             else if (!Config.canReceive(this) || Config.lines(this).isEmpty() || Config.lines(this).stream().anyMatch(line -> !Config.active(this, line))) showMessage("无法恢复", "请先授予权限，并确认已配对的 SIM 卡仍在原卡槽中。");
-            else { Config.prefs(this).edit().putBoolean("enabled", true).apply(); startForegroundService(new Intent(this, RelayService.class)); render(); }
+            else {
+                if (Config.inboxSince(this) > 0) Config.setInbox(this, Config.canRead(this));
+                Config.prefs(this).edit().putBoolean("enabled", true).apply();
+                RelayService.wake(this);
+                render();
+            }
         }), new LinearLayout.LayoutParams(-1, dp(50)));
     }
     private void showMessage(String title, String message) { if (!isFinishing()) new AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("知道了", null).show(); }
@@ -185,6 +229,7 @@ public final class MainActivity extends Activity {
                         try {
                             Config.parse(this, raw, true);
                             if (!Config.canReceive(this)) throw new IllegalStateException();
+                            Config.setInbox(this, false);
                             Config.prefs(this).edit().putString("configuration", raw).putBoolean("enabled", true).apply();
                             startForegroundService(new Intent(this, RelayService.class)); render();
                         } catch (Exception e) { showMessage("无法启用", "权限或 SIM 卡状态已变化，请重新配对。"); }
@@ -193,5 +238,14 @@ public final class MainActivity extends Activity {
             } catch (Exception e) { handler.post(() -> { if (current == generation) { closePairing(); waiting.dismiss(); showMessage("配对失败", "未能验证配对数据或手机卡槽，请重新尝试。"); } }); }
         }, "usb-pairing").start();
     }
-    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) { super.onRequestPermissionsResult(requestCode, permissions, results); RelayService.wake(this); render(); }
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQUEST_INBOX) {
+            if (Config.canRead(this)) enableInbox();
+            else showMessage("未开启收件箱同步", "未获得读取短信权限，仍使用系统广播。");
+            return;
+        }
+        RelayService.wake(this);
+        render();
+    }
 }
