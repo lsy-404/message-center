@@ -3886,7 +3886,7 @@ onUnmounted(() => {
                   @error="imageFailed"
                 >
                 <span
-                  v-if="activeFilter === 'all' && !activeConnectorId && !conversation.contactId"
+                  v-if="conversationView !== 'sms' && activeFilter === 'all' && !activeConnectorId && !conversation.contactId"
                   class="channel-badge channel-tone"
                   :class="`tone-${channelTone(conversation.channel)}`"
                   aria-hidden="true"
@@ -3899,7 +3899,7 @@ onUnmounted(() => {
                     <AppIcon v-if="isFolded(conversation)" class="title-icon" name="archive" :size="14" />
                     <span class="conversation-title">{{ conversation.title }}</span>
                   </strong>
-                  <span v-if="conversation.channels.length" class="contact-channels" aria-hidden="true">
+                  <span v-if="conversationView !== 'sms' && conversation.channels.length" class="contact-channels" aria-hidden="true">
                     <span
                       v-for="label in conversation.channels"
                       :key="label"
