@@ -31,7 +31,7 @@ public final class Incoming extends BroadcastReceiver {
         for (Config.Line line : Config.lines(context)) {
             if (sub >= 0 && sub != line.subId()) continue;
             if (slot >= 0 && slot != line.slot()) continue;
-            if (Config.active(context, line)) return line;
+            if (sub >= 0 || Config.active(context, line)) return line;
         }
         return null;
     }
@@ -42,26 +42,35 @@ public final class Incoming extends BroadcastReceiver {
         return "sms-" + Base64.getUrlEncoder().withoutPadding().encodeToString(hash.digest());
     }
 
+    private static void warn(Context context, String reason) {
+        Config.prefs(context).edit().putString("warning", reason).putLong("warningAt", System.currentTimeMillis()).apply();
+    }
+
     @Override public void onReceive(Context context, Intent intent) {
         if (!Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())
-                || !Config.enabled(context) || !Config.permitted(context) || intent.getExtras() == null) return;
+                || !Config.enabled(context)) return;
+        if (!Config.canReceive(context)) {
+            warn(context, "收件权限不足，短信已留在手机。");
+            return;
+        }
         try {
-            Config.Line line = resolve(context, intent.getExtras());
+            Bundle extras = intent.getExtras();
+            Config.Line line = extras == null ? null : resolve(context, extras);
             if (line == null) {
-                Config.prefs(context).edit().putString("warning", "收到一条无法确认 SIM 的短信，已留在手机。").apply();
+                warn(context, "无法确认收件 SIM，短信已留在手机。");
                 return;
             }
             SmsMessage[] parts = Telephony.Sms.Intents.getMessagesFromIntent(intent);
-            if (parts == null || parts.length == 0 || parts[0] == null) return;
+            if (parts == null || parts.length == 0 || parts[0] == null) throw new IllegalArgumentException();
             String source = parts[0].getOriginatingAddress();
-            if (source == null || source.isBlank()) return;
+            if (source == null || source.isBlank()) throw new IllegalArgumentException();
             StringBuilder body = new StringBuilder();
             for (SmsMessage part : parts) {
                 if (part == null || !source.equals(part.getOriginatingAddress())
-                        || part.getMessageBody() == null || part.getPdu() == null) return;
+                        || part.getMessageBody() == null || part.getPdu() == null) throw new IllegalArgumentException();
                 body.append(part.getMessageBody());
             }
-            if (body.length() == 0) return;
+            if (body.length() == 0) throw new IllegalArgumentException();
             String number = source.replaceAll("[ ()-]", "");
             String peer = number.matches("\\+?[0-9]{3,15}") ? "sms:" + number
                     : "sender:" + Base64.getUrlEncoder().withoutPadding().encodeToString(source.getBytes(StandardCharsets.UTF_8));
@@ -71,9 +80,11 @@ public final class Incoming extends BroadcastReceiver {
                     .put("trigger", "direct").put("body", body.toString())
                     .put("occurredAt", Instant.ofEpochMilli(parts[0].getTimestampMillis()).toString());
             Queue.open(context).receive(line.id(), event);
-            RelayService.wake(context);
+            Config.prefs(context).edit().putLong("received." + line.id(), System.currentTimeMillis()).apply();
         } catch (JSONException | NoSuchAlgorithmException | RuntimeException e) {
-            Config.prefs(context).edit().putString("warning", "新短信未能同步，请在手机信息中查看。").apply();
+            warn(context, "新短信未能加入待上传队列，请在手机信息中查看。");
+            return;
         }
+        RelayService.wake(context);
     }
 }

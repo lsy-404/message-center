@@ -17,10 +17,15 @@ import java.util.Set;
 final class Config {
     record Line(String id, String token, String label, String phoneNumber, int slot, int subId, String base) {}
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("relay", Context.MODE_PRIVATE); }
-    static boolean permitted(Context c) {
-        for (String p : new String[]{Manifest.permission.READ_PHONE_STATE, Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS, Manifest.permission.POST_NOTIFICATIONS})
-            if (c.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
-        return true;
+    static boolean canReceive(Context c) {
+        return c.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+                && c.checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED;
+    }
+    static boolean canSend(Context c) {
+        return c.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
+    }
+    static boolean canNotify(Context c) {
+        return c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
     }
     static boolean enabled(Context c) { return prefs(c).getBoolean("enabled", false); }
     static List<Line> lines(Context c) {

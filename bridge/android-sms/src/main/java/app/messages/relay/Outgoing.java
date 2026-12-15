@@ -101,7 +101,7 @@ final class Outgoing {
                 callbacks.add(PendingIntent.getBroadcast(context, i, result,
                         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT));
             }
-            if (!Config.enabled(context) || !Config.permitted(context) || !Config.lines(context).contains(line)
+            if (!Config.enabled(context) || !Config.canReceive(context) || !Config.canSend(context) || !Config.lines(context).contains(line)
                     || !Config.active(context, line) || manager.getSubscriptionId() != line.subId()) {
                 return failed("sms_line_unavailable");
             }

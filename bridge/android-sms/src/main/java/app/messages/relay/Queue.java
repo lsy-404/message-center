@@ -3,6 +3,7 @@ package app.messages.relay;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
+import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import org.json.JSONException;
@@ -31,11 +32,13 @@ final class Queue extends SQLiteOpenHelper {
     }
 
     void receive(String line, JSONObject event) throws JSONException {
-        ContentValues row = new ContentValues();
-        row.put("line", line);
-        row.put("external", event.getString("externalId"));
-        row.put("event", event.toString());
-        getWritableDatabase().insertWithOnConflict("inbound", null, row, SQLiteDatabase.CONFLICT_IGNORE);
+        getWritableDatabase().execSQL(
+                "INSERT INTO inbound (line,external,event) VALUES(?,?,?) ON CONFLICT(line,external) DO NOTHING",
+                new Object[]{line, event.getString("externalId"), event.toString()});
+    }
+
+    long pending(String line) {
+        return DatabaseUtils.queryNumEntries(getReadableDatabase(), "inbound", "line=?", new String[]{line});
     }
 
     JSONObject nextEvent(String line) throws JSONException {

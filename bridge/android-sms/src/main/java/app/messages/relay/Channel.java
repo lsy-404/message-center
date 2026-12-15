@@ -30,7 +30,8 @@ final class Channel {
     private volatile boolean closed;
     private volatile WebSocket socket;
     private volatile long seen;
-    private boolean registered;
+    private Boolean registeredForSending;
+    private String failure;
     private long heartbeatAt;
     private long pollAt;
     private long pingAt;
@@ -123,12 +124,15 @@ final class Channel {
         editor.apply();
     }
 
-    private void register() throws IOException, JSONException {
+    private void register(boolean send) throws IOException, JSONException {
+        JSONArray capabilities = new JSONArray().put("receive_text");
+        if (send) capabilities.put("send_text").put("start_sms");
         call("register", new JSONObject().put("id", line.id()).put("kind", "sms")
                 .put("channelLabel", "短信").put("accountLabel", line.phoneNumber()).put("displayName", line.label())
-                .put("mode", "device_relay").put("capabilities", new JSONArray().put("receive_text").put("send_text").put("start_sms")));
-        Config.prefs(context).edit().putString("service." + line.id(), Outgoing.checkService(context, line)).apply();
-        registered = true;
+                .put("mode", "device_relay").put("capabilities", capabilities));
+        String service = send ? Outgoing.checkService(context, line) : "仅收件 · 发送权限已关闭";
+        Config.prefs(context).edit().putString("service." + line.id(), service).apply();
+        registeredForSending = send;
     }
 
     private void heartbeat(boolean active, long now) throws IOException, JSONException {
@@ -149,30 +153,41 @@ final class Channel {
     }
 
     private void sync(boolean notified) throws IOException, JSONException {
-        if (!registered) register();
+        boolean send = Config.canSend(context);
+        failure = "线路注册失败";
+        if (registeredForSending == null || registeredForSending != send) register(send);
         long now = SystemClock.elapsedRealtime();
         boolean active = Config.active(context, line);
         if (active) connect(now);
         else disconnect();
         if (socket == null) heartbeatAt = Math.min(heartbeatAt, now + 40_000);
         boolean pulse = now >= heartbeatAt || (active != state.equals("online"));
+        boolean changed = false;
+        failure = "收件上传失败";
+        for (int i = 0; active && i < 20 && !closed; i++) {
+            JSONObject event = db.nextEvent(line.id());
+            if (event == null) break;
+            if (!Config.enabled(context) || !Config.canReceive(context) || !Config.active(context, line)) return;
+            JSONObject ack = call("events", new JSONObject().put("connectorId", line.id())
+                    .put("messages", new JSONArray().put(event)));
+            if (ack.optInt("received", -1) != 1 || ack.optInt("suppressed", -1) != 0) {
+                throw new IOException("missing_inbound_ack");
+            }
+            db.uploaded(line.id(), event.getString("externalId"));
+            Config.prefs(context).edit().putLong("uploaded." + line.id(), System.currentTimeMillis()).apply();
+            changed = true;
+        }
+        failure = "连接检查失败";
         heartbeat(active, now);
+        failure = "发送回执上报失败";
         complete();
         if (!active) {
             update("线路不匹配，请检查 SIM", false);
             return;
         }
-
-        boolean changed = false;
-        for (int i = 0; i < 20 && !closed; i++) {
-            JSONObject event = db.nextEvent(line.id());
-            if (event == null) break;
-            call("events", new JSONObject().put("connectorId", line.id()).put("messages", new JSONArray().put(event)));
-            db.uploaded(line.id(), event.getString("externalId"));
-            changed = true;
-        }
         if (socket == null) pollAt = Math.min(pollAt, now + 30_000);
-        if (notified || now >= pollAt) {
+        failure = "发送队列连接失败";
+        if (send && (notified || now >= pollAt)) {
             for (int i = 0; i < 5 && !closed; i++) {
                 JSONArray commands = call("commands?connectorId=" + line.id() + "&outbound=1&limit=1", null)
                         .getJSONArray("commands");
@@ -189,7 +204,7 @@ final class Channel {
 
     private void tick(boolean notified) {
         if (closed || SystemClock.elapsedRealtime() < retryAt) return;
-        if (!Config.enabled(context) || !Config.permitted(context) || !Config.lines(context).contains(line)) {
+        if (!Config.enabled(context) || !Config.canReceive(context) || !Config.lines(context).contains(line)) {
             disconnect();
             update("同步已暂停，请检查权限", false);
             return;
@@ -201,7 +216,7 @@ final class Channel {
             failures = Math.min(failures + 1, 4);
             retryAt = SystemClock.elapsedRealtime() + (5_000L << failures);
             heartbeatAt = 0;
-            update(error instanceof SecurityException ? "授权失效，请检查配对" : "连接失败，等待重试", false);
+            update(error instanceof SecurityException ? "授权失效，请检查配对" : failure + "，等待重试", false);
         }
     }
 

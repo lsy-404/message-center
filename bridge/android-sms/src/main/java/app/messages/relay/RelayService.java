@@ -27,11 +27,11 @@ public final class RelayService extends Service {
             .connectTimeout(12, TimeUnit.SECONDS).callTimeout(25, TimeUnit.SECONDS).build();
 
     static void wake(Context context) {
-        if (!Config.enabled(context) || !Config.permitted(context)) return;
+        if (!Config.enabled(context) || !Config.canReceive(context)) return;
         try {
             context.startForegroundService(new Intent(context, RelayService.class));
         } catch (IllegalStateException | SecurityException e) {
-            Config.prefs(context).edit().putString("warning", "系统暂停了后台服务，请重新开启同步。").apply();
+            Config.prefs(context).edit().putString("serviceWarning", "系统暂停了后台服务，请打开应用恢复连接。").apply();
         }
     }
 
@@ -48,7 +48,7 @@ public final class RelayService extends Service {
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.notification).setContentIntent(open)
                 .setContentTitle("me 短信同步已启用")
-                .setContentText("同步新短信，接收消息中心的发送请求。点按查看线路状态。")
+                .setContentText("点按查看各张 SIM 的收件、待上传和网关确认状态。")
                 .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
                 .addAction(new Notification.Action.Builder(null, "停止同步", stop).build()).build();
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
@@ -59,11 +59,12 @@ public final class RelayService extends Service {
             Config.prefs(this).edit().putBoolean("enabled", false).apply();
         }
         List<Config.Line> lines = Config.lines(this);
-        if (!Config.enabled(this) || !Config.permitted(this) || lines.isEmpty()) {
+        if (!Config.enabled(this) || !Config.canReceive(this) || lines.isEmpty()) {
             stopSelf();
             return START_NOT_STICKY;
         }
         running = true;
+        Config.prefs(this).edit().remove("serviceWarning").apply();
         channels.entrySet().removeIf(entry -> {
             if (lines.contains(entry.getKey())) return false;
             entry.getValue().close();
