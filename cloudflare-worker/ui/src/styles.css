@@ -467,8 +467,8 @@ button { color: inherit; }
 .channel-badge {
   position: absolute;
   z-index: 1;
-  right: -4px;
-  bottom: -4px;
+  right: -10px;
+  bottom: -10px;
   display: grid;
   min-width: 18px;
   height: 18px;
