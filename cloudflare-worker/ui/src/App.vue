@@ -653,8 +653,6 @@ const conversationListModel = computed(() => buildConversationListModel(filtered
 const displayedConversations = computed(() => conversationListModel.value.conversations)
 const displayedUnread = computed(() => unreadTotal(conversationListModel.value.scopeConversations))
 const listFolders = computed(() => conversationListModel.value.folders)
-const conversationListTitle = computed(() => conversationListPath.value.length
-  ? getConversationFolder(conversationListPath.value[0])?.title ?? '' : activeFilterLabel.value)
 const conversationListBreadcrumbs = computed(() => [
   activeFilterLabel.value,
   ...conversationListPath.value.map((folderId) => getConversationFolder(folderId)?.title ?? ''),
@@ -2143,7 +2141,7 @@ function connectorAccount(connectorId: string) {
   return connector ? sourceName(connector) : ''
 }
 
-function messageLineNumber(message: Message) {
+function messageLineNumber(message: { connectorId?: string }) {
   return smsConnectors.value.find((item) => item.id === message.connectorId)?.phoneNumber
 }
 
@@ -3685,6 +3683,40 @@ onUnmounted(() => {
         <button type="button" :class="{ active: !nativeViewActive }" :aria-pressed="!nativeViewActive" @click="showInfoView()">解析</button>
         <button type="button" :class="{ active: nativeViewActive }" :aria-pressed="nativeViewActive" @click="showNativeView()">远程视图</button>
       </div>
+      <template v-if="!showMail && !overlayPane && !nativeViewActive">
+        <button
+          v-if="displayedUnread"
+          class="nav-item icon-only"
+          type="button"
+          :disabled="markingAllRead"
+          aria-label="全部已读"
+          title="将当前列表中的会话全部标为已读"
+          @click="markAllRead"
+        >
+          <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="check" :size="16" /></span>
+        </button>
+        <button
+          v-if="activeView === 'sms' && smsSendConnectors.length"
+          class="nav-item icon-only"
+          :class="{ active: newSmsOpen }"
+          type="button"
+          aria-label="新建短信"
+          title="新建短信"
+          @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen"
+        >
+          <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="compose" :size="16" /></span>
+        </button>
+        <button
+          class="nav-item icon-only refresh-button"
+          :class="{ spinning: manualRefreshing }"
+          type="button"
+          aria-label="刷新"
+          title="刷新"
+          @click="refreshNow"
+        >
+          <span class="nav-glyph is-system" aria-hidden="true"><AppIcon name="refresh" :size="16" /></span>
+        </button>
+      </template>
       <button
         class="nav-item icon-only"
         :class="{ active: showInstances }"
@@ -3719,47 +3751,18 @@ onUnmounted(() => {
     </div>
 
     <section v-if="!overlayPane && !nativeViewActive" class="conversation-pane" aria-label="会话列表">
-      <header class="pane-header">
-        <div class="pane-title">
-          <h1>{{ conversationListTitle }}</h1>
-          <nav v-if="conversationListPath.length" class="conversation-breadcrumb" aria-label="会话列表路径">
-            <template v-for="(crumb, index) in conversationListBreadcrumbs" :key="`${index}:${crumb}`">
-              <button
-                v-if="index < conversationListBreadcrumbs.length - 1"
-                type="button"
-                :aria-label="`返回${crumb}列表`"
-                @click="navigateConversationListTo(index + 1)"
-              >{{ crumb }}</button>
-              <span v-else aria-current="page">{{ crumb }}</span>
-              <AppIcon v-if="index < conversationListBreadcrumbs.length - 1" name="arrowRight" :size="12" aria-hidden="true" />
-            </template>
-          </nav>
-        </div>
-        <FluentButton
-          v-if="displayedUnread"
-          class="quiet-button mark-all-read"
-          type="button"
-          :disabled="markingAllRead"
-          title="将当前列表中的会话全部标为已读"
-          @click="markAllRead"
-        >全部已读</FluentButton>
-        <FluentButton
-          v-if="activeView === 'sms' && smsSendConnectors.length"
-          class="quiet-button"
-          type="button"
-          aria-label="新建短信"
-          title="新建短信"
-          @click="newSmsConnector = smsSourceId; newSmsOpen = !newSmsOpen"
-        ><AppIcon name="compose" :size="18" /></FluentButton>
-        <FluentButton
-          class="quiet-button refresh-button"
-          :class="{ spinning: manualRefreshing }"
-          type="button"
-          aria-label="刷新"
-          title="刷新"
-          @click="refreshNow"
-        ><AppIcon name="refresh" :size="18" /></FluentButton>
-      </header>
+      <nav v-if="conversationListPath.length" class="conversation-breadcrumb" aria-label="会话列表路径">
+        <template v-for="(crumb, index) in conversationListBreadcrumbs" :key="`${index}:${crumb}`">
+          <button
+            v-if="index < conversationListBreadcrumbs.length - 1"
+            type="button"
+            :aria-label="`返回${crumb}列表`"
+            @click="navigateConversationListTo(index + 1)"
+          >{{ crumb }}</button>
+          <span v-else aria-current="page">{{ crumb }}</span>
+          <AppIcon v-if="index < conversationListBreadcrumbs.length - 1" name="arrowRight" :size="12" aria-hidden="true" />
+        </template>
+      </nav>
 
       <div ref="conversationListElement" class="conversation-list">
         <div class="conversation-list-tools">
@@ -3767,14 +3770,21 @@ onUnmounted(() => {
             <AppIcon class="search-icon" name="search" :size="16" />
             <FluentField
               v-model="conversationSearch"
-              label="搜索会话"
+              label="搜索"
               type="search"
-              placeholder="搜索名称或消息"
+              placeholder="搜索会话和消息，回车搜索全部消息"
+              enterkeyhint="search"
+              @keydown.enter="searchOpen = 'all'"
             />
+            <button
+              v-if="conversationSearch.trim()"
+              type="button"
+              class="search-submit"
+              aria-label="搜索全部消息"
+              title="搜索全部消息"
+              @click="searchOpen = 'all'"
+            ><AppIcon name="arrowRight" :size="14" /></button>
           </div>
-          <button type="button" class="header-text-button message-search-trigger" @click="searchOpen = 'all'">
-            <AppIcon name="search" :size="15" />搜索消息
-          </button>
           <div class="segmented" role="group" aria-label="显示范围">
             <button
               type="button"
@@ -4334,7 +4344,7 @@ onUnmounted(() => {
         <footer class="composer">
           <div v-if="selectedConversationConnector?.kind === 'sms' && canSendText" class="sms-sender" role="status">
             <strong>{{ sourceName(selectedConversationConnector) }}</strong>
-            <span v-if="!selectedConversationConnector.capabilities.includes('start_sms')">仅回复已有短信。Mac 由系统选卡，发送前请在「信息」中确认会话线路。</span>
+            <span v-if="!selectedConversationConnector.capabilities.includes('start_sms')">仅回复已有短信。由系统选卡，发送前请确认会话线路。</span>
             <span v-else>由此卡发送，可能产生短信费。</span>
           </div>
           <div v-if="composerQueue[0]?.failed" class="queue-blocked" role="status">
@@ -4617,7 +4627,7 @@ onUnmounted(() => {
         <li v-for="message in filteredMessages" :key="message.id" class="filtered-item">
           <div class="filtered-head">
             <strong>{{ message.senderName }}</strong>
-            <span class="channel-tag channel-tone" :class="`tone-${channelTone(normalizeChannelLabel(message.channelLabel))}`">{{ normalizeChannelLabel(message.channelLabel) }}<template v-if="smsConnectors.some((item) => item.id === message.connectorId)"> · {{ message.accountLabel }}</template></span>
+            <span class="channel-tag channel-tone" :class="`tone-${channelTone(normalizeChannelLabel(message.channelLabel))}`">{{ normalizeChannelLabel(message.channelLabel) }}<template v-if="messageLineNumber(message)"> · {{ messageLineNumber(message) }}</template></span>
             <span class="filtered-rule">{{ filterRuleLabel(message) }}</span>
             <time :datetime="isoTime(message.occurredAt)" :title="formatFullStamp(message.occurredAt)">{{ relativeAge(message.occurredAt) }}</time>
           </div>

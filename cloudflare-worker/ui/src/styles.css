@@ -254,7 +254,8 @@ button { color: inherit; }
 .nav-item.active .nav-glyph.is-all, .nav-item.active .nav-glyph.is-system { color: var(--accent-soft-text); background: var(--accent-soft); }
 
 .nav-copy { min-width: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
-.nav-item.icon-only { padding-inline: 6px; }
+.nav-item.icon-only { flex: 0 0 auto; padding-inline: 6px; }
+.nav-item.icon-only:disabled { opacity: .5; cursor: default; }
 .nav-count {
   min-width: 22px;
   padding: 1px 6px;
@@ -288,7 +289,6 @@ button { color: inherit; }
 .license-link { margin-left: auto; padding: 5px; color: var(--text-tertiary); font-size: 11px; text-decoration: none; }
 .license-link:hover { color: var(--text-primary); text-decoration: underline; }
 
-.mark-all-read { white-space: nowrap; flex-shrink: 0; }
 .quiet-button {
   display: inline-grid;
   width: 34px;
@@ -329,7 +329,7 @@ button { color: inherit; }
 }
 .pane-header { justify-content: space-between; gap: 10px; padding: 12px 12px 10px 18px; }
 .pane-title { min-width: 0; }
-.conversation-breadcrumb { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--text-tertiary); font-size: 12px; }
+.conversation-breadcrumb { display: flex; align-items: center; gap: 4px; padding: 8px 18px 0; color: var(--text-tertiary); font-size: 12px; }
 .conversation-breadcrumb button { min-height: 0; padding: 0; border: 0; color: var(--text-secondary); background: transparent; cursor: pointer; }
 .conversation-breadcrumb button:hover { color: var(--text-primary); }
 .pane-header h1, .instances-header h1 {
@@ -372,7 +372,24 @@ button { color: inherit; }
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
-.conversation-search .fluent-field__input { min-height: 34px; padding-left: 32px; border-radius: 6px; font-size: 14px; }
+.conversation-search .fluent-field__input { min-height: 34px; padding-left: 32px; padding-right: 34px; border-radius: 6px; font-size: 14px; }
+.conversation-search .search-submit {
+  position: absolute;
+  z-index: 1;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+.conversation-search .search-submit:hover { color: var(--text-primary); background: var(--row-hover); }
 .conversation-search .search-icon {
   position: absolute;
   z-index: 1;
@@ -577,7 +594,7 @@ button { color: inherit; }
   .thread-viewport.has-timeline { --rail-width: 32px; }
 }
 .thread-header { gap: 12px; padding: 10px 20px; }
-.thread-tool, .message-search-trigger, .app-update { display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; }
+.thread-tool, .app-update { display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; }
 .thread-tool, .app-update { flex: none; width: auto; min-width: 34px; padding-inline: 7px; }
 .app-update { color: var(--accent-soft-text); }
 .thread-history-bar, .history-retry {
@@ -1362,9 +1379,9 @@ button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px sol
 }
 
 @container messages (max-width: 560px) {
-  .top-bar { flex-wrap: wrap; gap: 4px; padding: 4px 6px; }
+  .top-bar { gap: 2px; padding: 4px 6px; }
   .thread-header { column-gap: 6px; padding-inline: 6px; }
-  .nav-scroll { flex-basis: 0; }
+  .nav-scroll { flex: 1 1 0; }
   .view-switch button { padding-inline: 6px; }
 }
 
