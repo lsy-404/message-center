@@ -2134,7 +2134,7 @@ async function linkMailContact(conversationId: string, contactId: string, name: 
 
 
 function sourceName(connector: Connector) {
-  if (connector.phoneNumber) return `${connector.displayName} · ${connector.phoneNumber}`
+  if (connector.phoneNumber) return connector.phoneNumber
   return connector.accountLabel || connector.displayName
 }
 
@@ -4666,7 +4666,7 @@ onUnmounted(() => {
             </span>
             <div class="instance-heading">
               <p>{{ channelLabel(connector) }}</p>
-              <h2>{{ sourceName(connector) }}</h2>
+              <h2>{{ connector.phoneNumber ? `${connector.displayName} · ${connector.phoneNumber}` : sourceName(connector) }}</h2>
             </div>
             <span class="status-pill" :class="connector.state">
               <span class="presence-dot" :class="connector.state" />{{ statusLabel(connector.state) }}
