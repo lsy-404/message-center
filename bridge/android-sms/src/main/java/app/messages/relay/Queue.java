@@ -6,6 +6,8 @@ import android.database.Cursor;
 import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import java.util.HashSet;
+import java.util.Set;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -31,6 +33,34 @@ final class Queue extends SQLiteOpenHelper {
         throw new IllegalStateException("unsupported_database_version");
     }
 
+    @Override public void onOpen(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS inbox_ack (line TEXT, external TEXT, PRIMARY KEY(line,external))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS deferred (line TEXT, external TEXT, due INTEGER NOT NULL, delay INTEGER NOT NULL, PRIMARY KEY(line,external))");
+    }
+
+    Set<String> known(String line) {
+        Set<String> ids = new HashSet<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT external FROM inbox_ack WHERE line=? UNION ALL SELECT external FROM inbound WHERE line=?",
+                new String[]{line, line})) {
+            while (c.moveToNext()) ids.add(c.getString(0));
+        }
+        return ids;
+    }
+
+    void defer(String line, String external) {
+        long now = System.currentTimeMillis();
+        getWritableDatabase().execSQL(
+                "INSERT INTO deferred(line,external,due,delay) VALUES(?,?,?,30000) "
+                        + "ON CONFLICT(line,external) DO UPDATE SET "
+                        + "due=?+min(delay*4,21600000), delay=min(delay*4,21600000)",
+                new Object[]{line, external, now + 30_000, now});
+    }
+
+    long deferred(String line) {
+        return DatabaseUtils.queryNumEntries(getReadableDatabase(), "deferred", "line=?", new String[]{line});
+    }
+
     void receive(String line, JSONObject event) throws JSONException {
         getWritableDatabase().execSQL(
                 "INSERT INTO inbound (line,external,event) VALUES(?,?,?) ON CONFLICT(line,external) DO NOTHING",
@@ -43,13 +73,27 @@ final class Queue extends SQLiteOpenHelper {
 
     JSONObject nextEvent(String line) throws JSONException {
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT event FROM inbound WHERE line=? ORDER BY rowid LIMIT 1", new String[]{line})) {
+                "SELECT i.event FROM inbound i LEFT JOIN deferred d USING(line,external) "
+                        + "WHERE i.line=? AND (d.due IS NULL OR d.due<=?) ORDER BY i.rowid LIMIT 1",
+                new String[]{line, Long.toString(System.currentTimeMillis())})) {
             return c.moveToFirst() ? new JSONObject(c.getString(0)) : null;
         }
     }
 
     void uploaded(String line, String external) {
-        getWritableDatabase().delete("inbound", "line=? AND external=?", new String[]{line, external});
+        SQLiteDatabase db = getWritableDatabase();
+        String[] key = {line, external};
+        db.beginTransaction();
+        try {
+            if (external.startsWith("sms-inbox-")) {
+                db.execSQL("INSERT OR IGNORE INTO inbox_ack VALUES(?,?)", key);
+            }
+            db.delete("deferred", "line=? AND external=?", key);
+            db.delete("inbound", "line=? AND external=?", key);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     // Write before handing the message to the modem so a process restart cannot send it twice.

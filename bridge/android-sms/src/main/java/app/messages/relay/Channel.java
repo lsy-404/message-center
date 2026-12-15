@@ -73,11 +73,16 @@ final class Channel {
                 .header("Authorization", "Bearer " + line.token()).header("x-connector-id", line.id());
     }
 
+    private static final class RejectedEvent extends IOException {}
+
     private JSONObject call(String endpoint, JSONObject body) throws IOException, JSONException {
         Request.Builder builder = request(endpoint);
         if (body != null) builder.post(RequestBody.create(body.toString(), JSON));
         try (Response r = http.newCall(builder.build()).execute()) {
             if (r.code() == 401 || r.code() == 403) throw new SecurityException();
+            if ("events".equals(endpoint) && (r.code() == 400 || r.code() == 413 || r.code() == 422)) {
+                throw new RejectedEvent();
+            }
             JSONObject response = new JSONObject(r.body().string());
             if (!r.isSuccessful() || !response.optBoolean("ok")) {
                 if (endpoint.endsWith("/complete") && "invalid_command_lease".equals(response.optString("error"))) {
@@ -175,12 +180,18 @@ final class Channel {
             JSONObject event = db.nextEvent(line.id());
             if (event == null) break;
             if (!Config.enabled(context) || !Config.canReceive(context) || !Config.active(context, line)) return;
-            JSONObject ack = call("events", new JSONObject().put("connectorId", line.id())
-                    .put("messages", new JSONArray().put(event)));
-            if (ack.optInt("received", -1) != 1 || ack.optInt("suppressed", -1) != 0) {
-                throw new IOException("missing_inbound_ack");
+            String external = event.getString("externalId");
+            try {
+                JSONObject ack = call("events", new JSONObject().put("connectorId", line.id())
+                        .put("messages", new JSONArray().put(event)));
+                if (ack.optInt("received", -1) != 1 || ack.optInt("suppressed", -1) != 0) {
+                    throw new RejectedEvent();
+                }
+            } catch (RejectedEvent rejected) {
+                db.defer(line.id(), external);
+                continue;
             }
-            db.uploaded(line.id(), event.getString("externalId"));
+            db.uploaded(line.id(), external);
             Config.prefs(context).edit().putLong("uploaded." + line.id(), System.currentTimeMillis()).apply();
             changed = true;
         }

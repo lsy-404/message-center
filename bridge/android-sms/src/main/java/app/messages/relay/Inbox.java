@@ -14,13 +14,22 @@ import java.util.List;
 import java.util.function.Consumer;
 
 final class Inbox extends ContentObserver {
-    record Entry(long id, long received) {}
+    record Entry(long id, long received) {
+        String externalId() { return "sms-inbox-" + id + "-" + received; }
+    }
 
     private final Context context;
     private final HandlerThread thread = new HandlerThread("sms-inbox");
     private final Handler worker;
     private final Consumer<Config.Line> queued;
     private final Runnable refresh = this::scan;
+    private final Runnable reconcile = new Runnable() {
+        @Override public void run() {
+            if (closed) return;
+            scan();
+            if (!closed) worker.postDelayed(this, 300_000);
+        }
+    };
     private volatile boolean closed;
     final long since;
 
@@ -37,6 +46,7 @@ final class Inbox extends ContentObserver {
         var resolver = context.getContentResolver();
         resolver.registerContentObserver(Sms.CONTENT_URI, true, this);
         resolver.registerContentObserver(Telephony.MmsSms.CONTENT_URI, true, this);
+        worker.postDelayed(reconcile, 300_000);
     }
 
     @Override public void onChange(boolean selfChange) {
@@ -48,7 +58,7 @@ final class Inbox extends ContentObserver {
     void close() {
         closed = true;
         context.getContentResolver().unregisterContentObserver(this);
-        worker.removeCallbacks(refresh);
+        worker.removeCallbacksAndMessages(null);
         thread.quitSafely();
     }
 
@@ -68,7 +78,7 @@ final class Inbox extends ContentObserver {
 
     static List<Entry> choices(Context context, Config.Line line, long since, long minute) {
         if (!allowed(context, line, since)) throw new SecurityException();
-        long end = Math.min(since, minute + 60_000);
+        long end = minute + 60_000;
         List<Entry> result = new ArrayList<>();
         if (minute >= end) return result;
         try (Cursor c = query(context, INDEX, "sub_id=? AND date>=? AND date<?",
@@ -94,7 +104,7 @@ final class Inbox extends ContentObserver {
             if (source == null || source.isBlank() || body == null || body.isEmpty()) return false;
             long sent = c.getLong(2);
             if (!allowed(context, line, since)) throw new SecurityException();
-            Incoming.enqueue(context, line, "sms-inbox-" + entry.id() + "-" + entry.received(), source, body,
+            Incoming.enqueue(context, line, entry.externalId(), source, body,
                     sent > 0 ? sent : entry.received(), entry.received());
             return true;
         }
@@ -105,21 +115,21 @@ final class Inbox extends ContentObserver {
         for (Config.Line line : Config.lines(context)) {
             if (closed || !allowed(context, line, since)) continue;
             var prefs = Config.prefs(context);
-            String key = "cursor." + line.id();
-            long cursor = prefs.getLong(key, 0);
             boolean changed = false;
-            try (Cursor c = query(context, INDEX, "sub_id=? AND date>=? AND _id>?",
-                    String.valueOf(line.subId()), String.valueOf(since), String.valueOf(cursor))) {
+            try (Cursor c = query(context, INDEX, "sub_id=? AND date>=?",
+                    String.valueOf(line.subId()), String.valueOf(since))) {
+                var known = Queue.open(context).known(line.id());
                 while (!closed && c.moveToNext()) {
                     long id = c.getLong(0), time = c.getLong(1);
-                    if (c.isNull(2) || c.getInt(2) != line.subId() || time < since || id <= cursor) continue;
-                    if (enqueue(context, line, since, new Entry(id, time))) {
+                    if (c.isNull(2) || c.getInt(2) != line.subId() || time < since) continue;
+                    Entry entry = new Entry(id, time);
+                    if (known.contains(entry.externalId())) continue;
+                    if (enqueue(context, line, since, entry)) {
                         changed = true;
                     } else {
                         prefs.edit().putString("warning", "一条收件已删除或缺少发件人、正文，未转发。")
                                 .putLong("warningAt", time).apply();
                     }
-                    prefs.edit().putLong(key, id).apply();
                 }
             } catch (RuntimeException | JSONException error) {
                 failed = true;

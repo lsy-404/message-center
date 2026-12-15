@@ -50,7 +50,7 @@ final class Recovery {
         time.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
         fields.addView(time);
         AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("补传 SIM " + (line.slot() + 1) + " 的漏收短信")
-                .setMessage("按手机当地时间查找。仅列出开启同步前该分钟的收件时间。")
+                .setMessage("按手机当地时间查找。列出该分钟内系统允许读取的收件时间。")
                 .setView(fields).setNegativeButton("取消", null).setPositiveButton("查找", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String digits = time.getText().toString();

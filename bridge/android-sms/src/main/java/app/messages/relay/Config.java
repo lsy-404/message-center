@@ -30,7 +30,6 @@ final class Config {
     static void setInbox(Context c, boolean useInbox) {
         var edit = prefs(c).edit().putLong("inboxSince", useInbox ? System.currentTimeMillis() : 0)
                 .remove("inboxWarning");
-        for (Line line : lines(c)) edit.remove("cursor." + line.id());
         edit.apply();
     }
     static boolean canSend(Context c) {

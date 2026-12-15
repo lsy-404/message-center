@@ -171,6 +171,10 @@ public final class MainActivity extends Activity {
                 row.addView(text(status, 13, muted, false));
                 gap(row, 10);
                 long pending = Queue.open(this).pending(found.id());
+                long deferred = Queue.open(this).deferred(found.id());
+                if (deferred > 0) {
+                    row.addView(text(deferred + " 条未获确认，将自动重试", 13, Color.rgb(155, 95, 35), false));
+                }
                 row.addView(text("待上传  " + pending + " 条", 14,
                         pending > 0 ? Color.rgb(155, 95, 35) : dark, true));
                 row.addView(text("最近收件  " + time("received." + found.id())
